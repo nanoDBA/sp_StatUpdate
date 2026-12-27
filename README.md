@@ -1034,6 +1034,8 @@ A script can pass every automated test and still fall over when someone opens it
 
 So the release gate asks SSMS directly. It loads `Microsoft.Sqlserver.Batchparser.dll` from a real SSMS 22 install, has it split each shipped `.sql` file the way the query window would, and sends every batch to SQL Server 2019, 2022 and 2025 with `SET PARSEONLY ON`. The check must reject the script that broke 3.11.2 and accept the current ones. No SSMS on the machine means the release fails, not "skipped". More in [TESTING.md](TESTING.md).
 
+You can run the same splitter locally with [`Split-InstalledSsmsBatches.ps1`](tests/Split-InstalledSsmsBatches.ps1).
+
 No SSMS handy? [`check_sql_nested_comments.py`](.github/scripts/check_sql_nested_comments.py) catches that same nested-comment trap in plain Python on every pull request.
 
 ### More things hiding in here

@@ -8,6 +8,14 @@ Every declared suite and check must be present and pass on all three SQL Server 
 
 The release process has one additional check that needs the maintainer's Windows machine: SSMS, Microsoft's SQL Server Management Studio, must reject a known-bad script and accept the current diagnostic script. Public CI does not run that desktop-application check. If SSMS is unavailable, the release check fails; it is not recorded as “not applicable.”
 
+To see how SSMS 22 splits the shipped SQL files on your own machine, install SSMS 22 and run this from PowerShell on Windows:
+
+```powershell
+powershell.exe -NoProfile -File .\sp_StatUpdate\tests\Split-InstalledSsmsBatches.ps1
+```
+
+The command discovers the installed SSMS 22 version and prints each SQL file's batch count. It requires Windows PowerShell 5.1 because the SSMS batch parser is a .NET Framework component. If SSMS 22 is not installed, it stops with an install-or-path message.
+
 ## Run the full gate
 
 You need Git, PowerShell 7, Python 3.12 or later, and Docker running with at least 3 GB of memory and two CPU cores available. The SQL Server process is limited to 2 GB inside a 3 GB container. The first run downloads the SQL Server image.
