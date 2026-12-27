@@ -6,7 +6,7 @@ Updates important statistics first. Stops at your time limit. Reports what compl
 
 **Supported:** [SQL Server 2019+](#requirements-) and [Azure SQL](#requirements-) · [MIT License](LICENSE)
 
-**Start here:** [Quick Start](#quick-start-) · [Requirements](#requirements-) · [Presets](#presets-%EF%B8%8F) · [Run the tests](TESTING.md)
+**Start here:** [Quick Start](#quick-start-) · [Requirements](#requirements-) · [Presets](#presets-%EF%B8%8F) · [Run the tests](TESTING.md) · [Stuff you never read 🥚](#stuff-you-never-read-)
 
 <details>
 <summary>Browse all sections</summary>
@@ -15,7 +15,7 @@ Updates important statistics first. Stops at your time limit. Reports what compl
 
 **Understand results:** [Monitoring](#monitoring-) · [Diagnostic Tool](#diagnostic-tool-) · [Environment Detection](#environment-detection-) · [Extended Events](#extended-events-)
 
-**Learn more:** [See It Run](#see-it-run-) · [Why This Exists](#why-this-exists-) · [Version History](#version-history-) · [When to Use This](#when-to-use-this-vs-indexoptimize-%EF%B8%8F) · [Acknowledgments](#acknowledgments-)
+**Learn more:** [See It Run](#see-it-run-) · [Why This Exists](#why-this-exists-) · [Version History](#version-history-) · [When to Use This](#when-to-use-this-vs-indexoptimize-%EF%B8%8F) · [Stuff You Never Read](#stuff-you-never-read-) · [Acknowledgments](#acknowledgments-)
 
 </details>
 
@@ -1023,6 +1023,26 @@ EXEC dbo.sp_StatUpdate
 - AG-safe maintenance with redo queue awareness
 - Mop-up pass for thorough coverage
 - Programmatic access to results via OUTPUT parameters
+
+## Stuff You Never Read 🥚
+
+Nobody scrolls this far. Here is what you get for it.
+
+### 🧪 Every release goes through SSMS's own batch parser
+
+A script can pass every automated test and still fall over when someone opens it in SSMS. SSMS cuts a file into batches at `GO` with its own parser before the server sees anything, and that parser does not always agree with SQL Server. Release 3.11.3 exists because of it: the server accepted a nested block comment, the SSMS 22 splitter did not, a quote hid the next `GO`, and the diagnostic script died with Msg 102 and Msg 111.
+
+So the release gate asks SSMS directly. It loads `Microsoft.Sqlserver.Batchparser.dll` from a real SSMS 22 install, has it split each shipped `.sql` file the way the query window would, and sends every batch to SQL Server 2019, 2022 and 2025 with `SET PARSEONLY ON`. The check must reject the script that broke 3.11.2 and accept the current ones. No SSMS on the machine means the release fails, not "skipped". More in [TESTING.md](TESTING.md).
+
+No SSMS handy? [`check_sql_nested_comments.py`](.github/scripts/check_sql_nested_comments.py) catches that same nested-comment trap in plain Python on every pull request.
+
+### More things hiding in here
+
+- 🎨 **`@Ansi = 'Y'`** colors the output in a real terminal. The [screenshots up top](#see-it-run-) are captures, not mockups.
+- 🪦 **Killed runs get noticed.** A job stopped at 5 AM leaves a START row with no END, and the [diagnostic tool](#diagnostic-tool-) marks your reliability grade down for it.
+- 🕵️ **[Obfuscated mode](#obfuscated-mode)** writes a `SAFE_TO_SHARE` report with hashed server and table names, plus a decode file that stays with you.
+- 📋 **The diagnostic tool writes your next `EXEC` call**, tuned from what your own run history shows.
+- 🧾 **A check that quietly disappears fails the release.** Every declared suite and check must be present and pass on all three SQL Server versions.
 
 ## License
 
