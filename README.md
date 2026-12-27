@@ -250,7 +250,7 @@ v3 has **42 input parameters** (was 58 in v2) plus **11 OUTPUT parameters**.  23
 | `@Preset` | `'DEFAULT'` | `DEFAULT`, `NIGHTLY`, `WEEKLY_FULL`, `OLTP_LIGHT`, `WAREHOUSE` |
 | `@TargetNorecompute` | `'BOTH'` | `'Y'`=NORECOMPUTE only, `'N'`=regular only, `'BOTH'`=all |
 | `@ModificationThreshold` | Preset-dependent | Minimum modifications to qualify (DEFAULT=5000) |
-| `@StaleHours` | `NULL` | Minimum hours since last update |
+| `@StaleHours` | `NULL` | Adds stats at least this many hours old as an OR with the modification threshold |
 | `@FilteredStatsMode` | `'INCLUDE'` | Filtered statistics handling: `INCLUDE`, `EXCLUDE`, `ONLY`, `PRIORITY` (drift-boosted) |
 | `@FilteredStatsStaleFactor` | `2.0` | Filtered stat counts as drifted when `unfiltered_rows/rows` exceeds this factor |
 
@@ -917,11 +917,12 @@ EXEC dbo.sp_StatUpdate
 
 ## Version History 📜
 
-**Current version:** `3.11.6.2026.11.12` (proc) &nbsp;·&nbsp; `2026.11.12.2` (diag)
+**Current version:** `3.12.0.2026.12.27` (proc) &nbsp;·&nbsp; `2026.11.12.2` (diag)
 
 <details>
 <summary><strong>📜 Show full changelog (60+ releases)</strong></summary>
 
+- **3.12.0.2026.12.27** - The NIGHTLY and WEEKLY_FULL preset defaults now activate adaptive sampling for statistics with a matching long-run history. `@ExcludeTables` accepts bare table names as well as schema-qualified names. The `@StaleHours` help and debug text identify an hours-based OR qualification; its predicate is unchanged.
 - **3.11.6 / Diag 2026.11.12.2** - Diag accepts the full integer range documented for `@GradeWeights`, emits valid JSON for SingleResultSet Efficacy Detail text, and refreshes its cache when the CommandLog watermark row's payload changes. Existing cache tables upgrade in place. The statistics procedure has no code change in this release.
 - **3.11.5** - CommandLog rows now record the qualification rule that admitted each statistic. Ascending-key rescue reports `ASCENDING_KEY`; Query Store boost stays visible in `QSPriorityBoost`. New CommandLog rows no longer carry `QUERY_STORE_PRIORITY` in `QualifyReason`, which may affect filters that match that value. Existing rows remain readable by Diag.
 - **3.11.4 / Diag 2026.11.10.1** - Fixes for GitHub issues #657-#661: complete help output, explicit collation handling, skipped-stat logging, cache reset after CommandLog ID reuse, and clearer StopByTime overshoot guidance.

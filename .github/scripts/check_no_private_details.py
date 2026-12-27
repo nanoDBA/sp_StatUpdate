@@ -13,7 +13,7 @@ PRIVATE_RANGES = (
     (0xC0A80000, 0xC0A8FFFF),
     (0x64400000, 0x647FFFFF),
 )
-IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d|\.\d)")
 ALLOWED_WORKFLOW = ".github/workflows/sql-tests.yml"
 ALLOWED_SQL_PASSWORD = "TestOnly-Passw0rd!2026"
 LITERAL_CREDENTIAL = re.compile(

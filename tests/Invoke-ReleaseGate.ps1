@@ -60,6 +60,7 @@ $suiteScripts = [ordered]@{
     QSForcedBaselineAndWaitCpu = Join-Path $scriptDir 'Test-QSForcedBaselineAndWaitCpu.ps1'
     AbortOnIntegrityError = Join-Path $scriptDir 'Test-AbortOnIntegrityError.ps1'
     FreshStatQualification = Join-Path $scriptDir 'Test-FreshStatQualification.ps1'
+    BugHuntRegressions = Join-Path $scriptDir 'Test-BugHuntRegressions.ps1'
     WarningsContract = Join-Path $scriptDir 'Test-WarningsContract.ps1'
     ParameterBehavior = Join-Path $scriptDir 'Test-ParameterBehavior.ps1'
     V3Regression = Join-Path $scriptDir 'Test-V3Regressions.ps1'
@@ -70,7 +71,7 @@ $suiteScripts = [ordered]@{
 }
 $requiredCounts = @{
     QSCacheKey = 14
-    HelpContent = 24
+    HelpContent = 25
     ParamSweep = 46
     QSEnrichmentSafety = 7
     V3Bugs = 16
@@ -85,7 +86,8 @@ $requiredCounts = @{
     SortOrderCoverage = 8
     QSForcedBaselineAndWaitCpu = 6
     AbortOnIntegrityError = 5
-    FreshStatQualification = 4
+    FreshStatQualification = 8
+    BugHuntRegressions = 4
     WarningsContract = 5
     StatUpdateDiag = 293
     DiagChecksCoverage = 12
@@ -150,7 +152,7 @@ try {
             $args += @('-PortOverride', $Port, '-Password', $Password, '-Versions', $Version)
         } elseif ($suiteName -in @('DenialAndGuards', 'ExcludeTablesWildcards', 'FilteredStats', 'WhatIfNorecompute',
                 'StopReasonsCoverage', 'OutputParamCoverage', 'PresetStopByTime', 'LockTimeout',
-                'QueryStoreStates', 'SortOrderCoverage', 'AbortOnIntegrityError', 'FreshStatQualification', 'WarningsContract')) {
+                'QueryStoreStates', 'SortOrderCoverage', 'AbortOnIntegrityError', 'FreshStatQualification', 'WarningsContract', 'BugHuntRegressions')) {
             $args += @('-Version', $Version)
         } elseif ($suiteName -in @('MopUpPassE2E', 'V3QAGaps', 'V3QAGaps2')) {
             $args += @('-Versions', $Version)

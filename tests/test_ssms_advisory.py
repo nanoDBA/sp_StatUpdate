@@ -61,6 +61,16 @@ class SsmsBlockingTests(unittest.TestCase):
         commit, runs = self.make_runs(control_result="FAIL")
         decision = evaluate_gate(commit, runs, lambda _: False)
         self.assertFalse(decision.would_tag)
+        self.assertTrue(
+            any(refusal.code == "fail" and "SSMS/" in refusal.detail for refusal in decision.refusals)
+        )
+
+    def test_ssms_check_cannot_be_skipped_even_with_an_open_issue(self):
+        commit, runs = self.make_runs()
+        check = runs[0]["suites"][-2]["checks"][0]
+        check.update(result="SKIPPED", reason="not available", issue="open-ticket")
+        decision = evaluate_gate(commit, runs, lambda _issue: True)
+        self.assertFalse(decision.would_tag)
         self.assertTrue(any(refusal.code == "ssms_check" for refusal in decision.refusals))
 
     def test_coverage_is_report_only(self):

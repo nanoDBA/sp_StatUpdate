@@ -33,6 +33,9 @@ def main() -> None:
         "@stopreasonout": ("OutputParamCoverage", "* -- @StopReasonOut non-empty"),
         "@warningsout": ("OutputParamCoverage", "P07 (@WarningsOut on warning path) -- @WarningsOut populated"),
     }
+    behavior_proofs = {
+        "@stalehours": ("ParameterBehavior", "@StaleHours: qualifies stats as an alternative to the modification threshold"),
+    }
     for parameter in sorted(parameters):
         proofs = []
         tier = "behaviour"
@@ -45,6 +48,9 @@ def main() -> None:
             else:
                 proofs.append(("OutputParamCoverage", "* -- count params non-NULL"))
             note = "Output behavior proof is planned; its named result is not in the current release results yet."
+        elif parameter in behavior_proofs:
+            proofs.append(behavior_proofs[parameter])
+            note = "The named result proves @StaleHours independently qualifies stats and preserves the OR rule."
         else:
             proofs.append(("ParamSweep", parameter))
             note = "Parameter behavior proof is planned; its named result is not in the current release results yet."
@@ -115,20 +121,23 @@ def main() -> None:
                         [proof], "Value and early-return paths should be asserted."))
 
     for check_id in sorted(diag_checks):
-        rows.append(row("diag:" + check_id, "diag_check", "behaviour",
-                        [("StatUpdateDiag", check_id)], "Diag-specific assertion from the Diag release-gate suite."))
+        tier = "not testable here" if check_id == "I19" else "behaviour"
+        proofs = [] if check_id == "I19" else [("StatUpdateDiag", check_id)]
+        note = "AG secondary behavior requires an availability group." if check_id == "I19" else "Diag-specific assertion from the Diag release-gate suite."
+        rows.append(row("diag:" + check_id, "diag_check", tier,
+                        proofs, note))
 
     bug_proofs = [
         ("gh-492/493", [("DirectStringCSV", "D02 *: @TargetNorecompute=N filters NORECOMPUTE stat from CSV"),
                          ("DirectStringCSV", "D03 *: @ExcludeStatistics filters stat from CSV")], "DIRECT_STRING filtering regression"),
         ("gh-451", [("OutputParamCoverage", "P03 (PARAM_ERROR) -- @Version OUTPUT param"),
                      ("OutputParamCoverage", "P03 (PARAM_ERROR) -- @StopReasonOut OUTPUT param")], "early-return OUTPUT parameters"),
-        ("rse2", [("EarlyEndRows", "E04-NO_ORPHANED_STARTS")], "balanced END rows on early exits"),
-        ("gh-556/rcng/mtt4", [("QSCacheKey", "Q06-schema-key"), ("QSCacheKey", "Q07-3b-schema-key"),
+        ("balanced_end_rows", [("EarlyEndRows", "E04-NO_ORPHANED_STARTS")], "balanced END rows on early exits"),
+        ("query_store_cache_key_regression", [("QSCacheKey", "Q06-schema-key"), ("QSCacheKey", "Q07-3b-schema-key"),
                                ("QSCacheKey", "Q08-boost-survives")], "Query Store cache-key regression"),
-        ("btr9", [("PartitionedIncremental", "PI3: Truncated partition handling"),
+        ("truncated_partition_handling", [("PartitionedIncremental", "PI3: Truncated partition handling"),
                    ("PartitionedIncremental", "PI3: Truncated partition 3 excluded from ON PARTITIONS")], "truncated partition handling"),
-        ("8gzw/v31y", [("ConcurrentParallel", "P1: No concurrent updates on same table (mutual exclusion)"),
+        ("parallel_worker_failure_masking", [("ConcurrentParallel", "P1: No concurrent updates on same table (mutual exclusion)"),
                         ("ConcurrentParallel", "P2: No duplicate UPDATE_STATISTICS per stat per run"),
                         ("ConcurrentParallel", "P5: Dead worker claim released by new worker")], "parallel worker failure masking"),
         ("402-405", [("V3Fixes", "T60: #402 LongRunningThreshold override (behavioral)"),
@@ -141,6 +150,27 @@ def main() -> None:
                       ("V3Bugs", "T24: #385 @StaleHours hours vs days"), ("V3Bugs", "T30: #387 @QueryStoreTopPlans accepted")], "v3 refactor regressions"),
         ("gh-550", [("FreshStatQualification", "A: Fresh stat on populated table qualifies"),
                      ("FreshStatQualification", "B: Fresh stat on EMPTY table does NOT qualify")], "never-computed statistics qualification"),
+        ("columnstore_index_stat_35337", [("FreshStatQualification", "E: Columnstore index statistic is not scheduled (no error 35337)")], "columnstore index statistics are never scheduled (error 35337)"),
+        ("empty_discovery_shape_qualify_reason", [("FreshStatQualification", "F: Database with nothing to update is not reported as skipped")], "nothing-qualifies databases are not reported as skipped (Msg 213)"),
+        ("read_only_database_3906", [("FreshStatQualification", "G: READ_ONLY database is excluded (no error 3906)")], "READ_ONLY databases are excluded from the run (error 3906)"),
+        ("tables_bracket_quoted", [("FreshStatQualification", "H: Bracket-quoted @Tables matches like the plain form")], "bracket-quoted names in @Tables"),
+        ("weekly_full_incremental_fullscan", [("BugHuntRegressions", "WEEKLY_FULL updates stale incremental partitions")], "WEEKLY_FULL must not emit an invalid full-scan command for stale incremental partitions"),
+        ("compatibility_100_110_120_discovery", [("BugHuntRegressions", "Compatibility 100/110/120 discover eligible statistics")], "eligible databases below compatibility 130 are still discovered"),
+        ("warehouse_null_time_limit_logging", [("BugHuntRegressions", "WAREHOUSE logging accepts the default NULL time limit")], "the WAREHOUSE preset records a NULL time limit without formatting failure"),
+        ("adaptive_sampling_preset_defaults", [("BugHuntRegressions", "Preset defaults activate adaptive sampling")], "NIGHTLY and WEEKLY_FULL preset defaults activate adaptive sampling for matching history"),
+        ("maxdop_incremental_statistic", [("ParameterBehavior", "@MaxDOP with a partially stale incremental statistic")], "MAXDOP must compile with partition-scoped incremental statistics"),
+        ("maxdop_critical_table_persist_sample", [("ParameterBehavior", "@MaxDOP on a critical table: no PERSIST_SAMPLE_PERCENT without a sample option")], "MAXDOP must not add PERSIST_SAMPLE_PERCENT when no sampling option was requested"),
+        ("warning_codes_without_begin_end", [("ParameterBehavior", "warning codes: BACKUP_RUNNING and LOW_UPTIME only when true")], "Report BACKUP_RUNNING and LOW_UPTIME codes only when they apply"),
+        ("option_value_case", [("ParameterBehavior", "option values: lower case is accepted and applied")], "Normalise option values once so lower case is not silently ignored"),
+        ("null_and_negative_parameter_values", [("ParameterBehavior", "option values: NULL is rejected"), ("ParameterBehavior", "integer parameters: negative values are rejected")], "Reject NULL option values and negative integer parameters"),
+        ("on_partitions_without_resample", [("ParameterBehavior", "incremental statistics: FULLSCAN with some partitions stale")], "Do not append ON PARTITIONS to FULLSCAN/SAMPLE commands"),
+        ("databases_list_over_128_characters", [("ParameterBehavior", "@Databases: list longer than 128 characters with CommandLog logging")], "Do not overflow CommandLog.DatabaseName with a long @Databases list"),
+        ("case_sensitive_names_collapse", [("ParameterBehavior", "case-sensitive database: names that differ only by case are all updated")], "Mark work rows processed by object and statistic id, not by name"),
+        ("percent_sign_in_names", [("ParameterBehavior", "percent sign in a table name: no format error")], "Never pass the per-statistic progress line as a RAISERROR format string"),
+        ("offline_filegroup", [("ParameterBehavior", "offline filegroup: its tables are skipped, nothing fails")], "Skip tables whose filegroup is offline, like read-only filegroups"),
+        ("statistics_list_truncated_at_128", [("ParameterBehavior", "@Statistics: list longer than 128 characters is used in full")], "Declare @Statistics as nvarchar(max) so long lists are not cut"),
+        ("unmatched_names", [("ParameterBehavior", "names that match nothing are reported in the warnings")], "Warn about names that match nothing"),
+        ("help_value_and_set_options", [("ParameterBehavior", "@Help: an unrecognised value shows the help instead of starting a run"), ("ParameterBehavior", "session SET options: ANSI_PADDING or CONCAT_NULL_YIELDS_NULL OFF")], "Show help for any non-off @Help value; set ANSI_PADDING and CONCAT_NULL_YIELDS_NULL"),
         ("gh-549", [("AbortOnIntegrityError", "T_AIE1: @AbortOnIntegrityError=1 accepted in dry run"),
                      ("AbortOnIntegrityError", "T_AIE3: AbortOnIntegrityError=1 in START XML (default omitted)")], "integrity-error abort policy"),
         ("gh-551/gh-554", [("DenialAndGuards", "T_DAG1: ALREADY_RUNNING writes SP_STATUPDATE_DENIED"),
@@ -151,14 +181,13 @@ def main() -> None:
                          ("QSForcedBaselineAndWaitCpu", "T5: Debug baseline-capture note emitted")], "forced-plan baseline and WAIT_CPU"),
         ("Warnings contract", [("WarningsContract", "T_WC1: EMPTY_STRING_PARAM in END row WarningsCodes element"),
                                ("WarningsContract", "T_WC2: @WarningsCodesOut OUTPUT contains EMPTY_STRING_PARAM")], "stable warning codes"),
-        ("jgsp", [("ExcludeTablesWildcards", "ET1: ET_TableA excluded"),
-                   ("ExcludeTablesWildcards", "ET3: All ET_ tables excluded by multi-pattern")], "wildcard table exclusion"),
-        ("i1ra", [("WhatIfNorecompute", "NR1: NORECOMPUTE stat has WITH NORECOMPUTE"),
+        ("wildcard_table_exclusion", [("ExcludeTablesWildcards", "ET1: ET_TableA excluded"),
+                   ("ExcludeTablesWildcards", "ET3: All ET_ tables excluded by multi-pattern"),
+                   ("ExcludeTablesWildcards", "ET5: bare table name excludes matching table")], "wildcard table exclusion"),
+        ("whatif_norecompute", [("WhatIfNorecompute", "NR1: NORECOMPUTE stat has WITH NORECOMPUTE"),
                    ("WhatIfNorecompute", "NR3: NORECOMPUTE stat excluded when TargetNorecompute=N")], "WhatIf NORECOMPUTE behavior"),
-        ("h74k", [("VersionTokenGating", "TG11: SQL 2019 cross-version anchor (CPU)"),
-                   ("VersionTokenGating", "TG12: SQL 2025 cross-version anchor (all tokens)")], "version-token gating"),
-        ("gh-375", [("LegacyFallback", "F1: Staged vs legacy produce same StatsFound count"),
-                    ("LegacyFallback", "F2: Legacy mode compiles and finds stats")], "legacy/staged parity"),
+        ("version_token_gating", [], "version-token gating; the retired suite no longer has an active proof"),
+        ("gh-375", [], "legacy/staged parity; no active release-gate proof"),
         ("gh-377", [("PresetStopByTime", "P1: NIGHTLY preset compiles"),
                      ("PresetStopByTime", "P2: WEEKLY_FULL preset compiles (FULLSCAN)"),
                      ("PresetStopByTime", "P3: OLTP_LIGHT preset compiles without error"),
@@ -173,7 +202,7 @@ def main() -> None:
     gate_candidates = ("CriticalTables", "DenialAndGuards", "DirectStringCSV",
                        "ExcludeTablesWildcards", "FilteredStats", "WhatIfNorecompute",
                        "EarlyEndRows", "QSCacheKey", "PartitionedIncremental", "ConcurrentParallel",
-                       "V3Coverage", "V3Fixes", "VersionTokenGating", "LegacyFallback",
+                       "V3Coverage", "V3Fixes",
                        "StopReasonsCoverage", "OutputParamCoverage", "PresetStopByTime",
                        "LockTimeout", "MopUpPassE2E", "V3QAGaps", "V3QAGaps2",
                        "QueryStoreStates", "SortOrderCoverage", "QSForcedBaselineAndWaitCpu",
@@ -181,11 +210,19 @@ def main() -> None:
                        "HelpContent", "ParamSweep", "QSEnrichmentSafety", "V3Bugs",
                        "DiagChecksCoverage", "StatUpdateDiag", "DiagTargetChecks")
     for suite in gate_candidates:
-        script = ROOT / "tests" / "diag" / f"Test-{suite}.ps1" if suite in ("DiagChecksCoverage", "StatUpdateDiag", "DiagTargetChecks") else ROOT / "tests" / f"Test-{suite}.ps1"
+        if suite in ("DiagChecksCoverage", "StatUpdateDiag", "DiagTargetChecks"):
+            script = ROOT / "tests" / "diag" / f"Test-{suite}.ps1"
+        elif suite == "HelpContent":
+            script = ROOT / "tests" / "Test-HelpParameterContract.ps1"
+        else:
+            script = ROOT / "tests" / f"Test-{suite}.ps1"
         source = script.read_text(encoding="utf-8-sig")
         labels = set(re.findall(r'Add-Result\s+"([^"\r\n]+)"', source, re.IGNORECASE))
-        if suite == "StatUpdateDiag":
+        if suite in ("StatUpdateDiag", "HelpContent"):
             labels.update(re.findall(r'Write-TestResult\s+-Name\s+"([^"\r\n]+)"', source, re.IGNORECASE))
+        if suite == "HelpContent":
+            labels.update(name for _, name in re.findall(r'Add-Assertion\s+([\'\"])(.*?)\1', source, re.IGNORECASE))
+            labels.update(name for _, name in re.findall(r'Add-Check\s+([\'\"])(.*?)\1', source, re.IGNORECASE))
         labels.update(re.findall(r'Record\s+\$ver\s+"([^"\r\n]+)"', source, re.IGNORECASE))
         if suite == "ParamSweep":
             labels.update(re.findall(r"(?m)^\s*'(@[A-Za-z][A-Za-z0-9_]*)'\s*=", source))

@@ -62,7 +62,8 @@ $expectedCheckNames = @(
     'HC15: @Preset default is DEFAULT', 'HC16: @Execute default is Y', 'HC17: @LogToTable default is Y',
     'HC18: @StatsInParallel default is N', 'HC19: @ModificationThreshold type is bigint',
     'HC20: @TargetNorecompute default is BOTH', 'HC20: @TargetNorecompute entry exists with default BOTH',
-    'HC21: @Help is listed in RS3'
+    'HC21: @Help is listed in RS3',
+    'HC22: @StaleHours describes its minimum age and OR qualification'
 )
 function Add-Assertion([string]$Name, [bool]$Passed, [string]$Reason) {
     if ($Passed) { Add-Check $Name 'PASS' } else { Add-Check $Name 'FAIL' $Reason }
@@ -113,6 +114,13 @@ try {
     $expectedTopics = @('PRESETS','CONTEXT_INFO','COLUMNSTORE','WARNINGS','PARALLEL','QUERY STORE','SPILL PROOF','MOP-UP','DIRECT MODE','STALE HOURS','SCHEDULING','NORECOMPUTE','COMMANDLOG','DIAGNOSTICS','CRITICAL TABLES','INTEGRITY ABORT','ANSI COLOR','VERSION')
     $missingTopics = @($expectedTopics | Where-Object { $topics -cnotcontains $_ })
     Add-Assertion 'HC6: RS4 contains all documented help topics' ($missingTopics.Count -eq 0) ('Missing topics: ' + ($missingTopics -join ', '))
+    $staleHoursParameter = Get-ParameterRow $rs3 '@StaleHours'
+    $staleHoursDescription = if ($null -ne $staleHoursParameter) { [string]$staleHoursParameter.description } else { '' }
+    $staleHoursHelp = @($rs4.Rows | Where-Object { [string]$_.topic -ceq 'STALE HOURS' } | ForEach-Object { [string]$_.detail }) -join ' '
+    $staleHoursContract = $staleHoursDescription -match '(?i)OR.*hours|hours.*OR' -and
+                          $staleHoursHelp -match '(?i)at least 48 hours ago' -and
+                          $staleHoursHelp -match '(?i)OR.*modification threshold'
+    Add-Assertion 'HC22: @StaleHours describes its minimum age and OR qualification' $staleHoursContract 'The parameter and STALE HOURS help must explain the hours threshold as an OR qualification.'
     $presetHelp = @($rs4.Rows | Where-Object { [string]$_.topic -ceq 'PRESETS' } | ForEach-Object { [string]$_.detail }) -join ' '
     $missingPresets = @($presetNames | Where-Object { $presetHelp -notmatch [regex]::Escape($_) })
     Add-Assertion 'HC7: RS4 detail contains all 5 preset names' ($missingPresets.Count -eq 0) ('Missing preset names from PRESETS help: ' + ($missingPresets -join ', '))

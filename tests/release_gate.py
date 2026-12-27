@@ -18,7 +18,7 @@ EXPECTED_RELEASE_SUITES = frozenset({
     "OutputParamCoverage", "PresetStopByTime", "LockTimeout", "MopUpPassE2E",
     "V3QAGaps", "V3QAGaps2", "QueryStoreStates", "SortOrderCoverage",
     "QSForcedBaselineAndWaitCpu", "AbortOnIntegrityError",
-    "FreshStatQualification", "WarningsContract", "StatUpdateDiag",
+    "FreshStatQualification", "BugHuntRegressions", "WarningsContract", "StatUpdateDiag",
     "DiagChecksCoverage", "DiagTargetChecks", "ParameterBehavior",
     "V3Regression", "SizeBoundaries",
 })
@@ -114,18 +114,11 @@ def validate_run(record: dict, *, require_ssms: bool = True) -> list[Refusal]:
         "sp_StatUpdate.sql", "sp_StatUpdate_Diag.sql", "sp_StatUpdate_XE_Session.sql",
         "sp_StatUpdate_Diag.v3.11.2-pre-fix.sql",
     }
+    # A failed SSMS check is valid evidence; evaluate_gate blocks it after persistence.
     if require_ssms and len(ssms) != 1:
         out.append(Refusal("missing_ssms", "exactly one blocking SSMS suite is required"))
     elif ssms and {row.get("check") for row in ssms[0].get("checks", []) if isinstance(row, dict)} != expected_ssms:
         out.append(Refusal("ssms_checks", "SSMS suite must contain all shipped files and the pre-fix control"))
-    elif ssms:
-        for row in ssms[0].get("checks", []):
-            if row.get("result") != "PASS":
-                out.append(Refusal("ssms_check", f"SSMS/{row.get('check')}: {row.get('reason', row.get('result'))}"))
-            if row.get("check") == "sp_StatUpdate_Diag.v3.11.2-pre-fix.sql" and not re.search(
-                r"expected pre-fix parser rejection: Msg (102|111)", str(row.get("reason", ""))
-            ):
-                out.append(Refusal("ssms_control", "pre-fix Diag control did not record expected Msg 102/111"))
     return out
 
 def evaluate_version(expected_commit: str, expected_version: str, record: dict) -> GateDecision:
@@ -178,6 +171,16 @@ def evaluate_gate(expected_commit: str, run_records: Iterable[dict], issue_is_op
                     issue = str(check.get("issue", "")).strip()
                     if issue and not issue_is_open(issue):
                         refusals.append(Refusal("skip_issue_not_open", f"{label} issue is missing or closed"))
+                if suite.get("suite") == "SSMS":
+                    if result == "SKIPPED":
+                        refusals.append(Refusal("ssms_check", f"{label}: blocking SSMS checks cannot be skipped"))
+                    if check.get("check") == "sp_StatUpdate_Diag.v3.11.2-pre-fix.sql" and (
+                        result != "PASS"
+                        or not re.search(
+                            r"expected pre-fix parser rejection: Msg (102|111)", str(check.get("reason", ""))
+                        )
+                    ):
+                        refusals.append(Refusal("ssms_control", f"{label}: expected Msg 102 or 111 rejection was not recorded"))
     for version in sorted(VERSIONS - set(by_version)):
         refusals.append(Refusal("missing_version", f"no results for SQL {version}"))
     return GateDecision(not refusals, tuple(refusals))

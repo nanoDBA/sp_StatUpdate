@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from release_gate import EXPECTED_RELEASE_SUITES, evaluate_gate, evaluate_version, validate_run
-from results_store import write_run_list
+from results_store import validate_persistable_run, write_run_list
 
 COMMIT = "a" * 40
 FINGERPRINT = "b" * 64
@@ -65,6 +65,85 @@ class PortableGateTests(unittest.TestCase):
         codes = {item.code for item in decision.refusals}
         self.assertIn("missing_version", codes)
         self.assertIn("missing_ssms", codes)
+
+    def test_unavailable_ssms_is_persisted_as_failed_blocking_check(self):
+        filenames = (
+            "sp_StatUpdate.sql",
+            "sp_StatUpdate_Diag.sql",
+            "sp_StatUpdate_XE_Session.sql",
+            "sp_StatUpdate_Diag.v3.11.2-pre-fix.sql",
+        )
+        records = []
+        unavailable_record = None
+        for version in ("2019", "2022", "2025"):
+            record = valid_record(version)
+            unavailable = version == "2022"
+            checks = []
+            for filename in filenames:
+                if unavailable:
+                    result = "FAIL"
+                    reason = "SSMS unavailable (VirtualizationException)"
+                elif filename == "sp_StatUpdate_Diag.v3.11.2-pre-fix.sql":
+                    result = "PASS"
+                    reason = "SSMS 22.11.3; expected pre-fix parser rejection: Msg 102 batch 2 line 3"
+                else:
+                    result = "PASS"
+                    reason = "SSMS 22.11.3; syntax check passed"
+                checks.append({"check": filename, "result": result, "reason": reason, "duration_ms": 1})
+            record["suites"].append(
+                {
+                    "suite": "SSMS",
+                    "expected_count": len(filenames),
+                    "started_at": "2026-11-12T12:00:00+00:00",
+                    "duration_ms": len(filenames),
+                    "checks": checks,
+                }
+            )
+            records.append(record)
+            if unavailable:
+                unavailable_record = record
+
+        self.assertEqual([], validate_run(unavailable_record))
+        self.assertEqual([], validate_persistable_run(unavailable_record))
+        decision = evaluate_gate(COMMIT, records, lambda _issue: True)
+        self.assertFalse(decision.would_tag)
+        ssms_failures = [item for item in decision.refusals if item.code == "fail" and "SSMS/" in item.detail]
+        self.assertEqual(len(filenames), len(ssms_failures))
+        self.assertTrue(all("SSMS unavailable" in item.detail for item in ssms_failures))
+
+    def test_pre_fix_ssms_control_pass_requires_recorded_parser_rejection(self):
+        filenames = (
+            "sp_StatUpdate.sql",
+            "sp_StatUpdate_Diag.sql",
+            "sp_StatUpdate_XE_Session.sql",
+            "sp_StatUpdate_Diag.v3.11.2-pre-fix.sql",
+        )
+        records = []
+        for version in ("2019", "2022", "2025"):
+            record = valid_record(version)
+            checks = [
+                {
+                    "check": filename,
+                    "result": "PASS",
+                    "reason": "SSMS 22.11.3; syntax check passed",
+                    "duration_ms": 1,
+                }
+                for filename in filenames
+            ]
+            record["suites"].append(
+                {
+                    "suite": "SSMS",
+                    "expected_count": len(filenames),
+                    "started_at": "2026-11-12T12:00:00+00:00",
+                    "duration_ms": len(filenames),
+                    "checks": checks,
+                }
+            )
+            records.append(record)
+
+        decision = evaluate_gate(COMMIT, records, lambda _issue: True)
+        self.assertFalse(decision.would_tag)
+        self.assertIn("ssms_control", {item.code for item in decision.refusals})
 
     def test_local_result_file_is_written_after_validation(self):
         record = valid_record()

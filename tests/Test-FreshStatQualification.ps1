@@ -37,6 +37,20 @@
     proves the code path fires via the Phase 4 debug message rather than
     the XML tag.
 
+    Further discovery regressions found on release 3.11.6 are checked
+    after (a)-(d), each with its own small fixture:
+      (e) the statistics object owned by a columnstore index (clustered or
+          nonclustered) is never scheduled: it has no last_updated, so the
+          NEVER_UPDATED rescue picked it on every run and UPDATE STATISTICS
+          failed with error 35337.
+      (f) a database where nothing qualifies is not reported as skipped
+          (the empty-result shape lacked qualify_reason: swallowed Msg 213,
+          DB_SKIPPED, COMPLETED_WITH_SKIPPED_DBS).
+      (g) a READ_ONLY database is left out of the run instead of failing
+          every statistic with error 3906.
+      (h) @Tables accepts bracket-quoted names ([dbo].[Table]) and finds
+          the same statistics as the plain form.
+
 .PARAMETER Server
     Remote Docker host IP.  Default: 127.0.0.1.
 
@@ -69,6 +83,8 @@ $ProcFile  = Join-Path $RepoRoot "sp_StatUpdate.sql"
 
 $ScratchDb   = "gh550_FreshStat_Test"
 $WhatIfTable = "gh550_WhatIf"
+$CurrentDb   = "gh550_FreshStat_Current"   # every statistic current: nothing qualifies
+$ReadOnlyDb  = "gh550_FreshStat_ReadOnly"  # stale statistic, database READ_ONLY
 
 # =====================================================================
 # ADO.NET HELPER
@@ -247,11 +263,69 @@ INSERT INTO dbo.ConventionallyModified (payload)
 SELECT TOP 6000 REPLICATE(N'z', 50)
 FROM sys.all_columns AS a
 CROSS JOIN sys.all_columns AS b;
+
+-- (4) Columnstore: the index's own statistics object never gets a last_updated
+-- value and cannot be updated (error 35337).  ColumnstoreNonclustered also has a
+-- fresh rowstore PK statistic, which must still qualify and update.
+CREATE TABLE dbo.ColumnstoreClustered (
+    id int NOT NULL,
+    payload nvarchar(50) NOT NULL,
+    INDEX ccs_ColumnstoreClustered CLUSTERED COLUMNSTORE
+);
+CREATE TABLE dbo.ColumnstoreNonclustered (
+    id int NOT NULL IDENTITY(1,1) CONSTRAINT pk_ColumnstoreNonclustered PRIMARY KEY CLUSTERED,
+    payload nvarchar(50) NOT NULL,
+    INDEX ncs_ColumnstoreNonclustered NONCLUSTERED COLUMNSTORE (payload)
+);
+INSERT INTO dbo.ColumnstoreClustered (id, payload)
+SELECT TOP 1000 ROW_NUMBER() OVER (ORDER BY (SELECT 1)), REPLICATE(N'c', 50)
+FROM sys.all_columns AS a
+CROSS JOIN sys.all_columns AS b;
+INSERT INTO dbo.ColumnstoreNonclustered (payload)
+SELECT TOP 1000 REPLICATE(N'n', 50)
+FROM sys.all_columns AS a
+CROSS JOIN sys.all_columns AS b;
 "@
 
 $r = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query $setupSql -Db "master" -Timeout 120
 if ($r.ExitCode -ne 0) {
     Write-Host "  ERROR seeding data: $($r.Output | Select-Object -First 3)" -ForegroundColor Red
+    exit 1
+}
+
+# Extra scratch databases for the regression checks after (d).
+#   $CurrentDb:  one table, statistics just updated, no modifications -> nothing qualifies.
+#   $ReadOnlyDb: one table with a stale statistic (6000 modifications), then SET READ_ONLY.
+$extraDbSql = @"
+IF DB_ID(N'$CurrentDb') IS NOT NULL
+BEGIN
+    ALTER DATABASE [$CurrentDb] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE [$CurrentDb];
+END;
+IF DB_ID(N'$ReadOnlyDb') IS NOT NULL
+BEGIN
+    ALTER DATABASE [$ReadOnlyDb] SET READ_WRITE WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE [$ReadOnlyDb];
+END;
+CREATE DATABASE [$CurrentDb];
+CREATE DATABASE [$ReadOnlyDb];
+EXEC [$CurrentDb].sys.sp_executesql N'
+    CREATE TABLE dbo.AllCurrent (id int NOT NULL IDENTITY(1,1) PRIMARY KEY CLUSTERED, payload nvarchar(50) NOT NULL);
+    INSERT INTO dbo.AllCurrent (payload)
+    SELECT TOP 1000 REPLICATE(N''x'', 50) FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
+    UPDATE STATISTICS dbo.AllCurrent WITH FULLSCAN;';
+EXEC [$ReadOnlyDb].sys.sp_executesql N'
+    CREATE TABLE dbo.ReadOnlyStale (id int NOT NULL IDENTITY(1,1) PRIMARY KEY CLUSTERED, payload nvarchar(50) NOT NULL);
+    INSERT INTO dbo.ReadOnlyStale (payload)
+    SELECT TOP 1000 REPLICATE(N''x'', 50) FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
+    UPDATE STATISTICS dbo.ReadOnlyStale WITH FULLSCAN;
+    INSERT INTO dbo.ReadOnlyStale (payload)
+    SELECT TOP 6000 REPLICATE(N''z'', 50) FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;';
+ALTER DATABASE [$ReadOnlyDb] SET READ_ONLY WITH ROLLBACK IMMEDIATE;
+"@
+$r = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query $extraDbSql -Db "master" -Timeout 120
+if ($r.ExitCode -ne 0) {
+    Write-Host "  ERROR creating the extra regression fixtures: $($r.Output | Select-Object -First 3)" -ForegroundColor Red
     exit 1
 }
 
@@ -426,6 +500,121 @@ if ($discOut -match "NEVER_UPDATED rescue qualified\s+(\d+)\s+fresh stat") {
     Add-Result "D: Phase 4 debug shows NEVER_UPDATED rescue" "FAIL" "Phase 4 debug output did not include 'NEVER_UPDATED rescue qualified' message"
 }
 
+# ---- Discovery regressions found on 3.11.6 ---------------------------
+# One batch, one row per call.  @LogToTable = N so CommandLog history from the
+# dry run above cannot influence qualification.  Dry runs come first; E is a
+# real run and comes last.
+$regressionSql = @"
+SET NOCOUNT ON;
+DECLARE @found int, @ok int, @failed int, @stop nvarchar(50), @warn nvarchar(max), @codes nvarchar(max);
+CREATE TABLE #regression (CallName varchar(2) NOT NULL, StatsFound int NULL, StatsSucceeded int NULL, StatsFailed int NULL,
+                          StopReason nvarchar(50) NULL, Warnings nvarchar(max) NULL, WarningsCodes nvarchar(max) NULL, ExactSet bit NULL);
+
+/* H1 / H2: compare exact discovered statistics for plain vs bracket-quoted @Tables */
+IF OBJECT_ID(N'dbo.FreshQualHPlain', N'U') IS NOT NULL DROP TABLE dbo.FreshQualHPlain;
+IF OBJECT_ID(N'dbo.FreshQualHBracket', N'U') IS NOT NULL DROP TABLE dbo.FreshQualHBracket;
+EXEC master.dbo.sp_StatUpdate @Databases = N'$ScratchDb', @Tables = N'dbo.ConventionallyModified', @Execute = N'N', @LogToTable = N'N',
+     @WhatIfOutputTable = N'dbo.FreshQualHPlain', @StatsFoundOut = @found OUTPUT, @StopReasonOut = @stop OUTPUT;
+INSERT #regression (CallName, StatsFound, StopReason) VALUES ('H1', @found, @stop);
+SELECT @found = NULL, @stop = NULL;
+EXEC master.dbo.sp_StatUpdate @Databases = N'$ScratchDb', @Tables = N'[dbo].[ConventionallyModified]', @Execute = N'N', @LogToTable = N'N',
+     @WhatIfOutputTable = N'dbo.FreshQualHBracket', @StatsFoundOut = @found OUTPUT, @StopReasonOut = @stop OUTPUT;
+INSERT #regression (CallName, StatsFound, StopReason) VALUES ('H2', @found, @stop);
+DECLARE @h_same bit = CASE WHEN NOT EXISTS (SELECT SequenceNum, DatabaseName, SchemaName, TableName, StatName FROM dbo.FreshQualHPlain EXCEPT SELECT SequenceNum, DatabaseName, SchemaName, TableName, StatName FROM dbo.FreshQualHBracket)
+                                AND NOT EXISTS (SELECT SequenceNum, DatabaseName, SchemaName, TableName, StatName FROM dbo.FreshQualHBracket EXCEPT SELECT SequenceNum, DatabaseName, SchemaName, TableName, StatName FROM dbo.FreshQualHPlain)
+                           THEN 1 ELSE 0 END;
+UPDATE #regression SET ExactSet = @h_same WHERE CallName IN ('H1', 'H2');
+DROP TABLE dbo.FreshQualHPlain; DROP TABLE dbo.FreshQualHBracket;
+
+/* F: isolate the database where nothing qualifies (dry run) */
+SELECT @found = NULL, @stop = NULL, @warn = NULL, @codes = NULL;
+EXEC master.dbo.sp_StatUpdate @Databases = N'$CurrentDb', @Tables = N'dbo.AllCurrent', @Execute = N'N', @LogToTable = N'N',
+     @StatsFoundOut = @found OUTPUT, @StopReasonOut = @stop OUTPUT, @WarningsOut = @warn OUTPUT, @WarningsCodesOut = @codes OUTPUT;
+INSERT #regression (CallName, StatsFound, StopReason, Warnings, WarningsCodes) VALUES ('F', @found, @stop, @warn, @codes);
+
+/* G: READ_ONLY database with a stale statistic + a database with nothing to do (real run) */
+SELECT @found = NULL, @ok = NULL, @failed = NULL, @stop = NULL, @warn = NULL, @codes = NULL;
+EXEC master.dbo.sp_StatUpdate @Databases = N'$ReadOnlyDb,$CurrentDb', @LogToTable = N'N',
+     @StatsFoundOut = @found OUTPUT, @StatsSucceededOut = @ok OUTPUT, @StatsFailedOut = @failed OUTPUT,
+     @StopReasonOut = @stop OUTPUT, @WarningsOut = @warn OUTPUT, @WarningsCodesOut = @codes OUTPUT;
+INSERT #regression (CallName, StatsFound, StatsSucceeded, StatsFailed, StopReason, Warnings, WarningsCodes) VALUES ('G', @found, @ok, @failed, @stop, @warn, @codes);
+
+/* E: columnstore tables, real run, nonclustered columnstore tables included */
+SELECT @found = NULL, @ok = NULL, @failed = NULL, @stop = NULL, @warn = NULL, @codes = NULL;
+EXEC master.dbo.sp_StatUpdate @Databases = N'$ScratchDb', @Tables = N'dbo.ColumnstoreClustered,dbo.ColumnstoreNonclustered',
+     @SkipTablesWithNCCI = N'N', @LogToTable = N'N',
+     @StatsFoundOut = @found OUTPUT, @StatsSucceededOut = @ok OUTPUT, @StatsFailedOut = @failed OUTPUT, @StopReasonOut = @stop OUTPUT;
+INSERT #regression (CallName, StatsFound, StatsSucceeded, StatsFailed, StopReason) VALUES ('E', @found, @ok, @failed, @stop);
+
+SELECT RegressionCall = CallName, StatsFound, StatsSucceeded, StatsFailed, StopReason, Warnings, WarningsCodes, ExactSet FROM #regression;
+"@
+$rReg = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query $regressionSql -Db "master" -Timeout 300
+$reg = @{}
+if ($rReg.DataSet) {
+    foreach ($tbl in $rReg.DataSet.Tables) {
+        if ($tbl.Columns.Contains("RegressionCall")) {
+            foreach ($row in $tbl.Rows) { $reg[[string]$row["RegressionCall"]] = $row }
+        }
+    }
+}
+$regOut = ($rReg.Output -join "`n")
+function Get-RegValue {
+    param([string]$Call, [string]$Column)
+    if (-not $reg.ContainsKey($Call)) { return $null }
+    $v = $reg[$Call][$Column]
+    if ([DBNull]::Value.Equals($v)) { return $null }
+    return $v
+}
+$regMissing = "regression batch returned no row for this call: $(($rReg.Output | Select-Object -First 2) -join ' / ')"
+
+# ---- (e) Columnstore index statistics are not scheduled; nothing fails ----
+if (-not $reg.ContainsKey("E")) {
+    Add-Result "E: Columnstore index statistic is not scheduled (no error 35337)" "FAIL" $regMissing
+} else {
+    $eFound = Get-RegValue "E" "StatsFound"; $eOk = Get-RegValue "E" "StatsSucceeded"; $eFailed = Get-RegValue "E" "StatsFailed"
+    if ($eFailed -eq 0 -and $eFound -eq 1 -and $eOk -eq 1 -and $regOut -notmatch "Error 35337") {
+        Add-Result "E: Columnstore index statistic is not scheduled (no error 35337)" "PASS" "found=$eFound succeeded=$eOk failed=$eFailed (only the rowstore PK statistic)"
+    } else {
+        Add-Result "E: Columnstore index statistic is not scheduled (no error 35337)" "FAIL" "found=$eFound succeeded=$eOk failed=$eFailed; expected 1/1/0 -- columnstore index statistics scheduled and failed with 35337"
+    }
+}
+
+# ---- (f) A database where nothing qualifies is not reported as skipped ----
+if (-not $reg.ContainsKey("F")) {
+    Add-Result "F: Database with nothing to update is not reported as skipped" "FAIL" $regMissing
+} else {
+    $fStop = [string](Get-RegValue "F" "StopReason"); $fCodes = [string](Get-RegValue "F" "WarningsCodes"); $fFound = Get-RegValue "F" "StatsFound"
+    if ($fFound -eq 0 -and $fCodes -notmatch "DB_SKIPPED" -and $fStop -ne "COMPLETED_WITH_SKIPPED_DBS" -and $regOut -notmatch "Skipping database \[$CurrentDb\]") {
+        Add-Result "F: Database with nothing to update is not reported as skipped" "PASS" "isolated $CurrentDb found=$fFound StopReason=$fStop, no DB_SKIPPED"
+    } else {
+        Add-Result "F: Database with nothing to update is not reported as skipped" "FAIL" "isolated $CurrentDb found=$fFound StopReason=$fStop WarningsCodes=$fCodes -- expected the empty-discovery path without a skip"
+    }
+}
+
+# ---- (g) READ_ONLY database is left out, nothing fails ----
+if (-not $reg.ContainsKey("G")) {
+    Add-Result "G: READ_ONLY database is excluded (no error 3906)" "FAIL" $regMissing
+} else {
+    $gFound = Get-RegValue "G" "StatsFound"; $gFailed = Get-RegValue "G" "StatsFailed"; $gWarn = [string](Get-RegValue "G" "Warnings")
+    if ($gFound -eq 0 -and $gFailed -eq 0 -and $gWarn -match "READ_ONLY_DATABASES: 1 excluded \($ReadOnlyDb\)" -and $regOut -notmatch "Error 3906") {
+        Add-Result "G: READ_ONLY database is excluded (no error 3906)" "PASS" "found=$gFound failed=$gFailed; warning names $ReadOnlyDb"
+    } else {
+        Add-Result "G: READ_ONLY database is excluded (no error 3906)" "FAIL" "found=$gFound failed=$gFailed warnings=[$gWarn] -- read-only database was selected"
+    }
+}
+
+# ---- (h) Bracket-quoted @Tables finds the same statistics as the plain form ----
+if (-not $reg.ContainsKey("H1") -or -not $reg.ContainsKey("H2")) {
+    Add-Result "H: Bracket-quoted @Tables matches like the plain form" "FAIL" $regMissing
+} else {
+    $hPlain = Get-RegValue "H1" "StatsFound"; $hBracket = Get-RegValue "H2" "StatsFound"; $hSame = Get-RegValue "H1" "ExactSet"
+    if ($hPlain -ge 1 -and $hBracket -eq $hPlain -and $hSame -eq $true) {
+        Add-Result "H: Bracket-quoted @Tables matches like the plain form" "PASS" "exact ordered statistic set matches; plain=$hPlain bracketed=$hBracket"
+    } else {
+        Add-Result "H: Bracket-quoted @Tables matches like the plain form" "FAIL" "exact ordered set match=$hSame; plain=$hPlain bracketed=$hBracket"
+    }
+}
+
 # =====================================================================
 # REPORT
 # =====================================================================
@@ -463,6 +652,16 @@ BEGIN
 END;
 IF OBJECT_ID(N'dbo.$WhatIfTable') IS NOT NULL
     DROP TABLE dbo.$WhatIfTable;
+IF DB_ID(N'$CurrentDb') IS NOT NULL
+BEGIN
+    ALTER DATABASE [$CurrentDb] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE [$CurrentDb];
+END;
+IF DB_ID(N'$ReadOnlyDb') IS NOT NULL
+BEGIN
+    ALTER DATABASE [$ReadOnlyDb] SET READ_WRITE WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE [$ReadOnlyDb];
+END;
 "@
 Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query $cleanupSql -Db "master" -Timeout 60 | Out-Null
 
@@ -472,7 +671,7 @@ if ($ResultsPath) {
     $commit = (& git -C $RepoRoot rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-fA-F]{40}$') { throw 'Could not resolve the tested source commit.' }
     Write-StructuredLegacyResults -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $sqlStatus.Build `
-        -ServerAliveAtEnd $sqlStatus.Alive -Suite 'FreshStatQualification' -ExpectedCount 4 `
+        -ServerAliveAtEnd $sqlStatus.Alive -Suite 'FreshStatQualification' -ExpectedCount 8 `
         -Results @($results) -StartedAt $startedAt -EndedAt (Get-Date)
 }
 

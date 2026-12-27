@@ -685,7 +685,7 @@ EXEC dbo.sp_StatUpdate @Databases = N'$db', @TimeLimit = 60,
     @SortOrder = N'ROWS', @LogToTable = N'N', @Execute = N'N';
 "@
     $startCommandPublic =
-        $ProcSource -match "(?is)N', @TimeLimit = '\s*\+\s*CONVERT\(nvarchar\(10\), @i_time_limit\)" -and
+        $ProcSource -match "(?is)N', @TimeLimit = '\s*\+\s*(?:ISNULL\(\s*)?CONVERT\(nvarchar\(10\),\s*@i_time_limit\)" -and
         $ProcSource -match "(?is)N', @SortOrder = N'''\s*\+\s*@i_sort_order" -and
         $ProcSource -match "(?is)THEN N', @QueryStore = N'''\s*\+\s*@i_qs_metric"
     if ($r.ExitCode -eq 0 -and $startCommandPublic) {

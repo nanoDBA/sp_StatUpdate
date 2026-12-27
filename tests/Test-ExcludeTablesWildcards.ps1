@@ -16,9 +16,7 @@
     - ET4: Exact match      -- @ExcludeTables = 'dbo.ET_TableA'
            Only ET_TableA excluded; ET_TableB present in output.
     - ET5: Schema-missing pattern (no dot) -- @ExcludeTables = 'ET_TableA'
-           The proc matches schema.table LIKE pattern.  Without a dot,
-           the pattern cannot match 'dbo.ET_TableA', so ET_TableA should
-           remain in the output.
+           A bare table name excludes that table; ET_TableB remains in output.
     - ET6: No wildcard matches -- @ExcludeTables = 'dbo.DoesNotExist'
            Nothing excluded; all ET_ tables still appear in output.
 
@@ -376,13 +374,7 @@ else {
 
 # =====================================================================
 # ET5: Pattern without schema prefix ('ET_TableA' -- no dot)
-# The proc joins schema + '.' + table against the pattern.
-# 'ET_TableA' (no dot) can only match when the schema+table string
-# literally contains 'ET_TableA' with LIKE -- which 'dbo.ET_TableA' does
-# because LIKE '%ET_TableA%' would, but 'ET_TableA' alone is an anchor.
-# The proc uses: schema.table COLLATE DATABASE_DEFAULT LIKE pattern
-# So 'dbo.ET_TableA' LIKE 'ET_TableA' is FALSE (no wildcard, anchored).
-# Expected: ET_TableA still appears in output (pattern does not match).
+# A bare table name should exclude that table in any schema.
 # =====================================================================
 Write-Host "[Tests] ET5: schema-missing pattern 'ET_TableA' (no dot)..." -ForegroundColor Yellow
 
@@ -394,13 +386,11 @@ else {
     Add-Result "ET5: schema-less pattern -- proc runs" "PASS" "Tables in output: $($res.Tables -join ', ')"
 
     $hasA = $res.Tables -contains "ET_TableA"
-    # Without schema prefix and no wildcard, 'dbo.ET_TableA' LIKE 'ET_TableA' is FALSE
-    # so ET_TableA should NOT be excluded and should appear in output.
-    if ($hasA) {
-        Add-Result "ET5: ET_TableA present when pattern has no schema prefix" "PASS" "Pattern 'ET_TableA' (no dot) does not match 'dbo.ET_TableA'"
+    $hasB = $res.Tables -contains "ET_TableB"
+    if (-not $hasA -and $hasB) {
+        Add-Result "ET5: bare table name excludes matching table" "PASS" "ET_TableA excluded; ET_TableB remains"
     } else {
-        # If the proc does partial matching, ET_TableA may be excluded.  Document the behavior.
-        Add-Result "ET5: ET_TableA present when pattern has no schema prefix" "SKIP" "ET_TableA excluded -- pattern 'ET_TableA' matched 'dbo.ET_TableA' (proc does substring/partial match)"
+        Add-Result "ET5: bare table name excludes matching table" "FAIL" "ET_TableA present=$hasA; ET_TableB present=$hasB (expected false/true)"
     }
 }
 

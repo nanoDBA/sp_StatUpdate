@@ -15,8 +15,8 @@
       SC03: COMPLETED -- real-execute run exhausts all discovered stats for one table.
       SC04: NO_QUALIFYING_STATS -- impossibly high threshold on a freshly-updated table.
       SC05: TEMPDB_PRESSURE -- @MinTempdbFreeMB set impossibly high + @FailFast=1.
-      SC06: FAIL_FAST -- @FailFast=1 on a READ_ONLY database; UPDATE STATISTICS fails.
-      SC07: CONSECUTIVE_FAILURES -- 10+ consecutive failures on a READ_ONLY database.
+      SC06: FAIL_FAST -- @FailFast=1 with a statistic that cannot be updated (divide by zero).
+      SC07: CONSECUTIVE_FAILURES -- 10+ consecutive failing statistics (divide by zero).
       SC08: COMPLETED_WITH_SKIPPED_DBS -- a legacy-compatibility test DB forces
             a caught discovery error after database selection.
       SC09: NATURAL_END (mop-up transition state) -- NIGHTLY preset + impossibly high
@@ -436,12 +436,15 @@ Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query "
 
 # ------------------------------------------------------------------
 # SC06: FAIL_FAST
-#       @FailFast=1 on a READ_ONLY database.  UPDATE STATISTICS on
-#       a READ_ONLY database fails with "The database is read-only".
+#       @FailFast=1 with a statistic that cannot be updated.  The
+#       fixture has a statistic on a computed column (1000 / Val) and
+#       rows with Val = 0 added afterwards, so UPDATE STATISTICS on it
+#       fails with error 8134 (divide by zero).
 #       With @FailFast=1 the proc sets stop_reason = FAIL_FAST after
 #       the first failure.
-#       SKIP if setup fails or if proc's READ_ONLY filegroup guard
-#       skips the database entirely (returns NO_QUALIFYING_STATS).
+#       (Until READ_ONLY databases were excluded from the run, this
+#       check used a READ_ONLY database as its failure source.)
+#       SKIP if setup fails.
 # ------------------------------------------------------------------
 Write-Host "  SC06: FAIL_FAST" -ForegroundColor DarkGray
 $sc06Db = "SC06_FailFastTest_$(Get-Date -Format 'yyyyMMddHHmmss')"
@@ -461,26 +464,17 @@ if ($createDbR.ExitCode -ne 0) {
 
 if ($setupOk) {
     $populateR = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Db $sc06Db -Query "
-        CREATE TABLE dbo.FailFastTarget (ID int IDENTITY PRIMARY KEY, Val int NOT NULL);
+        CREATE TABLE dbo.FailFastTarget (ID int IDENTITY, Val int NOT NULL, Boom AS (1000 / Val));
         INSERT INTO dbo.FailFastTarget (Val)
-            SELECT TOP 3000 ABS(CHECKSUM(NEWID()) % 1000) FROM sys.all_columns;
+            SELECT TOP 3000 1 + ABS(CHECKSUM(NEWID()) % 1000) FROM sys.all_columns;
+        CREATE STATISTICS Stat_FailFastTarget_Boom ON dbo.FailFastTarget (Boom);
         UPDATE STATISTICS dbo.FailFastTarget;
         INSERT INTO dbo.FailFastTarget (Val)
-            SELECT TOP 3000 ABS(CHECKSUM(NEWID()) % 1000) FROM sys.all_columns;
+            SELECT TOP 3000 0 FROM sys.all_columns;
     " -Timeout 120
     if ($populateR.ExitCode -ne 0) {
         $setupOk = $false
         $skipMsg = "Could not populate test database: $($populateR.Output[0])"
-    }
-}
-
-if ($setupOk) {
-    $readOnlyR = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query "
-        ALTER DATABASE [$sc06Db] SET READ_ONLY WITH NO_WAIT;
-    " -Timeout 60
-    if ($readOnlyR.ExitCode -ne 0) {
-        $setupOk = $false
-        $skipMsg = "Could not set database READ_ONLY: $($readOnlyR.Output[0])"
     }
 }
 
@@ -503,11 +497,8 @@ if ($setupOk) {
         $sr = Get-StopReason -DataSet $r.DataSet
         if ($sr -eq "FAIL_FAST") {
             Add-Result "SC06: FAIL_FAST" "PASS" "StopReason=$sr"
-        } elseif ($sr -eq "NO_QUALIFYING_STATS") {
-            # Proc's READ_ONLY filegroup guard skipped the database -- this is also correct proc behavior
-            Add-Result "SC06: FAIL_FAST" "SKIP" "StopReason=$sr -- proc skipped READ_ONLY filegroups during discovery (expected proc behavior)"
         } else {
-            Add-Result "SC06: FAIL_FAST" "FAIL" "StopReason=$sr (expected FAIL_FAST or SKIP reason)"
+            Add-Result "SC06: FAIL_FAST" "FAIL" "StopReason=$sr (expected FAIL_FAST)"
         }
     }
 } else {
@@ -525,9 +516,13 @@ Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query "
 # SC07: CONSECUTIVE_FAILURES
 #       @i_max_consecutive_failures default is 10.  This is an @i_
 #       internal in v3 -- NOT a public parameter.  To trigger it,
-#       create a READ_ONLY database with 10+ qualifying stats so
-#       all UPDATE STATISTICS calls fail.  After 10 consecutive
-#       failures the proc stops.
+#       create a database with 10+ qualifying stats that all fail:
+#       each table has only a statistic on a computed column
+#       (1000 / Val) and rows with Val = 0 added afterwards, so every
+#       UPDATE STATISTICS fails with error 8134 (divide by zero).
+#       After 10 consecutive failures the proc stops.
+#       (Until READ_ONLY databases were excluded from the run, this
+#       check used a READ_ONLY database as its failure source.)
 #       NOTE: @MaxConsecutiveFailures is NOT valid in v3 -- passing it
 #       to the proc returns "not a parameter" error.  This is a finding
 #       documented in this test file.
@@ -554,28 +549,19 @@ if ($setupOk) {
     $buildSql = "USE [$sc07Db];"
     for ($i = 1; $i -le 15; $i++) {
         $buildSql += "
-            CREATE TABLE dbo.FailTbl${i} (ID int IDENTITY PRIMARY KEY, Val int NOT NULL);
+            CREATE TABLE dbo.FailTbl${i} (ID int IDENTITY, Val int NOT NULL, Boom AS (1000 / Val));
             INSERT INTO dbo.FailTbl${i} (Val)
-                SELECT TOP 500 ABS(CHECKSUM(NEWID()) % 100) FROM sys.all_columns;
+                SELECT TOP 500 1 + ABS(CHECKSUM(NEWID()) % 100) FROM sys.all_columns;
+            CREATE STATISTICS Stat_FailTbl${i}_Boom ON dbo.FailTbl${i} (Boom);
             UPDATE STATISTICS dbo.FailTbl${i};
             INSERT INTO dbo.FailTbl${i} (Val)
-                SELECT TOP 500 ABS(CHECKSUM(NEWID()) % 100) FROM sys.all_columns;"
+                SELECT TOP 500 0 FROM sys.all_columns;"
     }
     $populateR = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Db $sc07Db `
         -Query $buildSql -Timeout 120
     if ($populateR.ExitCode -ne 0) {
         $setupOk = $false
         $skipMsg = "Could not populate test database: $($populateR.Output[0])"
-    }
-}
-
-if ($setupOk) {
-    $readOnlyR = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query "
-        ALTER DATABASE [$sc07Db] SET READ_ONLY WITH NO_WAIT;
-    " -Timeout 60
-    if ($readOnlyR.ExitCode -ne 0) {
-        $setupOk = $false
-        $skipMsg = "Could not set database READ_ONLY: $($readOnlyR.Output[0])"
     }
 }
 
@@ -598,9 +584,6 @@ if ($setupOk) {
         $sr = Get-StopReason -DataSet $r.DataSet
         if ($sr -eq "CONSECUTIVE_FAILURES") {
             Add-Result "SC07: CONSECUTIVE_FAILURES" "PASS" "StopReason=$sr"
-        } elseif ($sr -eq "NO_QUALIFYING_STATS") {
-            # READ_ONLY filegroup guard skipped discovery -- same skip as SC06
-            Add-Result "SC07: CONSECUTIVE_FAILURES" "SKIP" "StopReason=$sr -- proc skipped READ_ONLY filegroups in discovery (expected proc behavior)"
         } else {
             Add-Result "SC07: CONSECUTIVE_FAILURES" "FAIL" "StopReason=$sr (expected CONSECUTIVE_FAILURES)"
         }
@@ -624,11 +607,13 @@ Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query "
 #       The proc comment says: "SINGLE_USER acquired by another
 #       session, taken offline, etc."
 #
-#       Strategy: set this disposable database to compatibility level 100.
-#       It remains ONLINE and accessible during initial selection, but the
-#       discovery query's STRING_SPLIT call is unavailable at that level.
-#       The resulting compilation error is caught by the per-database
-#       TRY/CATCH and reported as DB_SKIPPED. No race or session termination.
+#       Strategy: a second connection holds a schema lock on a table in this
+#       disposable database for the duration of the call, and the call sets
+#       LOCK_TIMEOUT.  The database passes selection, then discovery in it
+#       fails with error 1222, which the per-database TRY/CATCH reports as
+#       DB_SKIPPED.  The lock is taken before the call and released after it:
+#       no race or session termination.  (Compatibility level 100 used to
+#       force this; databases at that level are now processed.)
 #
 #       NOTE: a non-existent DB name is NOT the same as a skipped DB --
 #       the proc silently filters it at selection time with no warning.
@@ -674,15 +659,22 @@ if ($sc08SetupOk) {
     if ($populateR.ExitCode -ne 0) { $sc08SetupOk = $false }
 }
 
+$sc08Holder = $null
 if ($sc08SetupOk) {
-    $compatibilityR = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query "
-        ALTER DATABASE [$sc08Db] SET COMPATIBILITY_LEVEL = 100;" -Timeout 30
-    if ($compatibilityR.ExitCode -ne 0) { $sc08SetupOk = $false }
+    try {
+        $sc08Holder = [System.Data.SqlClient.SqlConnection]::new(
+            "Server=$Server,$Port;Database=$sc08Db;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30")
+        $sc08Holder.Open()
+        $sc08Lock = $sc08Holder.CreateCommand()
+        $sc08Lock.CommandText = "BEGIN TRANSACTION; ALTER TABLE dbo.SC08Tbl ADD HeldColumn int NULL;"
+        $null = $sc08Lock.ExecuteNonQuery()
+    } catch { $sc08SetupOk = $false }
 }
 
 if ($sc08SetupOk) {
-    # The target DB passes initial selection but its discovery query cannot compile.
+    # The target DB passes initial selection but its discovery times out on the held lock.
     $r = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query "
+        SET LOCK_TIMEOUT 3000;
         DECLARE @sr nvarchar(50), @wo nvarchar(max);
         EXEC dbo.sp_StatUpdate
             @Databases             = N'$Database,$sc08Db',
@@ -717,6 +709,9 @@ if ($sc08SetupOk) {
 } else {
     Add-Result "SC08: COMPLETED_WITH_SKIPPED_DBS" "SKIP" "Could not set up SC08 test database"
 }
+
+# Closing the connection rolls the held transaction back.
+if ($null -ne $sc08Holder) { $sc08Holder.Dispose() }
 
 Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query "
     IF DB_ID(N'$sc08Db') IS NOT NULL BEGIN

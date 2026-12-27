@@ -36,11 +36,114 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    3.11.6.2026.11.12 (Major.Minor.Patch.YYYY.MM.DD)
+Version:    3.12.0.2026.12.27 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
 
-History:    3.11.5.2026.11.11 - Record the qualification rule during discovery and
+History:    3.12.0.2026.12.27 - Fixes for defects found on 3.11.6:
+                            (1) The statistics object owned by a columnstore index
+                                (clustered or nonclustered) is no longer a candidate.
+                                It never gets a last_updated value, so the gh-550
+                                NEVER_UPDATED rescue qualified it on every run and
+                                UPDATE STATISTICS failed with error 35337 each time.
+                                Also excluded from temporal history co-scheduling.
+                                Column and rowstore-index statistics on the same
+                                tables are unaffected.
+                            (2) A database where nothing qualifies is no longer
+                                reported as skipped.  3.11.5 added qualify_reason to
+                                the staged INSERT...EXEC but not to the zero-row
+                                shape (@empty_disc_select), so every early exit
+                                raised Msg 213, which was swallowed as DB_SKIPPED and
+                                turned StopReason into COMPLETED_WITH_SKIPPED_DBS.
+                            (3) READ_ONLY databases are excluded from the selection
+                                with a message and a READ_ONLY_DATABASES entry in
+                                @WarningsOut, like AG secondaries.  Previously every
+                                statistic in them failed with error 3906 and the dry
+                                run listed the commands as if they would work.  When
+                                every selected database is READ_ONLY the run ends
+                                with an error and StopReason PARAMETER_ERROR.
+                            (4) @Tables accepts bracket-quoted names
+                                (N'[dbo].[Orders]', N'dbo.[Orders]', N'[Orders]'),
+                                as @Statistics does since gh-456.  Previously such a
+                                token matched nothing and the run reported success.
+                                The unquoted form is added to the list; the original
+                                token is kept, so existing calls match as before.
+                            (5) @WarningsCodesOut no longer carries LOW_UPTIME and
+                                BACKUP_RUNNING on every run: both IF blocks lacked
+                                BEGIN...END, so the code was appended unconditionally
+                                while the text warning was not.
+                            (6) Option values (@Preset, @TargetNorecompute, @SortOrder,
+                                @QueryStore, @FilteredStatsMode, @MopUpPass, the Y/N
+                                parameters, @Help) are trimmed and upper-cased once at
+                                entry.  N'both', N'rows' or N'y' used to pass validation
+                                and then match nothing in the binary-collation
+                                comparisons of the discovery SQL.
+                            (7) NULL for a Y/N parameter, @TargetNorecompute or
+                                @CriticalTablesFirst and negative values for the
+                                Query Store, @StaleHours, @ModificationThreshold,
+                                tempdb, AG and mop-up integers are rejected with the
+                                usual parameter error.  @Execute = NULL used to be a
+                                silent no-op and @QueryStoreTopPlans = -1 skipped every
+                                database while reporting success.
+                            (8) A partially stale incremental statistic is refreshed WITH
+                                RESAMPLE ON PARTITIONS(n).  FULLSCAN or SAMPLE with ON
+                                PARTITIONS (WEEKLY_FULL, WAREHOUSE, @StatisticsSample)
+                                failed with error 156; ten in a row stopped the run.
+                            (9) A @Databases list longer than 128 characters no longer
+                                kills every logged run with Msg 2628: the run-level
+                                CommandLog rows store the first 128 characters in
+                                DatabaseName (the full list stays in Command and
+                                ExtendedInfo).
+                            (10) Databases at compatibility level 100, 110 and 120 are
+                                maintained; they used to be skipped (the filter lists are
+                                now parsed in the procedure's own database).  A run in
+                                which nothing qualified because databases were skipped
+                                reports Status WARNING, not SUCCESS.
+                            (11) In a case-sensitive database, statistics whose
+                                schema.table.statistic names differ only by case are
+                                all updated.  The work table marked rows as processed
+                                by name under tempdb collation, so claiming one marked
+                                its case-variants too and they were never updated.
+                            (12) A percent sign in a schema, table or statistic name no
+                                longer raises Msg 2787 for every progress line: the
+                                line is passed as an argument, not as the RAISERROR
+                                format string.
+                            (13) Tables whose base storage is on a filegroup with an
+                                offline file are skipped in discovery, like tables on
+                                read-only filegroups.  They used to fail with error
+                                8653 on every run.
+                            (14) @Statistics is nvarchar(max) (was sysname): a
+                                comma-separated list longer than 128 characters was cut
+                                by the engine before the procedure saw it and the
+                                statistics past the cut were silently not updated.
+                                INTERFACE CHANGE: parameter type; @Help lists the new
+                                type.
+                            (15) Names in @Databases, @Tables or @Statistics that match
+                                nothing are reported (console WARNING, @WarningsOut
+                                UNMATCHED_DATABASES / _TABLES / _STATISTICS, code
+                                UNMATCHED_NAMES); the run continues.
+                            (16) @Help: any value other than 0 / N / empty / NULL shows
+                                the help; N'YES' or N'true' used to start a real run.
+                                The procedure sets ANSI_PADDING and
+                                CONCAT_NULL_YIELDS_NULL ON itself, as it does for
+                                ARITHABORT: with either OFF in the calling session the
+                                run died with error 1934 or skipped every database.  Writes to
+                                dbo.QueueStatistic (filtered index) carry OPTION (RECOMPILE),
+                                or they compile under the caller's settings once the queue
+                                table exists.
+                            (2) @MaxDOP no longer breaks two commands: ON PARTITIONS now follows
+                                RESAMPLE directly (error 156), and PERSIST_SAMPLE_PERCENT is
+                                only added next to FULLSCAN or SAMPLE (error 153 on critical
+                                tables).
+                            (17) NIGHTLY and WEEKLY_FULL preset defaults now activate adaptive
+                                 sampling. Discovery and per-stat sampling use the resolved
+                                 threshold and sample percent, including preset values.
+                            (18) @StaleHours help and debug output identify the threshold in
+                                 hours as an OR qualification; the predicate is unchanged.
+                            (19) @ExcludeTables now matches bare table names as well as
+                                 schema-qualified names in each discovery path.
+
+            3.11.5.2026.11.11 - Record the qualification rule during discovery and
                             use it for success and failure CommandLog rows.
                             Ascending-key rescue now reports ASCENDING_KEY;
                             Query Store boost remains in QSPriorityBoost but is
@@ -915,7 +1018,7 @@ ALTER PROCEDURE
     @JobName sysname = NULL,                        /* optional caller tag written to CONTEXT_INFO; appears in Extended Events + sys.dm_exec_requests */
 
     /* MODE 1: DIRECT -- pass specific statistics (skips DMV discovery) */
-    @Statistics sysname = NULL,                     /* 'Schema.Table.Stat' or 'Table.Stat', comma-separated */
+    @Statistics nvarchar(max) = NULL,               /* 'Schema.Table.Stat' or 'Table.Stat', comma-separated (was sysname: a list over 128 characters was cut silently) */
 
     /* MODE 2: DISCOVERY -- DMV-based candidate selection */
     @Preset nvarchar(20) = N'DEFAULT',              /* DEFAULT, NIGHTLY, WEEKLY_FULL, OLTP_LIGHT, WAREHOUSE */
@@ -1002,20 +1105,49 @@ BEGIN
     SET XACT_ABORT ON;
     SET ARITHABORT ON;
     SET NUMERIC_ROUNDABORT OFF;
+    /* The XML-method statements and CommandLog writes below need these two ON.
+       With either OFF in the calling session the run ended with raw error 1934
+       or skipped every database (DB_SKIPPED).  Set here like ARITHABORT; the
+       caller's settings are restored when the procedure returns. */
+    SET ANSI_PADDING ON;
+    SET CONCAT_NULL_YIELDS_NULL ON;
 
     DECLARE
-        @procedure_version varchar(20) = '3.11.6.2026.11.12',
-        @procedure_version_date datetime = '20261112',
+        @procedure_version varchar(20) = '3.12.0.2026.12.27',
+        @procedure_version_date datetime = '20261227',
         @procedure_name sysname = OBJECT_NAME(@@PROCID),
         @procedure_schema sysname = OBJECT_SCHEMA_NAME(@@PROCID);
 
     SELECT
         @Version = @procedure_version,
         @VersionDate = @procedure_version_date;
+
+    /* Option values: trim and upper-case once, before anything reads them.
+       Validation compares with the database collation (usually case-insensitive)
+       but the discovery SQL compares with Latin1_General_100_BIN2, so a value
+       such as N'both', N'rows' or N'y' passed validation and then matched
+       nothing: the option was silently ignored.  NULL stays NULL. */
+    SELECT
+        @Preset = UPPER(LTRIM(RTRIM(@Preset))),
+        @TargetNorecompute = UPPER(LTRIM(RTRIM(@TargetNorecompute))),
+        @SortOrder = UPPER(LTRIM(RTRIM(@SortOrder))),
+        @QueryStore = UPPER(LTRIM(RTRIM(@QueryStore))),
+        @FilteredStatsMode = UPPER(LTRIM(RTRIM(@FilteredStatsMode))),
+        @MopUpPass = UPPER(LTRIM(RTRIM(@MopUpPass))),
+        @SkipTablesWithNCCI = UPPER(@SkipTablesWithNCCI),
+        @SkipTablesWithCCI = UPPER(@SkipTablesWithCCI),
+        @CriticalTablesFirst = UPPER(@CriticalTablesFirst),
+        @LogToTable = UPPER(LTRIM(RTRIM(@LogToTable))),
+        @Execute = UPPER(LTRIM(RTRIM(@Execute))),
+        @StatsInParallel = UPPER(LTRIM(RTRIM(@StatsInParallel))),
+        @Help = UPPER(LTRIM(RTRIM(@Help)));
     /*#endregion 01-INIT */
 
     /*#region 02-HELP: Condensed table-driven help */
-    IF @Help IN (N'1', N'Y')
+    /* Any @Help value other than 0 / N / empty / NULL shows the help.  Previously
+       only 1 and Y did, and a value such as N'YES', N'true' or N'?' was ignored
+       and a real maintenance run started. */
+    IF @Help NOT IN (N'0', N'N', N'')
     BEGIN
         /* RS 1: Introduction */
         SELECT introduction = line_text
@@ -1061,7 +1193,7 @@ BEGIN
             [default] = r.default_value,
             description = r.description
         FROM (VALUES
-            (N'@Statistics',        N'sysname',       N'NULL',      N'Direct mode: Schema.Table.Stat (comma-separated)'),
+            (N'@Statistics',        N'nvarchar(max)', N'NULL',      N'Direct mode: Schema.Table.Stat (comma-separated)'),
             (N'@JobName',           N'sysname',       N'NULL',      N'Optional caller tag written to CONTEXT_INFO for XE and live session monitoring'),
             (N'@Preset',            N'nvarchar(20)',   N'DEFAULT',   N'DEFAULT, NIGHTLY, WEEKLY_FULL, OLTP_LIGHT, WAREHOUSE'),
             (N'@Databases',         N'nvarchar(max)',  N'NULL',      N'NULL=current DB. USER_DATABASES, ALL_DATABASES, wildcards, exclusions'),
@@ -1072,7 +1204,7 @@ BEGIN
             (N'@CriticalSamplePercent', N'tinyint',    N'NULL',      N'1-100 (100=FULLSCAN) for critical tables only'),
             (N'@CriticalTablesFirst', N'nchar(1)',     N'N',         N'Y = process critical tables before all others'),
             (N'@TargetNorecompute', N'nvarchar(10)',   N'BOTH',      N'BOTH=all stats (default), Y=NORECOMPUTE only, N=regular only'),
-            (N'@StaleHours',        N'int',            N'NULL',      N'Min hours since last update'),
+            (N'@StaleHours',        N'int',            N'NULL',      N'Hours since last update; an additional OR qualification'),
             (N'@QueryStore',        N'nvarchar(20)',   N'NULL',      N'OFF or metric: CPU, DURATION, READS, EXECUTIONS, etc.'),
             (N'@TimeLimit',         N'integer',        N'NULL',      N'Seconds. NULL=preset decides'),
             (N'@StopByTime',        N'nvarchar(8)',    N'NULL',      N'Absolute stop: HHMM or HH:MM:SS. Overrides @TimeLimit'),
@@ -1117,13 +1249,13 @@ BEGIN
             (N'PRESETS',       N'Packaged configs: DEFAULT=balanced, NIGHTLY=1h+QS+mop-up+adaptive-sampling(10min), WEEKLY_FULL=4h+FULLSCAN+adaptive-sampling(30min), OLTP_LIGHT=30m+high-thresh, WAREHOUSE=unlimited+FULLSCAN.  Bounded overrides when using a preset: @TimeLimit, @ModificationThreshold, @SortOrder, @StatisticsSample, @MopUpPass, @QueryStore, @LockTimeout -- these are wired to override preset internals.  All other params (e.g. @Databases, @Tables, @LogToTable) are independent of presets.'),
             (N'CONTEXT_INFO',  N'@JobName=NMyJobName sets CONTEXT_INFO on entry, restored on exit.  Visible in XE sessions, dm_exec_requests, and any session-level monitoring.'),
             (N'COLUMNSTORE',   N'@SkipTablesWithNCCI=Y (default) skips tables with nonclustered columnstore (plan stability).  @SkipTablesWithCCI=N (default) updates CCI tables.'),
-            (N'WARNINGS',      N'@WarningsCodesOut returns pipe-delimited codes for programmatic parsing.  @WarningsOut is human-readable.  Same codes appear in END row Summary/WarningsCodes element.  Policy: codes may be added in any release, never renamed/removed without a major version bump.  Current tokens: AG_SECONDARY_SERVER|ELASTIC_POOL|RCSI_VERSION_STORE|DEAD_WORKER_TIMEOUT_NULL_COERCED|EMPTY_STRING_PARAM|AZURE_SQL_DB|AZURE_SQL_MI|AZURE_SQL_EDGE|CASE_SENSITIVE_COLLATION|LOW_UPTIME|BACKUP_RUNNING|PEAK_HOURS|CONTAINER_MEMORY|DB_SKIPPED|RLS_DETECTED|RLS_CHECK_FAILED|WIDESTAT_CHECK_FAILED|FILTER_MISMATCH|FILTER_CHECK_FAILED|COLUMNSTORE_TABLES|COLUMNSTORE_CHECK_FAILED|COMPRESSED_CHECK_FAILED|COMPUTEDCOL_CHECK_FAILED|CDC_TABLES|REPLICATION_MAJORITY|PARALLEL_ORPHAN_BACKLOG|STALE_QUEUE_SWEEP|BACKUP_STARTED_MID_RUN|LOG_SPACE_HIGH|PERSIST_SAMPLE_INADEQUATE|IO_CORRUPTION|STOPBYTIME_OVERSHOOT|QS_FORCED_PLANS|TOCTOU_SKIPS|CONSECUTIVE_FAILURES_ELEVATED|SILENT_NOOP|QUEUE_ALREADY_SATISFIED'),
+            (N'WARNINGS',      N'@WarningsCodesOut returns pipe-delimited codes for programmatic parsing.  @WarningsOut is human-readable.  Same codes appear in END row Summary/WarningsCodes element.  Policy: codes may be added in any release, never renamed/removed without a major version bump.  Current tokens: AG_SECONDARY_SERVER|ELASTIC_POOL|RCSI_VERSION_STORE|DEAD_WORKER_TIMEOUT_NULL_COERCED|EMPTY_STRING_PARAM|AZURE_SQL_DB|AZURE_SQL_MI|AZURE_SQL_EDGE|CASE_SENSITIVE_COLLATION|LOW_UPTIME|BACKUP_RUNNING|PEAK_HOURS|UNMATCHED_NAMES|CONTAINER_MEMORY|DB_SKIPPED|RLS_DETECTED|RLS_CHECK_FAILED|WIDESTAT_CHECK_FAILED|FILTER_MISMATCH|FILTER_CHECK_FAILED|COLUMNSTORE_TABLES|COLUMNSTORE_CHECK_FAILED|COMPRESSED_CHECK_FAILED|COMPUTEDCOL_CHECK_FAILED|CDC_TABLES|REPLICATION_MAJORITY|PARALLEL_ORPHAN_BACKLOG|STALE_QUEUE_SWEEP|BACKUP_STARTED_MID_RUN|LOG_SPACE_HIGH|PERSIST_SAMPLE_INADEQUATE|IO_CORRUPTION|STOPBYTIME_OVERSHOOT|QS_FORCED_PLANS|TOCTOU_SKIPS|CONSECUTIVE_FAILURES_ELEVATED|SILENT_NOOP|QUEUE_ALREADY_SATISFIED'),
             (N'PARALLEL',      N'@StatsInParallel=Y. Requires dbo.Queue + dbo.QueueStatistic (auto-created). Run same EXEC from multiple Agent steps. AG-secondary guard and orphan-row sweep run at startup.'),
             (N'QUERY STORE',   N'@QueryStore=CPU/DURATION/READS/etc. to prioritize stats on high-workload tables.  WAITS filters to Buffer Latch, Buffer IO, Memory, Other Disk IO -- wait classes statistics quality can influence.  WAIT_CPU: CPU-scheduler waits (SOS_SCHEDULER_YIELD) -- wait-bound queries the runtime metrics miss.  OFF to disable.  NOTE: these metrics PRESELECT which stats to update BEFORE the run; they are not proof of a spill in the UPDATE STATISTICS statement itself -- see SPILL PROOF.'),
             (N'SPILL PROOF',   N'Query Store TEMPDB_SPILLS/WAITS/WAIT_CPU rank candidates BEFORE the run; they are NOT evidence about the generated UPDATE STATISTICS statements.  For truthful proof of a sort spill in the stats-update command, run sp_StatUpdate_XE_Session.sql: its sort_warning event is the proof surface (hash_warning is secondary context), correlatable to the CommandLog UPDATE_STATISTICS row by time + statement (gh-552).'),
             (N'MOP-UP',        N'@MopUpPass=Y: after priority pass, sweep any stat with modification_counter>0.  Needs @TimeLimit + @LogToTable=Y.'),
             (N'DIRECT MODE',   N'@Statistics=''Schema.Table.Stat'' for ad-hoc updates. Skips discovery.  Comma-separate for multiple.'),
-            (N'STALE HOURS',   N'@StaleHours=48 means skip stats updated within 48 hours.  Replaces v2 @DaysStaleThreshold/@HoursStaleThreshold.'),
+            (N'STALE HOURS',   N'@StaleHours=48 adds stats last updated at least 48 hours ago as candidates.  It is OR''d with @ModificationThreshold; it does not exclude recently updated stats that meet that threshold.  Replaces v2 @DaysStaleThreshold/@HoursStaleThreshold.'),
             (N'SCHEDULING',      N'SQL Agent job with @Preset=NIGHTLY + @StopByTime=0500 for a 5 AM deadline.  Use @MopUpPass=Y for thorough coverage.'),
             (N'NORECOMPUTE',     N'NORECOMPUTE flag is PRESERVED on update (not cleared).  To clear: manually DROP+CREATE the statistic.'),
             (N'COMMANDLOG',      N'Requires dbo.CommandLog from https://ola.hallengren.com/scripts/CommandLog.sql.  Set @LogToTable=N if not installed.'),
@@ -2492,6 +2624,28 @@ BEGIN
     END;
     IF @Tables IS NOT NULL AND LEN(LTRIM(RTRIM(@Tables))) = 0
         SET @Tables = NULL;
+
+    /* Bracket-quoted names in @Tables (e.g. N'[dbo].[Orders]') matched nothing:
+       the table filters compare each token literally with schema.table, and
+       object names carry no delimiters.  @Statistics already accepts brackets
+       (gh-456).  For every token that contains a bracket and parses as a quoted
+       name, ADD its unquoted form to the list.  The original token is kept, so
+       an existing call that names a table whose real name contains brackets
+       keeps matching exactly as before. */
+    IF @Tables IS NOT NULL AND CHARINDEX(N'[', @Tables) > 0
+    BEGIN
+        DECLARE @Tables_unquoted nvarchar(max) = N'';
+
+        SELECT @Tables_unquoted = @Tables_unquoted + N','
+             + ISNULL(PARSENAME(LTRIM(RTRIM(ss.value)), 2) + N'.', N'') + PARSENAME(LTRIM(RTRIM(ss.value)), 1)
+        FROM STRING_SPLIT(@Tables, N',') AS ss
+        WHERE CHARINDEX(N'[', ss.value) > 0
+        AND   PARSENAME(LTRIM(RTRIM(ss.value)), 1) IS NOT NULL
+        AND   PARSENAME(LTRIM(RTRIM(ss.value)), 3) IS NULL /* schema.table or table only */
+        AND   ISNULL(PARSENAME(LTRIM(RTRIM(ss.value)), 2) + N'.', N'') + PARSENAME(LTRIM(RTRIM(ss.value)), 1) <> LTRIM(RTRIM(ss.value));
+
+        SET @Tables = @Tables + @Tables_unquoted;
+    END;
     IF @ExcludeStatistics IS NOT NULL AND LEN(LTRIM(RTRIM(@ExcludeStatistics))) = 0
         SET @ExcludeStatistics = NULL;
     IF @ExcludeTables IS NOT NULL AND LEN(LTRIM(RTRIM(@ExcludeTables))) = 0
@@ -2518,10 +2672,11 @@ BEGIN
     INSERT INTO @errors (error_message, error_severity)
     SELECT N'The value for ' + c.param_name + N' is not supported.  Use Y or N.', 16
     FROM @yn_checks AS c
-    WHERE c.param_value NOT IN (N'Y', N'N');
+    WHERE c.param_value IS NULL /* NULL made NOT IN unknown: accepted, then every later = N'Y' test was false */
+    OR    c.param_value NOT IN (N'Y', N'N');
 
     /* Enum validation */
-    IF @TargetNorecompute NOT IN (N'Y', N'N', N'BOTH')
+    IF @TargetNorecompute IS NULL OR @TargetNorecompute NOT IN (N'Y', N'N', N'BOTH')
         INSERT INTO @errors (error_message, error_severity)
         VALUES (N'@TargetNorecompute must be Y, N, or BOTH.', 16);
 
@@ -2587,6 +2742,24 @@ BEGIN
         INSERT INTO @errors (error_message, error_severity)
         VALUES (N'@BatchLimit must be >= 1.', 16);
 
+    /* Negative values were accepted for these.  @QueryStoreTopPlans = -1 reached
+       TOP () in discovery, and the resulting error was swallowed as a skipped
+       database while the run reported success. */
+    INSERT INTO @errors (error_message, error_severity)
+    SELECT v.param_name + N' cannot be negative.', 16
+    FROM (VALUES
+        (N'@QueryStoreTopPlans', CONVERT(bigint, @QueryStoreTopPlans)),
+        (N'@QueryStoreMinExecutions', CONVERT(bigint, @QueryStoreMinExecutions)),
+        (N'@QueryStoreRecentHours', CONVERT(bigint, @QueryStoreRecentHours)),
+        (N'@StaleHours', CONVERT(bigint, @StaleHours)),
+        (N'@ModificationThreshold', @ModificationThreshold),
+        (N'@MinTempdbFreeMB', CONVERT(bigint, @MinTempdbFreeMB)),
+        (N'@MaxAGRedoQueueMB', CONVERT(bigint, @MaxAGRedoQueueMB)),
+        (N'@MaxAGWaitMinutes', CONVERT(bigint, @MaxAGWaitMinutes)),
+        (N'@MopUpMinRemainingSeconds', CONVERT(bigint, @MopUpMinRemainingSeconds))
+    ) AS v(param_name, param_value)
+    WHERE v.param_value < 0;
+
     IF @LongRunningThresholdMinutes IS NOT NULL AND @LongRunningThresholdMinutes < 1
         INSERT INTO @errors (error_message, error_severity)
         VALUES (N'@LongRunningThresholdMinutes must be >= 1.', 16);
@@ -2612,7 +2785,7 @@ BEGIN
         INSERT INTO @errors (error_message, error_severity)
         VALUES (N'@CriticalTablesFirst = Y requires @CriticalTables to specify which tables.', 16);
 
-    IF @CriticalTablesFirst NOT IN (N'Y', N'N')
+    IF @CriticalTablesFirst IS NULL OR @CriticalTablesFirst NOT IN (N'Y', N'N')
         INSERT INTO @errors (error_message, error_severity)
         VALUES (N'@CriticalTablesFirst must be Y or N.', 16);
 
@@ -3027,6 +3200,34 @@ BEGIN
     WHERE sd.Selected = 0;
 
     /*
+    Names in @Databases that match no online, accessible database used to be
+    ignored without a word when another name matched.  Warn (the run continues).
+    */
+    DECLARE @unmatched_databases nvarchar(max) = N'';
+
+    SELECT
+        @unmatched_databases = @unmatched_databases + sd.DatabaseItem + N', '
+    FROM @SelectedDatabases AS sd
+    WHERE sd.Selected = 1
+    AND   sd.DatabaseType IS NULL
+    AND   sd.AvailabilityGroup IS NULL
+    AND   NOT EXISTS
+          (
+              SELECT 1
+              FROM @tmpDatabases AS td
+              WHERE td.DatabaseName LIKE REPLACE(sd.DatabaseItem, N'_', N'[_]') COLLATE DATABASE_DEFAULT
+          );
+
+    IF LEN(@unmatched_databases) > 0
+    BEGIN
+        SET @unmatched_databases = LEFT(@unmatched_databases, LEN(@unmatched_databases) - 1);
+        RAISERROR(N'WARNING: @Databases name(s) matched no online, accessible database: %s', 10, 1, @unmatched_databases) WITH NOWAIT;
+        SET @warnings += N'UNMATCHED_DATABASES: ' + @unmatched_databases + N'; ';
+        IF ISNULL(@WarningsCodesOut, N'') NOT LIKE N'%UNMATCHED_NAMES%'
+            SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'UNMATCHED_NAMES';
+    END;
+
+    /*
     Default to current database if @Databases is NULL
     */
     IF @Databases IS NULL
@@ -3139,6 +3340,75 @@ BEGIN
             DatabasesProcessed = 0,
             DurationSeconds = DATEDIFF(SECOND, @start_time, SYSDATETIME()),
             StopReason = N'AG_SECONDARY',
+            RunLabel = @run_label,
+            Version = @procedure_version;
+        /* tracking issue: restore caller CONTEXT_INFO on early return */
+        IF @original_context_info IS NULL SET CONTEXT_INFO 0x; ELSE SET CONTEXT_INFO @original_context_info;
+        IF @StatsInParallel = N'N'
+            DELETE FROM dbo.StatUpdateLock WHERE Resource = N'sp_StatUpdate' AND SessionID = @@SPID;
+        RETURN 1;
+    END;
+
+    /*
+    ============================================================================
+    READ_ONLY DATABASE CHECK - Exclude databases that cannot be written to
+    ============================================================================
+    UPDATE STATISTICS in a READ_ONLY database always fails with error 3906.  The
+    read-only FILEGROUP checks in discovery (#65) do not cover this: a READ_ONLY
+    database reports its filegroups as writable.  Previously such a database was
+    selected, the dry run listed commands as if they would work, and every
+    statistic failed on every run.  Handled like AG secondaries: excluded from
+    the selection with a message, and reported as an error only when nothing
+    else is left to process.  (STANDBY databases are already excluded above.)
+    */
+    DECLARE
+        @read_only_count integer = 0,
+        @read_only_list nvarchar(max) = N'';
+
+    SELECT
+        @read_only_list = @read_only_list + td.DatabaseName + N', '
+    FROM @tmpDatabases AS td
+    WHERE td.Selected = 1
+    AND   EXISTS (SELECT 1 FROM sys.databases AS d WHERE d.name = td.DatabaseName AND d.is_read_only = 1);
+
+    UPDATE td
+    SET td.Selected = 0
+    FROM @tmpDatabases AS td
+    WHERE td.Selected = 1
+    AND   EXISTS (SELECT 1 FROM sys.databases AS d WHERE d.name = td.DatabaseName AND d.is_read_only = 1);
+
+    SELECT @read_only_count = ROWCOUNT_BIG();
+
+    IF @read_only_count > 0
+    BEGIN
+        SET @read_only_list = LEFT(@read_only_list, LEN(@read_only_list) - 1);
+
+        SELECT @database_count = COUNT(*)
+        FROM @tmpDatabases
+        WHERE Selected = 1;
+
+        SET @warnings += N'READ_ONLY_DATABASES: ' + CONVERT(nvarchar(10), @read_only_count) + N' excluded (' + @read_only_list + N'); ';
+    END;
+
+    IF @database_count = 0
+    AND @read_only_count > 0
+    BEGIN
+        RAISERROR(N'All selected databases are READ_ONLY (%s). Statistics cannot be updated in a read-only database.', 16, 1, @read_only_list) WITH NOWAIT;
+        SET @StopReasonOut = N'PARAMETER_ERROR';
+        SET @StatsFoundOut = 0;
+        SET @StatsProcessedOut = 0;
+        SET @StatsSucceededOut = 0;
+        SET @StatsFailedOut = 0;
+        SET @StatsRemainingOut = 0;
+        SET @DurationSecondsOut = DATEDIFF(SECOND, @start_time, SYSDATETIME());
+        SELECT
+            Status = N'ERROR',
+            StatusMessage = N'All selected databases are READ_ONLY.',
+            StatsFound = 0, StatsProcessed = 0, StatsSucceeded = 0, StatsFailed = 0,
+            StatsToctou = 0, StatsSkipped = 0, StatsRemaining = 0,
+            DatabasesProcessed = 0,
+            DurationSeconds = DATEDIFF(SECOND, @start_time, SYSDATETIME()),
+            StopReason = N'PARAMETER_ERROR',
             RunLabel = @run_label,
             Version = @procedure_version;
         /* tracking issue: restore caller CONTEXT_INFO on early return */
@@ -3316,6 +3586,11 @@ BEGIN
         RAISERROR(N'AG Warning:  %d database(s) excluded (secondary replicas)', 10, 1, @ag_secondary_count) WITH NOWAIT;
     END;
 
+    IF @read_only_count > 0
+    BEGIN
+        RAISERROR(N'Read-only:   %d database(s) excluded (READ_ONLY, statistics cannot be updated): %s', 10, 1, @read_only_count, @read_only_list) WITH NOWAIT;
+    END;
+
     RAISERROR(N'', 10, 1) WITH NOWAIT;
     RAISERROR(N'Parameters:', 10, 1) WITH NOWAIT;
     RAISERROR(N'  @Databases               = %s', 10, 1, @Databases_display) WITH NOWAIT;
@@ -3481,7 +3756,7 @@ BEGIN
 
         IF @StaleHours IS NOT NULL
         BEGIN
-            RAISERROR(N'  OR days since update >= %d', 10, 1, @StaleHours) WITH NOWAIT;
+            RAISERROR(N'  OR hours since update >= %d', 10, 1, @StaleHours) WITH NOWAIT;
         END;
     END;
 
@@ -3516,9 +3791,14 @@ BEGIN
     FROM sys.dm_os_schedulers
     WHERE status = N'VISIBLE ONLINE';
 
+    /* BEGIN...END was missing on this IF and on the backup IF below, so the code
+       token was appended to @WarningsCodesOut on every run while the text
+       warning was not: every run reported LOW_UPTIME and BACKUP_RUNNING. */
     IF @hw_uptime_hours < 24
+    BEGIN
         SET @warnings += N'LOW_UPTIME: SQL Server restarted < 24h ago; ';
         SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'LOW_UPTIME';
+    END;
 
     DECLARE @active_backups int = 0;
     SELECT @active_backups = COUNT(*)
@@ -3526,8 +3806,10 @@ BEGIN
     WHERE r.command LIKE N'BACKUP%';
 
     IF @active_backups > 0
+    BEGIN
         SET @warnings += N'BACKUP_RUNNING: ' + CONVERT(nvarchar(10), @active_backups) + N' backup(s) active; ';
         SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'BACKUP_RUNNING';
+    END;
 
     /* #184: Peak hours plan cache warning -- UPDATE STATISTICS clears plan cache entries
        for affected tables, which can cause recompilations during peak load. */
@@ -3931,14 +4213,14 @@ BEGIN
         )
         VALUES
         (
-            ISNULL(@Databases, DB_NAME()),
+            LEFT(ISNULL(@Databases, DB_NAME()), 128), /* CommandLog.DatabaseName is sysname: a longer @Databases list raised Msg 2628 and killed every real run */
             N'dbo',
             N'sp_StatUpdate',
             N'P',
             N'EXECUTE dbo.sp_StatUpdate @Databases = N''' + ISNULL(@Databases, DB_NAME()) + N''''
                 + CASE WHEN @Tables IS NOT NULL THEN N', @Tables = N''' + @Tables + N'''' ELSE N'' END
                 + CASE WHEN @Statistics IS NOT NULL THEN N', @Statistics = N''' + @Statistics + N'''' ELSE N'' END
-                + N', @TimeLimit = ' + CONVERT(nvarchar(10), @i_time_limit)
+                + N', @TimeLimit = ' + ISNULL(CONVERT(nvarchar(10), @i_time_limit), N'NULL')
                 + N', @SortOrder = N''' + @i_sort_order + N''''
                 + CASE WHEN @i_qs_enabled = 1 THEN N', @QueryStore = N''' + @i_qs_metric + N'''' ELSE N'' END
                 + N';',
@@ -4067,12 +4349,12 @@ BEGIN
     QUERY COMMANDLOG FOR LONG-RUNNING STATS (adaptive sampling)
     ============================================================================
     */
-    IF  @LongRunningThresholdMinutes IS NOT NULL
+    IF  @i_long_running_threshold_min IS NOT NULL
     AND @commandlog_exists = 1
     BEGIN
         /*
-        Find stats that historically took longer than @LongRunningThresholdMinutes.
-        These will get a forced sample rate of @LongRunningSamplePercent.
+        Find stats that historically took longer than the resolved preset/parameter threshold.
+        These will get a forced sample rate of the resolved preset/parameter sample percent.
         Also includes stats that were killed (EndTime IS NULL but ErrorNumber set).
         Uses CTE to extract stat name from XML before GROUP BY (XML methods not allowed in GROUP BY).
 
@@ -4100,7 +4382,7 @@ BEGIN
             WHERE cl.CommandType = N'UPDATE_STATISTICS'
             AND   (
                       /*Stats that exceeded threshold*/
-                      DATEDIFF(MINUTE, cl.StartTime, ISNULL(cl.EndTime, SYSDATETIME())) >= @LongRunningThresholdMinutes
+                      DATEDIFF(MINUTE, cl.StartTime, ISNULL(cl.EndTime, SYSDATETIME())) >= @i_long_running_threshold_min
                       /*Or stats that were killed/failed (EndTime NULL but error exists)*/
                       OR (cl.EndTime IS NULL AND cl.ErrorNumber IS NOT NULL)
                   )
@@ -4137,8 +4419,8 @@ BEGIN
         BEGIN
             DECLARE @lr_msg nvarchar(500);
             SET @lr_msg = N'Adaptive Sampling: Found ' + CONVERT(nvarchar(10), @long_running_count) +
-                          N' stats with historical duration >= ' + CONVERT(nvarchar(10), @LongRunningThresholdMinutes) +
-                          N' min (will use ' + CONVERT(nvarchar(10), @LongRunningSamplePercent) + N'%% sample)';
+                          N' stats with historical duration >= ' + CONVERT(nvarchar(10), @i_long_running_threshold_min) +
+                          N' min (will use ' + CONVERT(nvarchar(10), @i_long_running_sample_pct) + N'%% sample)';
             RAISERROR(@lr_msg, 10, 1) WITH NOWAIT;
             RAISERROR(N'', 10, 1) WITH NOWAIT;
         END;
@@ -4359,6 +4641,23 @@ BEGIN
     RAISERROR(N'Mode: %s', 10, 1, @mode) WITH NOWAIT;
     RAISERROR(N'', 10, 1) WITH NOWAIT;
 
+    /* Parse filter lists once in the procedure database context. Dynamic discovery
+       switches to each target database, where STRING_SPLIT isn't available below
+       compatibility level 130. Local temp tables remain visible to sp_executesql. */
+    CREATE TABLE #sp_StatUpdate_Tables (value nvarchar(max) NOT NULL);
+    CREATE TABLE #sp_StatUpdate_ExcludeTables (value nvarchar(max) NOT NULL);
+    CREATE TABLE #sp_StatUpdate_ExcludeStatistics (value nvarchar(max) NOT NULL);
+    CREATE TABLE #sp_StatUpdate_CriticalTables (value nvarchar(max) NOT NULL);
+
+    IF @Tables IS NOT NULL
+        INSERT INTO #sp_StatUpdate_Tables (value) SELECT value FROM STRING_SPLIT(@Tables, N',');
+    IF @ExcludeTables IS NOT NULL
+        INSERT INTO #sp_StatUpdate_ExcludeTables (value) SELECT value FROM STRING_SPLIT(@ExcludeTables, N',');
+    IF @ExcludeStatistics IS NOT NULL
+        INSERT INTO #sp_StatUpdate_ExcludeStatistics (value) SELECT value FROM STRING_SPLIT(@ExcludeStatistics, N',');
+    IF @CriticalTables IS NOT NULL
+        INSERT INTO #sp_StatUpdate_CriticalTables (value) SELECT value FROM STRING_SPLIT(@CriticalTables, N',');
+
     /* P2b startup QS check removed: always ran against master's QS (disabled).
        Per-database forced plan check at end-of-run (line ~8340) covers this correctly. */
 
@@ -4493,7 +4792,7 @@ SELECT
         WHEN @CriticalTables_param IS NOT NULL
              AND EXISTS (
                  SELECT 1
-                 FROM STRING_SPLIT(@CriticalTables_param COLLATE DATABASE_DEFAULT, N'','') AS ct
+                 FROM #sp_StatUpdate_CriticalTables AS ct
                  WHERE ((ISNULL(ps.parsed_schema, OBJECT_SCHEMA_NAME(s.object_id)) COLLATE DATABASE_DEFAULT) + N''.'' + (ISNULL(ps.parsed_table, OBJECT_NAME(s.object_id)) COLLATE DATABASE_DEFAULT)) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT
                     OR ISNULL(ps.parsed_table, OBJECT_NAME(s.object_id)) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT
              )
@@ -4513,7 +4812,7 @@ SELECT
         /* gh-511: Critical tables first */
         CASE WHEN @CriticalTablesFirst_param COLLATE Latin1_General_100_BIN2 = N''Y'' COLLATE Latin1_General_100_BIN2 THEN
             CASE WHEN @CriticalTables_param IS NOT NULL
-                 AND EXISTS (SELECT 1 FROM STRING_SPLIT(@CriticalTables_param COLLATE DATABASE_DEFAULT, N'','') AS ct
+                 AND EXISTS (SELECT 1 FROM #sp_StatUpdate_CriticalTables AS ct
                      WHERE ((ISNULL(ps.parsed_schema, OBJECT_SCHEMA_NAME(s.object_id)) COLLATE DATABASE_DEFAULT) + N''.'' + (ISNULL(ps.parsed_table, OBJECT_NAME(s.object_id)) COLLATE DATABASE_DEFAULT)) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT
                         OR ISNULL(ps.parsed_table, OBJECT_NAME(s.object_id)) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT)
             THEN 1 ELSE 0 END
@@ -4555,7 +4854,7 @@ AND   (
        OR NOT EXISTS
           (
               SELECT 1
-              FROM STRING_SPLIT(@ExcludeStatistics_param COLLATE DATABASE_DEFAULT, N'','') AS ex
+              FROM #sp_StatUpdate_ExcludeStatistics AS ex
               WHERE s.name COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ex.value)) COLLATE DATABASE_DEFAULT
                  OR s.name COLLATE DATABASE_DEFAULT = LTRIM(RTRIM(ex.value)) COLLATE DATABASE_DEFAULT
           )
@@ -4587,6 +4886,33 @@ OPTION (RECOMPILE);';
             WHERE ID = @CurrentDatabaseID;
 
         END; /* End of WHILE database loop for DIRECT_STRING */
+
+        /* Name the @Statistics entries that selected nothing (misspelled, or
+           filtered out by @TargetNorecompute / @ExcludeStatistics).  Previously
+           only a console count was printed and @WarningsOut stayed empty. */
+        DECLARE @unmatched_statistics nvarchar(max) = N'';
+
+        SELECT
+            @unmatched_statistics = @unmatched_statistics
+                + ISNULL(ps.parsed_schema + N'.', N'') + ISNULL(ps.parsed_table + N'.', N'') + ps.parsed_stat + N', '
+        FROM #parsed_stats AS ps
+        WHERE NOT EXISTS
+              (
+                  SELECT 1
+                  FROM #stats_to_process AS stp
+                  WHERE stp.stat_name = ps.parsed_stat
+                  AND   (ps.parsed_table IS NULL OR stp.table_name = ps.parsed_table)
+                  AND   (ps.parsed_schema IS NULL OR stp.schema_name = ps.parsed_schema)
+              );
+
+        IF LEN(@unmatched_statistics) > 0
+        BEGIN
+            SET @unmatched_statistics = LEFT(@unmatched_statistics, LEN(@unmatched_statistics) - 1);
+            RAISERROR(N'WARNING: @Statistics entries selected no statistic: %s', 10, 1, @unmatched_statistics) WITH NOWAIT;
+            SET @warnings += N'UNMATCHED_STATISTICS: ' + @unmatched_statistics + N'; ';
+            IF ISNULL(@WarningsCodesOut, N'') NOT LIKE N'%UNMATCHED_NAMES%'
+                SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'UNMATCHED_NAMES';
+        END;
 
         DROP TABLE #parsed_stats;
 
@@ -4734,18 +5060,17 @@ OPTION (RECOMPILE);';
             ========================================================================
             Show compatibility level, effective CE version, and relevant db-scoped configs.
             */
+            DECLARE @db_compat_level int;
+            SELECT @db_compat_level = compatibility_level
+            FROM sys.databases
+            WHERE name = @CurrentDatabaseName;
+
             IF @Debug = 1
             BEGIN
                 DECLARE
-                    @db_compat_level int,
                     @db_ce_version int,
                     @db_legacy_ce bit = 0,
                     @db_env_sql nvarchar(max);
-
-                /* Get compatibility level */
-                SELECT @db_compat_level = compatibility_level
-                FROM sys.databases
-                WHERE name = @CurrentDatabaseName;
 
                 /* Calculate effective CE version */
                 SET @db_ce_version = CASE
@@ -4889,7 +5214,13 @@ OPTION (RECOMPILE);';
                     N'                        is_published = CONVERT(bit, NULL),' + CHAR(13)+CHAR(10) +
                     N'                        is_tracked_by_cdc = CONVERT(bit, NULL),' + CHAR(13)+CHAR(10) +
                     N'                        temporal_type = CONVERT(tinyint, NULL),' + CHAR(13)+CHAR(10) +
-                    N'                        priority = CONVERT(bigint, NULL)' + CHAR(13)+CHAR(10) +
+                    N'                        priority = CONVERT(bigint, NULL),' + CHAR(13)+CHAR(10) +
+                    /* Same class of bug as is_critical above: 3.11.5 added qualify_reason
+                       to the staged INSERT + FINAL SELECT but not to this empty-path
+                       shape, so every zero-candidate/zero-qualify early exit failed the
+                       INSERT...EXECUTE column-count check (Msg 213) and the database was
+                       reported as skipped (DB_SKIPPED, COMPLETED_WITH_SKIPPED_DBS). */
+                    N'                        qualify_reason = CONVERT(nvarchar(40), NULL)' + CHAR(13)+CHAR(10) +
                     N'                    WHERE 1 = 0;';
 
 
@@ -5012,6 +5343,20 @@ OPTION (RECOMPILE);';
                 AND   o.type NOT IN (N''ET'', N''S'') /* Exclude external tables (#54) and system tables */
                 /* #55: Skip Stretch Database tables (deprecated, causes timeouts to Azure storage) */
                 AND   ISNULL(OBJECTPROPERTY(s.object_id, N''TableHasRemoteDataArchive''), 0) = 0
+                /* Skip the statistics object owned by a columnstore index itself
+                   (index type 5 = clustered, 6 = nonclustered columnstore).  It never
+                   gets a last_updated value, so the gh-550 NEVER_UPDATED rescue
+                   qualified it on every run, and UPDATE STATISTICS on it always
+                   fails with error 35337.  Column and rowstore-index statistics on
+                   the same table are still candidates. */
+                AND   NOT EXISTS
+                      (
+                          SELECT 1
+                          FROM sys.indexes AS csx
+                          WHERE csx.object_id = s.object_id
+                          AND   csx.index_id = s.stats_id
+                          AND   csx.type IN (5, 6)
+                      )
                 /* Skip tables on READ_ONLY filegroups (#65) */
                 AND   NOT EXISTS
                       (
@@ -5021,7 +5366,9 @@ OPTION (RECOMPILE);';
                           JOIN sys.filegroups AS rfg ON rfg.data_space_id = rds.data_space_id
                           WHERE ri.object_id = s.object_id
                           AND   ri.index_id IN (0, 1) /* heap or clustered -- the base storage */
-                          AND   rfg.is_read_only = 1
+                          AND   (rfg.is_read_only = 1
+                                 /* an OFFLINE filegroup cannot be read either: UPDATE STATISTICS fails with error 8653 on every run */
+                                 OR EXISTS (SELECT 1 FROM sys.database_files AS rdf WHERE rdf.data_space_id = rfg.data_space_id AND rdf.state <> 0))
                       )
                 /* NORECOMPUTE filter */
                 AND   (
@@ -5033,9 +5380,9 @@ OPTION (RECOMPILE);';
                 AND   (
                           @Tables_param IS NULL
                        OR ((OBJECT_SCHEMA_NAME(s.object_id) COLLATE DATABASE_DEFAULT) + N''.'' + (OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT)) COLLATE DATABASE_DEFAULT IN
-                          (SELECT LTRIM(RTRIM(ss.value)) COLLATE DATABASE_DEFAULT FROM STRING_SPLIT(@Tables_param COLLATE DATABASE_DEFAULT, N'','') AS ss)
+                          (SELECT LTRIM(RTRIM(ss.value)) COLLATE DATABASE_DEFAULT FROM #sp_StatUpdate_Tables AS ss)
                        OR OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT IN
-                          (SELECT LTRIM(RTRIM(ss.value)) COLLATE DATABASE_DEFAULT FROM STRING_SPLIT(@Tables_param COLLATE DATABASE_DEFAULT, N'','') AS ss)
+                          (SELECT LTRIM(RTRIM(ss.value)) COLLATE DATABASE_DEFAULT FROM #sp_StatUpdate_Tables AS ss)
                       )
                 /* Table exclusion filter */
                 AND   (
@@ -5043,8 +5390,9 @@ OPTION (RECOMPILE);';
                        OR NOT EXISTS
                           (
                               SELECT 1
-                              FROM STRING_SPLIT(@ExcludeTables_param COLLATE DATABASE_DEFAULT, N'','') AS ex
-                              WHERE ((OBJECT_SCHEMA_NAME(s.object_id) COLLATE DATABASE_DEFAULT) + N''.'' + (OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT)) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ex.value)) COLLATE DATABASE_DEFAULT
+                              FROM #sp_StatUpdate_ExcludeTables AS ex
+                               WHERE ((OBJECT_SCHEMA_NAME(s.object_id) COLLATE DATABASE_DEFAULT) + N''.'' + (OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT)) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ex.value)) COLLATE DATABASE_DEFAULT
+                                  OR OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ex.value)) COLLATE DATABASE_DEFAULT
                           )
                       )
                 /* Statistics exclusion filter */
@@ -5053,7 +5401,7 @@ OPTION (RECOMPILE);';
                        OR NOT EXISTS
                           (
                               SELECT 1
-                              FROM STRING_SPLIT(@ExcludeStatistics_param COLLATE DATABASE_DEFAULT, N'','') AS ex
+                              FROM #sp_StatUpdate_ExcludeStatistics AS ex
                               WHERE s.name COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ex.value)) COLLATE DATABASE_DEFAULT
                                  OR s.name COLLATE DATABASE_DEFAULT = LTRIM(RTRIM(ex.value)) COLLATE DATABASE_DEFAULT
                           )
@@ -6020,7 +6368,11 @@ OPTION (RECOMPILE);';
                 END;
 
 ';
-                SET @staged_sql = @staged_sql + @qs_phase6_sql + N'
+                SET @qs_phase6_resolved = @qs_phase6_sql;
+                IF @db_compat_level <= 100
+                    SET @qs_phase6_resolved = REPLACE(@qs_phase6_resolved, N'TRY_CONVERT(xml,', N'CONVERT(xml,');
+
+                SET @staged_sql = @staged_sql + @qs_phase6_resolved + N'
                 /*
                 ================================================================
                 FINAL: Return results with priority ordering
@@ -6042,7 +6394,7 @@ OPTION (RECOMPILE);';
                         WHEN @CriticalTables_param IS NOT NULL
                              AND EXISTS (
                                  SELECT 1
-                                 FROM STRING_SPLIT(@CriticalTables_param COLLATE DATABASE_DEFAULT, N'','') AS ct
+                                 FROM #sp_StatUpdate_CriticalTables AS ct
                                  WHERE schema_name + N''.'' + table_name COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT
                                     OR table_name COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT
                              )
@@ -6088,7 +6440,7 @@ OPTION (RECOMPILE);';
                             /* gh-511: Critical tables first -- when @CriticalTablesFirst=Y, process critical tables before everything else */
                             CASE WHEN @CriticalTablesFirst_param COLLATE Latin1_General_100_BIN2 = N''Y'' COLLATE Latin1_General_100_BIN2 THEN
                                 CASE WHEN @CriticalTables_param IS NOT NULL
-                                     AND EXISTS (SELECT 1 FROM STRING_SPLIT(@CriticalTables_param COLLATE DATABASE_DEFAULT, N'','') AS ct
+                                     AND EXISTS (SELECT 1 FROM #sp_StatUpdate_CriticalTables AS ct
                                          WHERE schema_name + N''.'' + table_name COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT
                                             OR table_name COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT)
                                 THEN 1 ELSE 0 END
@@ -6539,7 +6891,7 @@ OPTION (RECOMPILE);';
                 DECLARE @db_skip_msg nvarchar(4000) =
                     N'  WARNING: Skipping database ' + QUOTENAME(@CurrentDatabaseName) +
                     N' - ' + ERROR_MESSAGE();
-                RAISERROR(@db_skip_msg, 10, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 10, 1, @db_skip_msg) WITH NOWAIT;
                 /* #204: Add per-database skip to @WarningsOut */
                 SET @warnings += N'DB_SKIPPED: ' + @CurrentDatabaseName + N'; ';
                 SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'DB_SKIPPED';
@@ -6569,6 +6921,79 @@ OPTION (RECOMPILE);';
         The warning fires per (token, database) pair where multiple schemas are matched.
         Compatible with SQL 2016 (uses FOR XML PATH instead of STRING_AGG).
         */
+        /* @Tables names that match no table in any selected database used to be
+           ignored without a word.  Warn (the run continues).  Bracket-quoted
+           tokens are skipped: their unquoted form is in the list and is checked. */
+        IF @Tables IS NOT NULL
+        BEGIN
+            DECLARE
+                @unmatched_tables nvarchar(max) = N'',
+                @tables_check_sql nvarchar(max),
+                @tables_check_db sysname,
+                @tables_check_id int = 0;
+
+            CREATE TABLE #tables_tokens (token nvarchar(1000) NOT NULL, matched bit NOT NULL DEFAULT 0);
+
+            INSERT INTO #tables_tokens (token)
+            SELECT DISTINCT LTRIM(RTRIM(ss.value))
+            FROM STRING_SPLIT(@Tables, N',') AS ss
+            WHERE LTRIM(RTRIM(ss.value)) <> N''
+            AND   NOT (CHARINDEX(N'[', ss.value) > 0
+                       AND PARSENAME(LTRIM(RTRIM(ss.value)), 1) IS NOT NULL
+                       AND PARSENAME(LTRIM(RTRIM(ss.value)), 3) IS NULL);
+
+            BEGIN TRY
+                WHILE 1 = 1
+                BEGIN
+                    SELECT TOP (1)
+                        @tables_check_id = td.ID,
+                        @tables_check_db = td.DatabaseName
+                    FROM @tmpDatabases AS td
+                    WHERE td.Selected = 1
+                    AND   td.ID > @tables_check_id
+                    ORDER BY td.ID;
+
+                    IF @@ROWCOUNT = 0 BREAK;
+
+                    SET @tables_check_sql = N'
+                        USE ' + QUOTENAME(@tables_check_db) + N';
+                        UPDATE tt
+                        SET tt.matched = 1
+                        FROM #tables_tokens AS tt
+                        WHERE tt.matched = 0
+                        AND   EXISTS
+                              (
+                                  SELECT 1
+                                  FROM sys.objects AS o
+                                  WHERE o.type IN (N''U'', N''V'')
+                                  AND   (
+                                            o.name COLLATE DATABASE_DEFAULT = tt.token COLLATE DATABASE_DEFAULT
+                                         OR (SCHEMA_NAME(o.schema_id) COLLATE DATABASE_DEFAULT + N''.'' + o.name COLLATE DATABASE_DEFAULT) = tt.token COLLATE DATABASE_DEFAULT
+                                        )
+                              );';
+                    EXECUTE sys.sp_executesql @tables_check_sql;
+                END;
+
+                SELECT @unmatched_tables = @unmatched_tables + tt.token + N', '
+                FROM #tables_tokens AS tt
+                WHERE tt.matched = 0;
+            END TRY
+            BEGIN CATCH
+                SET @unmatched_tables = N''; /* diagnostic only: never fail the run */
+            END CATCH;
+
+            DROP TABLE #tables_tokens;
+
+            IF LEN(@unmatched_tables) > 0
+            BEGIN
+                SET @unmatched_tables = LEFT(@unmatched_tables, LEN(@unmatched_tables) - 1);
+                RAISERROR(N'WARNING: @Tables name(s) matched no table in the selected database(s): %s', 10, 1, @unmatched_tables) WITH NOWAIT;
+                SET @warnings += N'UNMATCHED_TABLES: ' + @unmatched_tables + N'; ';
+                IF ISNULL(@WarningsCodesOut, N'') NOT LIKE N'%UNMATCHED_NAMES%'
+                    SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'UNMATCHED_NAMES';
+            END;
+        END;
+
         IF @Tables IS NOT NULL AND EXISTS (SELECT 1 FROM #stats_to_process)
         BEGIN
             DECLARE @ambig_warning nvarchar(max) = N'';
@@ -6676,6 +7101,15 @@ OPTION (RECOMPILE);';
                 JOIN sys.tables AS ht ON ht.object_id = hs.object_id
                 CROSS APPLY sys.dm_db_stats_properties(hs.object_id, hs.stats_id) AS sp
                 WHERE ht.temporal_type = 1
+                /* The statistics object owned by a columnstore index cannot be updated
+                   (error 35337) -- history tables are commonly clustered columnstore. */
+                AND   NOT EXISTS (
+                    SELECT 1
+                    FROM sys.indexes AS csx
+                    WHERE csx.object_id = hs.object_id
+                    AND   csx.index_id = hs.stats_id
+                    AND   csx.type IN (5, 6)
+                )
                 AND   ht.object_id IN (
                     SELECT ct.history_table_id
                     FROM sys.tables AS ct
@@ -6890,7 +7324,7 @@ OPTION (RECOMPILE);';
                         Command, CommandType, StartTime, EndTime, ExtendedInfo
                     )
                     SELECT
-                        ISNULL(@Databases, DB_NAME()), N'dbo', N'sp_StatUpdate', N'P',
+                        LEFT(ISNULL(@Databases, DB_NAME()), 128), N'dbo', N'sp_StatUpdate', N'P',
                         N'sp_StatUpdate completed: NO_QUALIFYING_STATS',
                         N'SP_STATUPDATE_END',
                         @start_time,
@@ -6943,9 +7377,14 @@ OPTION (RECOMPILE);';
             Return summary result set even on early exit (0 qualifying stats).
             Without this, INSERT #Summary EXEC sp_StatUpdate gets no rows.
             */
+            /* A run in which a database was skipped is not a plain success: nothing
+               was checked in that database.  (Before, a run whose only database was
+               skipped reported SUCCESS / 'No statistics qualify for update'.) */
             SELECT
-                Status = N'SUCCESS',
-                StatusMessage = N'No statistics qualify for update',
+                Status = CASE WHEN @warnings LIKE N'%DB_SKIPPED:%' THEN N'WARNING' ELSE N'SUCCESS' END,
+                StatusMessage = CASE WHEN @warnings LIKE N'%DB_SKIPPED:%'
+                                     THEN N'No statistics qualify for update; database(s) skipped, see warnings'
+                                     ELSE N'No statistics qualify for update' END,
                 StatsFound = 0,
                 StatsProcessed = 0,
                 StatsSucceeded = 0,
@@ -7268,7 +7707,7 @@ OPTION (RECOMPILE);';
                                 Command, CommandType, StartTime, EndTime, ExtendedInfo
                             )
                             SELECT
-                                ISNULL(@Databases, DB_NAME()), N'dbo', N'sp_StatUpdate', N'P',
+                                LEFT(ISNULL(@Databases, DB_NAME()), 128), N'dbo', N'sp_StatUpdate', N'P',
                                 N'sp_StatUpdate completed: MAX_WORKERS',
                                 N'SP_STATUPDATE_END',
                                 @start_time,
@@ -7439,7 +7878,8 @@ OPTION (RECOMPILE);';
                           FROM sys.dm_exec_sessions AS ses
                           WHERE ses.session_id = qs.SessionID
                           AND   (qs.ClaimLoginTime IS NULL OR ses.login_time = qs.ClaimLoginTime)
-                      );
+                      )
+                OPTION (RECOMPILE); /* filtered index: compile after the SET options above apply */
                 SET @stale_queue_sweep_count = @@ROWCOUNT;
                 IF @stale_queue_sweep_count > 0
                 BEGIN
@@ -7456,7 +7896,8 @@ OPTION (RECOMPILE);';
                 */
                 DELETE FROM
                     dbo.QueueStatistic
-                WHERE QueueID = @queue_id;
+                WHERE QueueID = @queue_id
+                OPTION (RECOMPILE); /* filtered index: compile after the SET options above apply */
 
                 /*
                 Insert one row per table needing stats updates.
@@ -7549,7 +7990,8 @@ OPTION (RECOMPILE);';
                         stp.table_name,
                         stp.object_id,
                         cl_dur.avg_seconds_per_stat
-                ) AS tbl;
+                ) AS tbl
+                OPTION (RECOMPILE); /* filtered index: compile after the SET options above apply */
 
                 DECLARE
                     @Tables_queued integer = ROWCOUNT_BIG();
@@ -7604,7 +8046,7 @@ OPTION (RECOMPILE);';
                         Command, CommandType, StartTime, EndTime, ExtendedInfo
                     )
                     SELECT
-                        ISNULL(@Databases, DB_NAME()), N'dbo', N'sp_StatUpdate', N'P',
+                        LEFT(ISNULL(@Databases, DB_NAME()), 128), N'dbo', N'sp_StatUpdate', N'P',
                         N'sp_StatUpdate completed: QUEUE_INIT_ERROR',
                         N'SP_STATUPDATE_END',
                         @start_time,
@@ -7688,7 +8130,7 @@ OPTION (RECOMPILE);';
                         Command, CommandType, StartTime, EndTime, ExtendedInfo
                     )
                     SELECT
-                        ISNULL(@Databases, DB_NAME()), N'dbo', N'sp_StatUpdate', N'P',
+                        LEFT(ISNULL(@Databases, DB_NAME()), 128), N'dbo', N'sp_StatUpdate', N'P',
                         N'sp_StatUpdate completed: FINGERPRINT_CONFLICT',
                         N'SP_STATUPDATE_END',
                         @start_time,
@@ -8303,7 +8745,7 @@ OPTION (RECOMPILE);';
                                 WHEN @CriticalTables_param IS NOT NULL
                                      AND EXISTS (
                                          SELECT 1
-                                         FROM STRING_SPLIT(@CriticalTables_param COLLATE DATABASE_DEFAULT, N'','') AS ct
+                                         FROM #sp_StatUpdate_CriticalTables AS ct
                                          WHERE ((OBJECT_SCHEMA_NAME(s.object_id) COLLATE DATABASE_DEFAULT) + N''.'' + (OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT)) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT
                                             OR OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT
                                      )
@@ -8340,7 +8782,7 @@ OPTION (RECOMPILE);';
                                 /* gh-511: Critical tables first */
                                 CASE WHEN @CriticalTablesFirst_param COLLATE Latin1_General_100_BIN2 = N''Y'' COLLATE Latin1_General_100_BIN2 THEN
                                     CASE WHEN @CriticalTables_param IS NOT NULL
-                                         AND EXISTS (SELECT 1 FROM STRING_SPLIT(@CriticalTables_param COLLATE DATABASE_DEFAULT, N'','') AS ct
+                                         AND EXISTS (SELECT 1 FROM #sp_StatUpdate_CriticalTables AS ct
                                              WHERE ((OBJECT_SCHEMA_NAME(s.object_id) COLLATE DATABASE_DEFAULT) + N''.'' + (OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT)) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT
                                                 OR OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT)
                                     THEN 1 ELSE 0 END
@@ -8374,9 +8816,9 @@ OPTION (RECOMPILE);';
                         AND   (
                                   @Tables_param IS NULL
                                OR ((OBJECT_SCHEMA_NAME(s.object_id) COLLATE DATABASE_DEFAULT) + N''.'' + (OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT)) COLLATE DATABASE_DEFAULT IN
-                                  (SELECT LTRIM(RTRIM(ss.value)) COLLATE DATABASE_DEFAULT FROM STRING_SPLIT(@Tables_param COLLATE DATABASE_DEFAULT, N'','') AS ss)
+                                  (SELECT LTRIM(RTRIM(ss.value)) COLLATE DATABASE_DEFAULT FROM #sp_StatUpdate_Tables AS ss)
                                OR OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT IN
-                                  (SELECT LTRIM(RTRIM(ss.value)) COLLATE DATABASE_DEFAULT FROM STRING_SPLIT(@Tables_param COLLATE DATABASE_DEFAULT, N'','') AS ss)
+                                  (SELECT LTRIM(RTRIM(ss.value)) COLLATE DATABASE_DEFAULT FROM #sp_StatUpdate_Tables AS ss)
                               )
                         /* v2.28: Table exclusion filter (defense-in-depth) */
                         AND   (
@@ -8384,8 +8826,9 @@ OPTION (RECOMPILE);';
                                OR NOT EXISTS
                                   (
                                       SELECT 1
-                                      FROM STRING_SPLIT(@ExcludeTables_param COLLATE DATABASE_DEFAULT, N'','') AS ex
-                                      WHERE ((OBJECT_SCHEMA_NAME(s.object_id) COLLATE DATABASE_DEFAULT) + N''.'' + (OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT)) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ex.value)) COLLATE DATABASE_DEFAULT
+                                      FROM #sp_StatUpdate_ExcludeTables AS ex
+                                       WHERE ((OBJECT_SCHEMA_NAME(s.object_id) COLLATE DATABASE_DEFAULT) + N''.'' + (OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT)) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ex.value)) COLLATE DATABASE_DEFAULT
+                                          OR OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ex.value)) COLLATE DATABASE_DEFAULT
                                   )
                               )
                         /* v2.26: Statistics exclusion filter (was missing from lazy mop-up) */
@@ -8394,7 +8837,7 @@ OPTION (RECOMPILE);';
                                OR NOT EXISTS
                                   (
                                       SELECT 1
-                                      FROM STRING_SPLIT(@ExcludeStatistics_param COLLATE DATABASE_DEFAULT, N'','') AS ex
+                                      FROM #sp_StatUpdate_ExcludeStatistics AS ex
                                       WHERE s.name COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ex.value)) COLLATE DATABASE_DEFAULT
                                          OR s.name COLLATE DATABASE_DEFAULT = LTRIM(RTRIM(ex.value)) COLLATE DATABASE_DEFAULT
                                   )
@@ -8417,7 +8860,9 @@ OPTION (RECOMPILE);';
                                   JOIN sys.filegroups AS rfg ON rfg.data_space_id = rds.data_space_id
                                   WHERE ri.object_id = s.object_id
                                   AND   ri.index_id IN (0, 1)
-                                  AND   rfg.is_read_only = 1
+                                  AND   (rfg.is_read_only = 1
+                                         /* an OFFLINE filegroup cannot be read either: UPDATE STATISTICS fails with error 8653 on every run */
+                                         OR EXISTS (SELECT 1 FROM sys.database_files AS rdf WHERE rdf.data_space_id = rfg.data_space_id AND rdf.state <> 0))
                               )
                         /* gh-427: Per-type columnstore skip for lazy mop-up discovery */
                         AND   (
@@ -8503,7 +8948,8 @@ OPTION (RECOMPILE);';
                                 WHERE qs.QueueID = @queue_id
                                 AND   qs.DatabaseName = @claimed_table_database
                                 AND   qs.SchemaName = @claimed_table_schema
-                                AND   qs.ObjectName = @claimed_table_name;
+                                AND   qs.ObjectName = @claimed_table_name
+                                OPTION (RECOMPILE); /* filtered index: compile after the SET options above apply */
 
                                 /* tracking issue: emit BEFORE nulling the claim variables -- the
                                    previous ordering always rendered NULL.NULL. */
@@ -8543,7 +8989,8 @@ OPTION (RECOMPILE);';
                             WHERE qs.QueueID = @queue_id
                             AND   qs.DatabaseName = @claimed_table_database
                             AND   qs.SchemaName = @claimed_table_schema
-                            AND   qs.ObjectName = @claimed_table_name;
+                            AND   qs.ObjectName = @claimed_table_name
+                            OPTION (RECOMPILE); /* filtered index: compile after the SET options above apply */
 
                             SELECT
                                 @claimed_table_database = NULL,
@@ -8682,7 +9129,13 @@ OPTION (RECOMPILE);';
             WHERE stp.database_name = @current_database
             AND   stp.schema_name = @current_schema_name
             AND   stp.table_name = @current_table_name
-            AND   stp.stat_name = @current_stat_name;
+            AND   stp.stat_name = @current_stat_name
+            /* Names alone are not unique: this work table compares with tempdb
+               collation, so in a case-sensitive database dbo.Orders.ST_A and
+               dbo.orders.st_a were both marked processed when the first was
+               claimed, and the others were never updated. */
+            AND   stp.object_id = @current_object_id
+            AND   stp.stats_id = @current_stats_id;
         END;
 
         /*
@@ -8890,7 +9343,7 @@ OPTION (RECOMPILE);';
         ADAPTIVE SAMPLING: Check if this stat is historically long-running
         If so, override the sample rate with @LongRunningSamplePercent
         */
-        IF @LongRunningThresholdMinutes IS NOT NULL
+        IF @i_long_running_threshold_min IS NOT NULL
         BEGIN
             IF EXISTS
             (
@@ -9317,6 +9770,34 @@ OPTION (RECOMPILE);';
             END;
         END;
 
+        /* ON PARTITIONS is supported only with RESAMPLE. A partial incremental
+           refresh therefore takes precedence over FULLSCAN or SAMPLE; a full
+           update with no partition clause keeps the requested sampling mode. */
+        IF @on_partitions_clause <> N''
+        AND @with_clause NOT LIKE N'%RESAMPLE%'
+        BEGIN
+            SELECT
+                @with_clause = N'RESAMPLE',
+                @has_with_option = 1,
+                @sample_source = N'RESAMPLE_INCR';
+            IF @Debug = 1
+                RAISERROR(N'  Note: Incremental partition update requires RESAMPLE; replacing the requested sample option', 10, 1) WITH NOWAIT;
+        END;
+
+        /*
+        ON PARTITIONS must come immediately after RESAMPLE in the WITH clause,
+        before any other option (MAXDOP, NORECOMPUTE): "RESAMPLE, MAXDOP = 2 ON
+        PARTITIONS(3)" is error 156.
+        Valid:   WITH RESAMPLE ON PARTITIONS(2, 3), NORECOMPUTE
+        Invalid: WITH RESAMPLE, NORECOMPUTE ON PARTITIONS(2, 3)
+        (#215 F-1 fix)
+        */
+        IF @on_partitions_clause <> N''
+        BEGIN
+            SELECT
+                @with_clause += @on_partitions_clause;
+        END;
+
         /*
         MAXDOP (SQL 2016 SP2+, SQL 2017 CU3+)
         Only add if the server supports it - gracefully degrade on older builds
@@ -9351,7 +9832,7 @@ OPTION (RECOMPILE);';
         */
         IF  (@i_persist_sample_percent = N'Y' OR @sample_source = N'CRITICAL')  /* gh-512: auto-persist for critical tables */
         AND @supports_persist_sample = 1
-        AND @has_with_option = 1  /* Only add if FULLSCAN/SAMPLE already specified */
+        AND (@with_clause LIKE N'FULLSCAN%' OR @with_clause LIKE N'SAMPLE %')  /* needs a sample option; MAXDOP alone is error 153 */
         AND @with_clause NOT LIKE N'%RESAMPLE%'  /* RESAMPLE and PERSIST_SAMPLE_PERCENT conflict (Error 1052) */
         BEGIN
             SELECT
@@ -9366,19 +9847,6 @@ OPTION (RECOMPILE);';
             RAISERROR(N'  Note: @i_persist_sample_percent ignored - conflicts with RESAMPLE (Error 1052)', 10, 1) WITH NOWAIT;
         END;
         /* Note: @has_with_option=0 case now handled once at startup to reduce debug noise */
-
-        /*
-        ON PARTITIONS must come immediately after RESAMPLE in the WITH clause,
-        before any other options like NORECOMPUTE.
-        Valid:   WITH RESAMPLE ON PARTITIONS(2, 3), NORECOMPUTE
-        Invalid: WITH RESAMPLE, NORECOMPUTE ON PARTITIONS(2, 3)
-        (#215 F-1 fix)
-        */
-        IF @on_partitions_clause <> N''
-        BEGIN
-            SELECT
-                @with_clause += @on_partitions_clause;
-        END;
 
         /*
         NORECOMPUTE: Preserve the flag on stats that have it set
@@ -9530,7 +9998,7 @@ OPTION (RECOMPILE);';
             + LEFT(CONVERT(nvarchar(8), SYSDATETIME(), 108), 5)
             + @prog_eta_suffix;
 
-        RAISERROR(@progress_msg, 10, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 10, 1, @progress_msg) WITH NOWAIT; /* never as the format string: a % in a name raised Msg 2787 */
 
         /* SQL 2022+ plan feedback warning (#369) */
         IF @Debug = 1 AND ISNULL(@current_qs_active_feedback_count, 0) > 0
@@ -9539,7 +10007,7 @@ OPTION (RECOMPILE);';
                 + N' active plan feedback entries on '
                 + @current_schema_name + N'.' + @current_table_name
                 + N' -- stats update may reset CE/grant/DOP feedback';
-            RAISERROR(@progress_msg, 10, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @progress_msg) WITH NOWAIT; /* never as the format string: a % in a name raised Msg 2787 */
         END;
 
         /* CDC FULLSCAN log volume warning (#mzn) */
@@ -9632,7 +10100,9 @@ OPTION (RECOMPILE);';
                 WHERE stp.database_name = @current_database
                 AND   stp.schema_name = @current_schema_name
                 AND   stp.table_name = @current_table_name
-                AND   stp.stat_name = @current_stat_name;
+                AND   stp.stat_name = @current_stat_name
+                AND   stp.object_id = @current_object_id
+                AND   stp.stats_id = @current_stats_id;
 
                 CONTINUE;
             END;
@@ -9808,7 +10278,7 @@ OPTION (RECOMPILE);';
                     END CATCH;
                 END;
 
-                RAISERROR(@progress_msg, 10, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 10, 1, @progress_msg) WITH NOWAIT; /* never as the format string: a % in a name raised Msg 2787 */
 
                 /*
                 Update CommandLog with success (two-phase pattern: pre-exec INSERT already done above).
@@ -9949,7 +10419,7 @@ OPTION (RECOMPILE);';
                         )
                         VALUES
                         (
-                            ISNULL(@Databases, DB_NAME()),
+                            LEFT(ISNULL(@Databases, DB_NAME()), 128), /* CommandLog.DatabaseName is sysname: a longer @Databases list raised Msg 2628 and killed every real run */
                             N'dbo',
                             N'sp_StatUpdate',
                             N'P',
@@ -10401,7 +10871,8 @@ OPTION (RECOMPILE);';
                 WHERE qs.QueueID = @queue_id
                 AND   qs.DatabaseName = @claimed_table_database
                 AND   qs.SchemaName = @claimed_table_schema
-                AND   qs.ObjectName = @claimed_table_name;
+                AND   qs.ObjectName = @claimed_table_name
+                OPTION (RECOMPILE); /* filtered index: compile after the SET options above apply */
 
                 IF @Debug = 1
                 BEGIN
@@ -10459,7 +10930,9 @@ OPTION (RECOMPILE);';
                           JOIN sys.filegroups AS rfg ON rfg.data_space_id = rds.data_space_id
                           WHERE ri.object_id = s.object_id
                           AND   ri.index_id IN (0, 1)
-                          AND   rfg.is_read_only = 1
+                          AND   (rfg.is_read_only = 1
+                                 /* an OFFLINE filegroup cannot be read either: UPDATE STATISTICS fails with error 8653 on every run */
+                                 OR EXISTS (SELECT 1 FROM sys.database_files AS rdf WHERE rdf.data_space_id = rfg.data_space_id AND rdf.state <> 0))
                       )
                 AND   (
                           (@TargetNorecompute_param COLLATE Latin1_General_100_BIN2 = N''N'' COLLATE Latin1_General_100_BIN2 AND s.no_recompute = 0)
@@ -10470,9 +10943,9 @@ OPTION (RECOMPILE);';
                 AND   (
                           @Tables_param IS NULL
                        OR ((OBJECT_SCHEMA_NAME(s.object_id) COLLATE DATABASE_DEFAULT) + N''.'' + (OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT)) COLLATE DATABASE_DEFAULT IN
-                          (SELECT LTRIM(RTRIM(ss.value)) COLLATE DATABASE_DEFAULT FROM STRING_SPLIT(@Tables_param COLLATE DATABASE_DEFAULT, N'','') AS ss)
+                          (SELECT LTRIM(RTRIM(ss.value)) COLLATE DATABASE_DEFAULT FROM #sp_StatUpdate_Tables AS ss)
                        OR OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT IN
-                          (SELECT LTRIM(RTRIM(ss.value)) COLLATE DATABASE_DEFAULT FROM STRING_SPLIT(@Tables_param COLLATE DATABASE_DEFAULT, N'','') AS ss)
+                          (SELECT LTRIM(RTRIM(ss.value)) COLLATE DATABASE_DEFAULT FROM #sp_StatUpdate_Tables AS ss)
                       )
                 /* v2.26: Table exclusion filter (was missing from mop-up) */
                 AND   (
@@ -10480,8 +10953,9 @@ OPTION (RECOMPILE);';
                        OR NOT EXISTS
                           (
                               SELECT 1
-                              FROM STRING_SPLIT(@ExcludeTables_param COLLATE DATABASE_DEFAULT, N'','') AS ex
-                              WHERE ((OBJECT_SCHEMA_NAME(s.object_id) COLLATE DATABASE_DEFAULT) + N''.'' + (OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT)) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ex.value)) COLLATE DATABASE_DEFAULT
+                              FROM #sp_StatUpdate_ExcludeTables AS ex
+                               WHERE ((OBJECT_SCHEMA_NAME(s.object_id) COLLATE DATABASE_DEFAULT) + N''.'' + (OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT)) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ex.value)) COLLATE DATABASE_DEFAULT
+                                  OR OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ex.value)) COLLATE DATABASE_DEFAULT
                           )
                       )
                 /* v2.26: Statistics exclusion filter (was missing from mop-up) */
@@ -10490,7 +10964,7 @@ OPTION (RECOMPILE);';
                        OR NOT EXISTS
                           (
                               SELECT 1
-                              FROM STRING_SPLIT(@ExcludeStatistics_param COLLATE DATABASE_DEFAULT, N'','') AS ex
+                              FROM #sp_StatUpdate_ExcludeStatistics AS ex
                               WHERE s.name COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ex.value)) COLLATE DATABASE_DEFAULT
                                  OR s.name COLLATE DATABASE_DEFAULT = LTRIM(RTRIM(ex.value)) COLLATE DATABASE_DEFAULT
                           )
@@ -10677,7 +11151,7 @@ OPTION (RECOMPILE);';
                             WHEN @CriticalTables_param IS NOT NULL
                                  AND EXISTS (
                                      SELECT 1
-                                     FROM STRING_SPLIT(@CriticalTables_param COLLATE DATABASE_DEFAULT, N'','') AS ct
+                                     FROM #sp_StatUpdate_CriticalTables AS ct
                                      WHERE ((OBJECT_SCHEMA_NAME(s.object_id) COLLATE DATABASE_DEFAULT) + N''.'' + (OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT)) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT
                                         OR OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT
                                  )
@@ -10714,7 +11188,7 @@ OPTION (RECOMPILE);';
                             /* gh-511: Critical tables first */
                             CASE WHEN @CriticalTablesFirst_param COLLATE Latin1_General_100_BIN2 = N''Y'' COLLATE Latin1_General_100_BIN2 THEN
                                 CASE WHEN @CriticalTables_param IS NOT NULL
-                                     AND EXISTS (SELECT 1 FROM STRING_SPLIT(@CriticalTables_param COLLATE DATABASE_DEFAULT, N'','') AS ct
+                                     AND EXISTS (SELECT 1 FROM #sp_StatUpdate_CriticalTables AS ct
                                          WHERE ((OBJECT_SCHEMA_NAME(s.object_id) COLLATE DATABASE_DEFAULT) + N''.'' + (OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT)) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT
                                             OR OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT)
                                 THEN 1 ELSE 0 END
@@ -10816,7 +11290,10 @@ OPTION (RECOMPILE);';
                 IF @i_qs_enabled = 1 AND @qs_phase6_sql IS NOT NULL AND @mop_up_found > 0
                 BEGIN
                     /* Same token REPLACEs the staged path applies to the assembled @staged_sql */
+                    SELECT @db_compat_level = compatibility_level FROM sys.databases WHERE name = @mop_up_db;
                     SET @qs_phase6_resolved = REPLACE(@qs_phase6_sql, N'{{MAX_GRANT_HINT}}', N';');
+                    IF @db_compat_level <= 100
+                        SET @qs_phase6_resolved = REPLACE(@qs_phase6_resolved, N'TRY_CONVERT(xml,', N'CONVERT(xml,');
                     SET @qs_phase6_resolved = REPLACE(@qs_phase6_resolved, N'{{TEMPDB_SPILLS_EXPR}}',
                         CASE WHEN @sql_major_version >= 14 THEN N'SUM(CONVERT(bigint, qsrs2.avg_tempdb_space_used * qsrs2.count_executions))' ELSE N'CONVERT(bigint, 0)' END);
                     SET @qs_phase6_resolved = REPLACE(@qs_phase6_resolved, N'{{TEMPDB_SPILLS_ORDER}}',
@@ -10960,7 +11437,8 @@ OPTION (RECOMPILE);';
                                   AND   stp.database_name = qs.DatabaseName COLLATE DATABASE_DEFAULT
                                   AND   stp.schema_name = qs.SchemaName COLLATE DATABASE_DEFAULT
                                   AND   stp.table_name = qs.ObjectName COLLATE DATABASE_DEFAULT
-                              );
+                              )
+                        OPTION (RECOMPILE); /* filtered index: compile after the SET options above apply */
 
                         DECLARE @phase_a_max_priority int = ISNULL(
                             (SELECT MAX(qs.TablePriority) FROM dbo.QueueStatistic AS qs WHERE qs.QueueID = @queue_id),
@@ -11001,7 +11479,8 @@ OPTION (RECOMPILE);';
                             stp.database_name,
                             stp.schema_name,
                             stp.table_name,
-                            stp.object_id;
+                            stp.object_id
+                        OPTION (RECOMPILE); /* filtered index: compile after the SET options above apply */
 
                         SET @mop_tables_queued = ROWCOUNT_BIG();
                     END TRY
@@ -11149,7 +11628,7 @@ OPTION (RECOMPILE);';
                         WHEN @CriticalTables_param IS NOT NULL
                              AND EXISTS (
                                  SELECT 1
-                                 FROM STRING_SPLIT(@CriticalTables_param COLLATE DATABASE_DEFAULT, N'','') AS ct
+                                 FROM #sp_StatUpdate_CriticalTables AS ct
                                  WHERE ((OBJECT_SCHEMA_NAME(s.object_id) COLLATE DATABASE_DEFAULT) + N''.'' + (OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT)) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT
                                     OR OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT
                              )
@@ -11186,7 +11665,7 @@ OPTION (RECOMPILE);';
                         /* gh-511: Critical tables first */
                         CASE WHEN @CriticalTablesFirst_param COLLATE Latin1_General_100_BIN2 = N''Y'' COLLATE Latin1_General_100_BIN2 THEN
                             CASE WHEN @CriticalTables_param IS NOT NULL
-                                 AND EXISTS (SELECT 1 FROM STRING_SPLIT(@CriticalTables_param COLLATE DATABASE_DEFAULT, N'','') AS ct
+                                 AND EXISTS (SELECT 1 FROM #sp_StatUpdate_CriticalTables AS ct
                                      WHERE ((OBJECT_SCHEMA_NAME(s.object_id) COLLATE DATABASE_DEFAULT) + N''.'' + (OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT)) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT
                                         OR OBJECT_NAME(s.object_id) COLLATE DATABASE_DEFAULT LIKE LTRIM(RTRIM(ct.value)) COLLATE DATABASE_DEFAULT)
                             THEN 1 ELSE 0 END
@@ -11288,7 +11767,10 @@ OPTION (RECOMPILE);';
             IF @i_qs_enabled = 1 AND @qs_phase6_sql IS NOT NULL AND @mop_up_found > 0
             BEGIN
                 /* Same token REPLACEs the staged path applies to the assembled @staged_sql */
+                SELECT @db_compat_level = compatibility_level FROM sys.databases WHERE name = @mop_up_db;
                 SET @qs_phase6_resolved = REPLACE(@qs_phase6_sql, N'{{MAX_GRANT_HINT}}', N';');
+                IF @db_compat_level <= 100
+                    SET @qs_phase6_resolved = REPLACE(@qs_phase6_resolved, N'TRY_CONVERT(xml,', N'CONVERT(xml,');
                 SET @qs_phase6_resolved = REPLACE(@qs_phase6_resolved, N'{{TEMPDB_SPILLS_EXPR}}',
                     CASE WHEN @sql_major_version >= 14 THEN N'SUM(CONVERT(bigint, qsrs2.avg_tempdb_space_used * qsrs2.count_executions))' ELSE N'CONVERT(bigint, 0)' END);
                 SET @qs_phase6_resolved = REPLACE(@qs_phase6_resolved, N'{{TEMPDB_SPILLS_ORDER}}',
@@ -12181,7 +12663,7 @@ OPTION (RECOMPILE);';
             )
             VALUES
             (
-                ISNULL(@Databases, DB_NAME()),
+                LEFT(ISNULL(@Databases, DB_NAME()), 128), /* CommandLog.DatabaseName is sysname: a longer @Databases list raised Msg 2628 and killed every real run */
                 N'dbo',
                 N'sp_StatUpdate',
                 N'P',
