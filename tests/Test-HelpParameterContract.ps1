@@ -119,7 +119,7 @@ try {
     $staleHoursHelp = @($rs4.Rows | Where-Object { [string]$_.topic -ceq 'STALE HOURS' } | ForEach-Object { [string]$_.detail }) -join ' '
     $staleHoursContract = $staleHoursDescription -match '(?i)OR.*hours|hours.*OR' -and
                           $staleHoursHelp -match '(?i)at least 48 hours ago' -and
-                          $staleHoursHelp -match '(?i)OR.*modification threshold'
+                          $staleHoursHelp -match '(?i)OR.*@ModificationThreshold'
     Add-Assertion 'HC22: @StaleHours describes its minimum age and OR qualification' $staleHoursContract 'The parameter and STALE HOURS help must explain the hours threshold as an OR qualification.'
     $presetHelp = @($rs4.Rows | Where-Object { [string]$_.topic -ceq 'PRESETS' } | ForEach-Object { [string]$_.detail }) -join ' '
     $missingPresets = @($presetNames | Where-Object { $presetHelp -notmatch [regex]::Escape($_) })
