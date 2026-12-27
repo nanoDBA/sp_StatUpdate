@@ -117,10 +117,12 @@ try {
     $staleHoursParameter = Get-ParameterRow $rs3 '@StaleHours'
     $staleHoursDescription = if ($null -ne $staleHoursParameter) { [string]$staleHoursParameter.description } else { '' }
     $staleHoursHelp = @($rs4.Rows | Where-Object { [string]$_.topic -ceq 'STALE HOURS' } | ForEach-Object { [string]$_.detail }) -join ' '
-    $staleHoursContract = $staleHoursDescription -match '(?i)OR.*hours|hours.*OR' -and
-                          $staleHoursHelp -match '(?i)at least 48 hours ago' -and
-                          $staleHoursHelp -match '(?i)OR.*@ModificationThreshold'
-    Add-Assertion 'HC22: @StaleHours describes its minimum age and OR qualification' $staleHoursContract 'The parameter and STALE HOURS help must explain the hours threshold as an OR qualification.'
+    $parameterHasHoursAndOr = $staleHoursDescription -match '(?i)OR.*hours|hours.*OR'
+    $helpHasAgeExample = $staleHoursHelp -match '(?i)at least 48 hours ago'
+    $helpHasOrThreshold = $staleHoursHelp -match '(?i)OR.*@ModificationThreshold'
+    $staleHoursContract = $parameterHasHoursAndOr -and $helpHasAgeExample -and $helpHasOrThreshold
+    $staleHoursReason = "RS3 description=[$staleHoursDescription]; RS4 detail=[$staleHoursHelp]; matches=$parameterHasHoursAndOr/$helpHasAgeExample/$helpHasOrThreshold"
+    Add-Assertion 'HC22: @StaleHours describes its minimum age and OR qualification' $staleHoursContract $staleHoursReason
     $presetHelp = @($rs4.Rows | Where-Object { [string]$_.topic -ceq 'PRESETS' } | ForEach-Object { [string]$_.detail }) -join ' '
     $missingPresets = @($presetNames | Where-Object { $presetHelp -notmatch [regex]::Escape($_) })
     Add-Assertion 'HC7: RS4 detail contains all 5 preset names' ($missingPresets.Count -eq 0) ('Missing preset names from PRESETS help: ' + ($missingPresets -join ', '))
