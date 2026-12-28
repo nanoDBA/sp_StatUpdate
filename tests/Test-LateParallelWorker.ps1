@@ -132,6 +132,86 @@ function Get-WorkerEvidence {
         updates = $UpdateCount
     }
 }
+function Reset-QueueClaims {
+    param([int]$QueueId)
+    $r=Invoke-Sql -Db $maintenanceName -Query @"
+UPDATE dbo.QueueStatistic
+SET TableStartTime=NULL,TableEndTime=NULL,SessionID=NULL,RequestID=NULL,RequestStartTime=NULL,
+    ClaimLoginTime=NULL,LastStatCompletedAt=NULL,StatsUpdated=0,StatsFailed=0,StatsSkipped=0
+WHERE QueueID=$QueueId;
+SELECT changed=@@ROWCOUNT;
+"@
+    if($r.ExitCode -or [int]$r.DataSet.Tables[$r.DataSet.Tables.Count-1].Rows[0]['changed'] -ne 3){throw 'Could not reset all queue claims for a worker-state case.'}
+}
+function Start-QueueHolder {
+    param([int]$QueueId,[ValidateSet('Running','Idle','Busy')][string]$Mode)
+    $connection=$null;$holder=$null;$claim=$null;$wait=$null
+    try {
+        $cs="Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
+        $connection=[System.Data.SqlClient.SqlConnection]::new($cs);$connection.Open()
+        $spidCommand=$connection.CreateCommand();$spidCommand.CommandText='SELECT @@SPID;';$spid=[int]$spidCommand.ExecuteScalar();$spidCommand.Dispose()
+        $holder=[pscustomobject]@{Connection=$connection;ClaimCommand=$null;WaitCommand=$null;Async=$null;SessionId=$spid;Mode=$Mode}
+        $claim=$connection.CreateCommand();$holder.ClaimCommand=$claim
+        $claim.CommandText=@"
+SET NOCOUNT ON;
+DECLARE @request_id int=(SELECT request_id FROM sys.dm_exec_requests WHERE session_id=@@SPID);
+DECLARE @request_start datetime=(SELECT start_time FROM sys.dm_exec_requests WHERE session_id=@@SPID);
+DECLARE @login_time datetime=(SELECT login_time FROM sys.dm_exec_sessions WHERE session_id=@@SPID);
+UPDATE dbo.QueueStatistic
+SET TableStartTime=SYSDATETIME(),SessionID=@@SPID,RequestID=@request_id,RequestStartTime=@request_start,
+    ClaimLoginTime=@login_time,LastStatCompletedAt=SYSDATETIME()
+WHERE QueueID=$QueueId AND TableEndTime IS NULL;
+IF @@ROWCOUNT<>3 THROW 51000,'Expected holder to claim all three unfinished tables.',1;
+"@
+        if($Mode -eq 'Running') {
+            $claim.CommandText += "`nWAITFOR DELAY '00:00:30';"
+            $holder.Async=$claim.BeginExecuteNonQuery()
+        } else {
+            $claim.ExecuteNonQuery()|Out-Null;$claim.Dispose();$claim=$null;$holder.ClaimCommand=$null
+            if($Mode -eq 'Busy') {
+                $wait=$connection.CreateCommand();$wait.CommandText="WAITFOR DELAY '00:00:30';";$holder.WaitCommand=$wait
+                $holder.Async=$wait.BeginExecuteNonQuery()
+            }
+        }
+        $deadline=(Get-Date).AddSeconds(10);$state=$null
+        do {
+            $r=Invoke-Sql -Db $maintenanceName -Query @"
+SELECT claimed=COUNT(*),
+ exact_active=SUM(CASE WHEN EXISTS(SELECT 1 FROM sys.dm_exec_requests AS r WHERE r.session_id=qs.SessionID AND r.request_id=qs.RequestID AND r.start_time=qs.RequestStartTime AND r.start_time<=qs.TableStartTime) THEN 1 ELSE 0 END),
+ active_request=SUM(CASE WHEN EXISTS(SELECT 1 FROM sys.dm_exec_requests AS r WHERE r.session_id=qs.SessionID) THEN 1 ELSE 0 END)
+FROM dbo.QueueStatistic AS qs WHERE qs.QueueID=$QueueId AND qs.TableEndTime IS NULL AND qs.SessionID=$spid;
+"@
+            if($r.ExitCode){throw "Could not verify holder claims: $($r.Error)"}
+            $state=$r.DataSet.Tables[0].Rows[0]
+            if([int]$state.claimed -eq 3 -and (($Mode -eq 'Running' -and [int]$state.exact_active -eq 3) -or ($Mode -eq 'Idle' -and [int]$state.active_request -eq 0) -or ($Mode -eq 'Busy' -and [int]$state.active_request -eq 3))){break}
+            Start-Sleep -Milliseconds 200
+        } while((Get-Date) -lt $deadline)
+        if([int]$state.claimed -ne 3){throw "Holder did not claim all tables (mode=$Mode)."}
+        if($Mode -eq 'Running' -and [int]$state.exact_active -ne 3){throw 'Claiming request is not active for all tables.'}
+        if($Mode -eq 'Idle' -and [int]$state.active_request -ne 0){throw 'Idle holder unexpectedly has an active request.'}
+        if($Mode -eq 'Busy' -and [int]$state.active_request -ne 3){throw 'Busy holder does not have an active request.'}
+        return $holder
+    } catch {
+        if($holder){Stop-QueueHolder $holder}
+        elseif($connection){if($wait){$wait.Dispose()};if($claim){$claim.Dispose()};$connection.Dispose()}
+        throw
+    }
+}
+function Stop-QueueHolder {
+    param($Holder)
+    if(-not $Holder){return}
+    if($Holder.Async -and $Holder.WaitCommand) { try{$Holder.WaitCommand.Cancel()}catch{} }
+    elseif($Holder.Async -and $Holder.ClaimCommand) { try{$Holder.ClaimCommand.Cancel()}catch{} }
+    if($Holder.Async) {
+        try {
+            if($Holder.WaitCommand){$null=$Holder.WaitCommand.EndExecuteNonQuery($Holder.Async)}
+            elseif($Holder.ClaimCommand){$null=$Holder.ClaimCommand.EndExecuteNonQuery($Holder.Async)}
+        } catch { }
+    }
+    if($Holder.WaitCommand){$Holder.WaitCommand.Dispose()}
+    if($Holder.ClaimCommand){$Holder.ClaimCommand.Dispose()}
+    if($Holder.Connection){$Holder.Connection.Dispose()}
+}
 function Add-Result {
     param([string]$Name,[string]$Value,[string]$Detail)
     $null=$results.Add([PSCustomObject]@{Test=$Name;Result=$Value;Detail=$Detail;DurationMs=1})
@@ -142,7 +222,7 @@ $checkName='Late parallel worker reports peer-completed queue without duplicate 
 $result='FAIL'; $detail=''; $databaseName='ParallelWorkerState_'+[guid]::NewGuid().ToString('N').Substring(0,8)
 $maintenanceName='ParallelWorkerStateHarness_'+[guid]::NewGuid().ToString('N').Substring(0,8)
 $databaseCreated=$false; $maintenanceCreated=$false
-$evidence=[ordered]@{scenario='queue-state';version=$Version;initial=$null;peer=$null;control=$null;unfinished=$null}
+$evidence=[ordered]@{scenario='queue-state';version=$Version;initial=$null;peer=$null;control=$null;unfinished=$null;running_holder=$null;idle_holder=$null;busy_holder=$null}
 try {
     $r=Invoke-Sql -Query "CREATE DATABASE [$maintenanceName];"
     if($r.ExitCode){throw "Could not create maintenance database: $($r.Error)"}; $maintenanceCreated=$true
@@ -209,6 +289,33 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
     $evidence.unfinished=Get-WorkerEvidence $unfinished 0
     if($peerOk -and $controlOk -and $unfinishedOk){$result='PASS';$detail='peer queue: 0 updates, SUCCESS/0, QUEUE_COMPLETED_BY_PEER; past-time control: 12 updates; unfinished queue: ERROR/2/SILENT_NOOP'}
     else{$detail='assertions failed: peer='+($evidence.peer|ConvertTo-Json -Compress)+'; control='+($evidence.control|ConvertTo-Json -Compress)+'; unfinished='+($evidence.unfinished|ConvertTo-Json -Compress)}
+
+    foreach($mode in @('Running','Idle','Busy')) {
+        $holder=$null
+        try {
+            Reset-QueueClaims $queueId
+            Set-StatsStale $databaseName
+            $mark=Get-Mark
+            $holder=Start-QueueHolder -QueueId $queueId -Mode $mode
+            $worker=Invoke-Worker $databaseName
+            $counts=Get-Counts $databaseName $mark
+            $updates=[int](($counts|Measure-Object -Property update_count -Sum).Sum)
+            $actual=[ordered]@{status=$worker.Summary.Status;return_code=$worker.ReturnCode;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_remaining=$worker.Summary.StatsRemaining;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;holder_session=$holder.SessionId;holder_mode=$mode}
+            $evidence[($mode.ToLowerInvariant()+'_holder')]=$actual
+            if($mode -eq 'Running') {
+                $ok=$updates -eq 0 -and [string]$worker.Summary.Status -eq 'SUCCESS' -and $worker.ReturnCode -eq 0 -and
+                    [string]$worker.Summary.WarningsCodes -match '(^|\|)QUEUE_HELD_BY_PEERS($|\|)' -and [int]$worker.Summary.StatsRemaining -eq 0
+                Add-Result 'Active peer requests report QUEUE_HELD_BY_PEERS without updates' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
+            } else {
+                $ok=$updates -eq 0 -and [string]$worker.Summary.Status -eq 'ERROR' -and $worker.ReturnCode -eq 2 -and
+                    [string]$worker.Summary.WarningsCodes -match '(^|\|)SILENT_NOOP($|\|)' -and [int]$worker.Summary.StatsRemaining -gt 0
+                $name=if($mode -eq 'Idle'){'Idle peer sessions remain SILENT_NOOP'}else{'Peer sessions busy on a later request remain SILENT_NOOP'}
+                Add-Result $name $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
+            }
+        } catch {
+            Add-Result "$mode peer-holder state is classified correctly" 'FAIL' $_.Exception.Message.Replace($Password,'***')
+        } finally { Stop-QueueHolder $holder }
+    }
 } catch { $detail=$_.Exception.Message.Replace($Password,'***') }
 finally {
     if($databaseCreated){$r=Invoke-Sql -Query "ALTER DATABASE [$databaseName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$databaseName];";if($r.ExitCode){$result='FAIL';$detail+='; target test database cleanup failed.'}}
@@ -224,6 +331,6 @@ if($ResultsPath){
     $isAlive=$alive.ExitCode -eq 0;$build=if($isAlive){[string]$alive.DataSet.Tables[0].Rows[0]['ProductVersion']}else{'unavailable'}
     $checks=@($results|ForEach-Object{$c=[ordered]@{check=$_.Test;result=$_.Result;duration_ms=[long]$_.DurationMs};if($_.Result -ne 'PASS'){$c.reason=[string]$_.Detail};$c})
     Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
-    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 1 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 4 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
 }
-if($result -ne 'PASS'){exit 1}
+if(@($results|Where-Object Result -ne 'PASS').Count -gt 0){exit 1}

@@ -324,6 +324,16 @@ Each per-stat `ExtendedInfo` row includes `QualifyReason`, recorded during disco
 |-----------|---------|-------------|
 | `@StatsInParallel` | `'N'` | `'Y'` = queue-based parallel processing via `dbo.QueueStatistic` |
 
+For SQL Server Agent, use a **Transact-SQL** job step with the same call:
+
+```sql
+EXEC dbo.sp_StatUpdate
+    @Databases = N'USER_DATABASES',
+    @StatsInParallel = N'Y',
+    @Execute = N'Y',
+    @LogToTable = N'Y';
+```
+
 ### OUTPUT Parameters
 
 | Parameter | Description |

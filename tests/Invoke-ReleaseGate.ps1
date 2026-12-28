@@ -4,7 +4,8 @@ param(
     [string]$ProviderScript = $env:SPSTATUPDATE_TEST_PROVIDER,
     [int]$ReadyTimeoutSec = 300,
     [string]$ResultsDirectory = '',
-    [string]$OrchestrationId = $env:SPSTATUPDATE_ORCHESTRATION_ID
+    [string]$OrchestrationId = $env:SPSTATUPDATE_ORCHESTRATION_ID,
+    [string[]]$Suites = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -70,6 +71,7 @@ $suiteScripts = [ordered]@{
     DiagChecksCoverage = Join-Path $scriptDir 'diag/Test-DiagChecksCoverage.ps1'
     DiagTargetChecks = Join-Path $scriptDir 'diag/Test-DiagTargetChecks.ps1'
     LateParallelWorker = Join-Path $scriptDir 'Test-LateParallelWorker.ps1'
+    SqlAgentParallelJobs = Join-Path $scriptDir 'Test-SqlAgentParallelJobs.ps1'
 }
 $requiredCounts = @{
     QSCacheKey = 14
@@ -95,7 +97,19 @@ $requiredCounts = @{
     StatUpdateDiag = 293
     DiagChecksCoverage = 12
     DiagTargetChecks = 7
-    LateParallelWorker = 1
+    LateParallelWorker = 4
+    SqlAgentParallelJobs = 8
+}
+
+$declaredSuiteNames = @($suiteScripts.Keys)
+if ($Suites.Count) {
+    $unknownSuites = @($Suites | Where-Object { $_ -notin $declaredSuiteNames })
+    if ($unknownSuites.Count) { throw "Unknown suite filter: $($unknownSuites -join ', ')." }
+    $selectedSuites = [ordered]@{}
+    foreach ($suiteName in $declaredSuiteNames) {
+        if ($suiteName -in $Suites) { $selectedSuites[$suiteName] = $suiteScripts[$suiteName] }
+    }
+    $suiteScripts = $selectedSuites
 }
 
 $previousPassword = $env:SPSTATUPDATE_TEST_SQL_PASSWORD
@@ -154,6 +168,8 @@ try {
             $args += @('-Port', $Port)
         } elseif ($suiteName -eq 'LateParallelWorker') {
             $args += @('-Port', $Port, '-Password', $Password, '-Version', $Version)
+        } elseif ($suiteName -eq 'SqlAgentParallelJobs') {
+            $args += @('-Port', $Port, '-Password', $Password, '-Version', $Version)
         } elseif ($suiteName -eq 'Compile') {
             $args += @('-PortOverride', $Port, '-Password', $Password, '-Versions', $Version)
         } elseif ($suiteName -in @('DenialAndGuards', 'ExcludeTablesWildcards', 'FilteredStats', 'WhatIfNorecompute',
@@ -182,6 +198,12 @@ try {
             }
         }
         $resultFiles.Add($outputPath)
+    }
+    if ($resultFiles.Count -ne $suiteScripts.Count) { throw 'A selected suite did not produce its result file.' }
+    foreach ($suiteName in $suiteScripts.Keys) {
+        if (-not (Test-Path -LiteralPath (Join-Path $resultDirectory "1-$suiteName.json") -PathType Leaf)) {
+            throw "A declared suite is missing from the run: $suiteName."
+        }
     }
 
     $commit = (& git -C $repoRoot rev-parse HEAD).Trim()

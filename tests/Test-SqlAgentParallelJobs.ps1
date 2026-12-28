@@ -1,0 +1,634 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Server,
+    [Parameter(Mandatory)][int]$Port,
+    [Parameter(Mandatory)][ValidateSet('2019','2022','2025')][string]$Version,
+    [string]$Password = $(if ($env:SPSTATUPDATE_TEST_SQL_PASSWORD) { $env:SPSTATUPDATE_TEST_SQL_PASSWORD } else { '' }),
+    [string]$ResultsPath = ''
+)
+
+$ErrorActionPreference = 'Stop'
+if (-not $Password) { throw 'Release-gate SQL credentials are unavailable.' }
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$commit = (& git -C $repoRoot rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { throw 'Could not identify the tested source commit.' }
+$startedAt = Get-Date
+$results = [System.Collections.Generic.List[object]]::new()
+$createdJobs = [System.Collections.Generic.List[object]]::new()
+$createdSchedules = [System.Collections.Generic.List[int]]::new()
+$maintenanceName = 'AgentParallel_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+$targetName = 'AgentTarget_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+$failureName = 'AgentFailure_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+$suffix = [guid]::NewGuid().ToString('N').Substring(0, 6)
+$createdDatabases = [System.Collections.Generic.List[string]]::new()
+$script:LastCheckAt = $startedAt
+$fatal = ''
+$cleanupDetail = ''
+$evidence = [ordered]@{ version = $Version; same_second = $null; staggered = $null; failure = $null; no_processing = $null }
+
+function Invoke-Sql {
+    param([string]$Query, [string]$Database = 'master', [int]$Timeout = 300)
+    $connection = $null; $command = $null; $reader = $null
+    try {
+        $connectionString = "Server=$Server,$Port;Database=$Database;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
+        $connection = [System.Data.SqlClient.SqlConnection]::new($connectionString)
+        $connection.Open()
+        $command = $connection.CreateCommand()
+        $command.CommandText = $Query
+        $command.CommandTimeout = $Timeout
+        $data = [System.Data.DataSet]::new()
+        $reader = $command.ExecuteReader()
+        do {
+            $table = [System.Data.DataTable]::new()
+            $table.Load($reader)
+            [void]$data.Tables.Add($table)
+        } while (-not $reader.IsClosed)
+        return $data
+    } catch {
+        $message = [string]$_.Exception.Message
+        if ($Password) { $message = $message.Replace($Password, '***') }
+        throw $message
+    } finally {
+        if ($reader) { $reader.Dispose() }
+        if ($command) { $command.Dispose() }
+        if ($connection) { $connection.Dispose() }
+    }
+}
+
+function Add-Check {
+    param([string]$Name, [bool]$Passed, [string]$Detail)
+    $now = Get-Date
+    $duration = [Math]::Max(1, [long](($now - $script:LastCheckAt).TotalMilliseconds))
+    $script:LastCheckAt = $now
+    $status = if ($Passed) { 'PASS' } else { 'FAIL' }
+    $results.Add([pscustomobject]@{ Test = $Name; Result = $status; Detail = $Detail; DurationMs = $duration })
+    Write-Host "  [$status] $Name$(if ($Detail) { " ($Detail)" })" -ForegroundColor $(if ($Passed) { 'Green' } else { 'Red' })
+}
+
+function Install-Procedure {
+    $sql = [IO.File]::ReadAllText((Join-Path $repoRoot 'sp_StatUpdate.sql'))
+    $batches = [regex]::Split($sql, '(?mi)^\s*GO\s*$') | Where-Object { $_.Trim().Length -gt 0 }
+    $connectionString = "Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
+    $connection = [System.Data.SqlClient.SqlConnection]::new($connectionString)
+    try {
+        $connection.Open()
+        foreach ($batch in $batches) {
+            $command = $connection.CreateCommand()
+            try { $command.CommandText = $batch; $command.CommandTimeout = 300; [void]$command.ExecuteNonQuery() }
+            finally { $command.Dispose() }
+        }
+    } finally { $connection.Dispose() }
+}
+
+function Add-AgentJob {
+    param([string]$JobName, [string]$Database, [string]$Tables, [int]$LockTimeout = -1, [int]$TimeLimit = 120)
+    $escapedJob = $JobName.Replace("'", "''")
+    $escapedDatabase = $Database.Replace("'", "''")
+    $escapedTables = $Tables.Replace("'", "''")
+    $lockClause = if ($LockTimeout -ge 0) { "@LockTimeout = $LockTimeout," } else { '' }
+    $step = @"
+DECLARE @return_code int, @stop_reason nvarchar(100), @found int, @processed int, @failed int, @remaining int;
+EXEC @return_code = dbo.sp_StatUpdate
+    @Databases = N'$escapedDatabase',
+    @Tables = N'$escapedTables',
+    @StatsInParallel = N'Y',
+    @SortOrder = N'MODIFICATION_COUNTER',
+    @ModificationThreshold = 1,
+    @StatisticsSample = 100,
+    @TimeLimit = $TimeLimit,
+    $lockClause
+    @Execute = N'Y',
+    @LogToTable = N'Y',
+    @JobName = N'$escapedJob',
+    @StopReasonOut = @stop_reason OUTPUT,
+    @StatsFoundOut = @found OUTPUT,
+    @StatsProcessedOut = @processed OUTPUT,
+    @StatsFailedOut = @failed OUTPUT,
+    @StatsRemainingOut = @remaining OUTPUT;
+INSERT dbo.AgentJobOutcome(JobName, ReturnCode, StopReason, StatsFound, StatsProcessed, StatsFailed, StatsRemaining, CapturedAt)
+VALUES (N'$escapedJob', @return_code, @stop_reason, @found, @processed, @failed, @remaining, SYSDATETIME());
+"@
+    $step = $step.Replace("    ,`r`n", "`r`n")
+    $sql = @"
+DECLARE @job_id uniqueidentifier;
+EXEC msdb.dbo.sp_add_job @job_name=N'$escapedJob', @enabled=1, @owner_login_name=N'sa', @job_id=@job_id OUTPUT;
+EXEC msdb.dbo.sp_add_jobstep @job_id=@job_id, @step_name=N'Run statistics procedure', @subsystem=N'TSQL',
+    @database_name=N'$maintenanceName', @command=N'$($step.Replace("'", "''"))',
+    @retry_attempts=0, @on_success_action=1, @on_fail_action=2;
+EXEC msdb.dbo.sp_add_jobserver @job_id=@job_id;
+SELECT JobId=CONVERT(nvarchar(36), @job_id);
+"@
+    $data = Invoke-Sql -Query $sql
+    $id = [guid]$data.Tables[0].Rows[0]['JobId']
+    $job = [pscustomobject]@{ Name = $JobName; Id = $id }
+    $createdJobs.Add($job)
+    return $job
+}
+
+function Start-AgentJobs {
+    param([object[]]$Jobs, [int]$StaggerSeconds = 0)
+    $statements = [System.Collections.Generic.List[string]]::new()
+    for ($i = 0; $i -lt $Jobs.Count; $i++) {
+        $statements.Add("EXEC msdb.dbo.sp_start_job @job_id=N'$($Jobs[$i].Id)';")
+        if ($StaggerSeconds -gt 0 -and $i -lt ($Jobs.Count - 1)) {
+            $statements.Add("WAITFOR DELAY '00:00:$('{0:D2}' -f $StaggerSeconds)';")
+        }
+    }
+    [void](Invoke-Sql -Query ($statements -join "`n"))
+}
+
+function New-AgentOneTimeSchedule {
+    param([object[]]$Jobs)
+    $timing = Invoke-Sql -Query @"
+DECLARE @start datetime = DATEADD(MINUTE, 2, GETDATE());
+SELECT StartDate=CONVERT(int, CONVERT(char(8), @start, 112)),
+       StartTime=DATEPART(HOUR, @start)*10000+DATEPART(MINUTE, @start)*100+DATEPART(SECOND, @start);
+"@
+    $date = [int]$timing.Tables[0].Rows[0]['StartDate']
+    $time = [int]$timing.Tables[0].Rows[0]['StartTime']
+    $scheduleName = "StatUpdate parallel one-time $suffix"
+    $created = Invoke-Sql -Query @"
+DECLARE @schedule_id int;
+EXEC msdb.dbo.sp_add_schedule
+    @schedule_name=N'$scheduleName', @enabled=1, @freq_type=1, @freq_interval=1,
+    @active_start_date=$date, @active_start_time=$time, @schedule_id=@schedule_id OUTPUT;
+SELECT ScheduleId=@schedule_id;
+"@
+    $scheduleId = [int]$created.Tables[0].Rows[0]['ScheduleId']
+    $createdSchedules.Add($scheduleId)
+    foreach ($job in $Jobs) {
+        [void](Invoke-Sql -Query "EXEC msdb.dbo.sp_attach_schedule @job_id=N'$($job.Id)', @schedule_id=$scheduleId;")
+    }
+    return [pscustomobject]@{ Id = $scheduleId; Date = $date; Time = $time }
+}
+
+function Get-AgentState {
+    param([object[]]$Jobs)
+    $ids = ($Jobs | ForEach-Object { "CONVERT(uniqueidentifier, N'$($_.Id)')" }) -join ','
+    $sql = @"
+DECLARE @session_id int = (SELECT MAX(session_id) FROM msdb.dbo.syssessions);
+SELECT j.name, a.run_requested_date, a.run_requested_source, a.start_execution_date, a.stop_execution_date
+FROM msdb.dbo.sysjobs AS j
+OUTER APPLY (
+    SELECT TOP (1) run_requested_date, run_requested_source, start_execution_date, stop_execution_date
+    FROM msdb.dbo.sysjobactivity AS x
+    WHERE x.job_id=j.job_id AND x.session_id=@session_id
+    ORDER BY x.start_execution_date DESC
+) AS a
+WHERE j.job_id IN ($ids);
+"@
+    $data = Invoke-Sql -Query $sql
+    return @($data.Tables[0].Rows | ForEach-Object {
+        [pscustomobject]@{
+            Name = [string]$_.name
+            Requested = if ($_.run_requested_date -eq [DBNull]::Value) { $null } else { [datetime]$_.run_requested_date }
+            RequestSource = if ($_.run_requested_source -eq [DBNull]::Value) { $null } else { [string]$_.run_requested_source }
+            Started = if ($_.start_execution_date -eq [DBNull]::Value) { $null } else { [datetime]$_.start_execution_date }
+            Stopped = if ($_.stop_execution_date -eq [DBNull]::Value) { $null } else { [datetime]$_.stop_execution_date }
+        }
+    })
+}
+
+function Get-AgentScheduleState {
+    param([object[]]$Jobs)
+    $ids = ($Jobs | ForEach-Object { "CONVERT(uniqueidentifier, N'$($_.Id)')" }) -join ','
+    $data = Invoke-Sql -Query @"
+SELECT j.name,s.schedule_id,s.freq_type,s.active_start_date,s.active_start_time
+FROM msdb.dbo.sysjobs AS j
+JOIN msdb.dbo.sysjobschedules AS js ON js.job_id=j.job_id
+JOIN msdb.dbo.sysschedules AS s ON s.schedule_id=js.schedule_id
+WHERE j.job_id IN ($ids);
+"@
+    return @($data.Tables[0].Rows | ForEach-Object {
+        [pscustomobject]@{ Name=[string]$_.name; ScheduleId=[int]$_.schedule_id; FrequencyType=[int]$_.freq_type; StartDate=[int]$_.active_start_date; StartTime=[int]$_.active_start_time }
+    })
+}
+
+function Wait-AgentJobs {
+    param([object[]]$Jobs, [int]$TimeoutSeconds = 240)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    do {
+        $state = @(Get-AgentState -Jobs $Jobs)
+        if ($state.Count -eq $Jobs.Count -and @($state | Where-Object { $null -ne $_.Started -and $null -ne $_.Stopped }).Count -eq $Jobs.Count) { return $state }
+        Start-Sleep -Seconds 1
+    } while ((Get-Date) -lt $deadline)
+    throw "SQL Agent jobs did not all finish within $TimeoutSeconds seconds: $(@($state | Where-Object { $null -eq $_.Stopped } | ForEach-Object Name) -join ', ')"
+}
+
+function Get-JobHistory {
+    param([object[]]$Jobs)
+    $ids = ($Jobs | ForEach-Object { "CONVERT(uniqueidentifier, N'$($_.Id)')" }) -join ','
+    $data = Invoke-Sql -Query @"
+SELECT j.name, h.run_status, h.message
+FROM msdb.dbo.sysjobs AS j
+OUTER APPLY (
+    SELECT TOP (1) run_status, message
+    FROM msdb.dbo.sysjobhistory AS x
+    WHERE x.job_id=j.job_id AND x.step_id=0
+    ORDER BY x.instance_id DESC
+) AS h
+WHERE j.job_id IN ($ids);
+"@
+    return @($data.Tables[0].Rows | ForEach-Object {
+        [pscustomobject]@{ Name = [string]$_.name; Status = if ($_.run_status -eq [DBNull]::Value) { $null } else { [int]$_.run_status }; Message = [string]$_.message }
+    })
+}
+
+function Get-RunEvidence {
+    param([object[]]$Jobs, [long]$Mark)
+    $names = ($Jobs | ForEach-Object { "N'$($_.Name.Replace("'", "''"))'" }) -join ','
+    $outcomes = Invoke-Sql -Database $maintenanceName -Query "SELECT JobName,ReturnCode,StopReason,StatsFound,StatsProcessed,StatsFailed,StatsRemaining FROM dbo.AgentJobOutcome WHERE JobName IN ($names) ORDER BY JobName;"
+    $history = @(Get-JobHistory -Jobs $Jobs)
+    $state = @(Get-AgentState -Jobs $Jobs)
+    $summarySql = @"
+SELECT
+    JobName=s.ExtendedInfo.value('(/Parameters/JobName/text())[1]','nvarchar(128)'),
+    RunLabel=e.ExtendedInfo.value('(/Summary/RunLabel/text())[1]','nvarchar(128)'),
+    SummaryStatus=JSON_VALUE(e.ExtendedInfo.value('(/Summary/JsonSummary/text())[1]','nvarchar(500)'), '$.status'),
+    WarningsCodes=e.ExtendedInfo.value('(/Summary/WarningsCodes/text())[1]','nvarchar(500)'),
+    StatsFound=e.ExtendedInfo.value('(/Summary/StatsFound/text())[1]','int'),
+    StatsProcessed=e.ExtendedInfo.value('(/Summary/StatsProcessed/text())[1]','int'),
+    StatsFailed=e.ExtendedInfo.value('(/Summary/StatsFailed/text())[1]','int'),
+    StatsRemaining=e.ExtendedInfo.value('(/Summary/StatsRemaining/text())[1]','int'),
+    StopReason=e.ExtendedInfo.value('(/Summary/StopReason/text())[1]','nvarchar(50)')
+FROM dbo.CommandLog AS s
+LEFT JOIN dbo.CommandLog AS e
+    ON e.CommandType=N'SP_STATUPDATE_END'
+   AND e.ExtendedInfo.value('(/Summary/RunLabel/text())[1]','nvarchar(128)')=
+       s.ExtendedInfo.value('(/Parameters/RunLabel/text())[1]','nvarchar(128)')
+WHERE s.ID>$Mark AND s.CommandType=N'SP_STATUPDATE_START'
+  AND s.ExtendedInfo.value('(/Parameters/JobName/text())[1]','nvarchar(128)') IN ($names)
+ORDER BY s.ID;
+"@
+    $summaries = Invoke-Sql -Database $maintenanceName -Query $summarySql
+    $countsSql = @(
+        'SELECT e.ObjectName,e.StatisticsName,UpdateCount=COUNT(c.ID),ErrorCount=SUM(CASE WHEN c.ErrorNumber IS NULL OR c.ErrorNumber=0 THEN 0 ELSE 1 END)'
+        'FROM dbo.AgentExpectedStats AS e LEFT JOIN dbo.CommandLog AS c ON c.DatabaseName=N''' + $targetName + ''' AND c.ObjectName=e.ObjectName AND c.StatisticsName=e.StatisticsName AND c.CommandType=N''UPDATE_STATISTICS'' AND c.ID>' + $Mark
+        'GROUP BY e.ObjectName,e.StatisticsName ORDER BY e.ObjectName,e.StatisticsName;'
+    ) -join "`n"
+    $counts = Invoke-Sql -Database $maintenanceName -Query $countsSql
+    return [pscustomobject]@{ Outcomes = @($outcomes.Tables[0].Rows); History = $history; State = $state; Summaries = @($summaries.Tables[0].Rows); Counts = @($counts.Tables[0].Rows) }
+}
+
+function Set-StatsStale {
+    $updates = @()
+    foreach ($n in 1..4) {
+        $table = 'AgentTarget{0:D2}' -f $n
+        $assignments = (1..8 | ForEach-Object { "c$_ = c$_ + 1" }) -join ', '
+        $updates += "UPDATE dbo.[$table] SET $assignments WHERE id <= 10000;"
+    }
+    [void](Invoke-Sql -Database $targetName -Query ($updates -join "`n"))
+    $expected = @()
+    foreach ($n in 1..4) {
+        $table = 'AgentTarget{0:D2}' -f $n
+        $check = Invoke-Sql -Database $targetName -Query "SELECT s.name FROM sys.stats AS s WHERE s.object_id=OBJECT_ID(N'dbo.$table') AND s.name LIKE N'st_$table%';"
+        foreach ($row in $check.Tables[0].Rows) { $expected += "(N'$table',N'$($row.name)')" }
+    }
+    if ($expected.Count -ne 32) { throw "Expected 32 test statistics after setup; found $($expected.Count)." }
+    $values = $expected -join ','
+    [void](Invoke-Sql -Database $maintenanceName -Query "TRUNCATE TABLE dbo.AgentExpectedStats; INSERT dbo.AgentExpectedStats(ObjectName,StatisticsName) SELECT v.ObjectName,v.StatisticsName FROM (VALUES $values) AS v(ObjectName,StatisticsName);")
+}
+
+function Get-CommandLogMark {
+    $data = Invoke-Sql -Database $maintenanceName -Query 'SELECT Mark=ISNULL(MAX(ID),0) FROM dbo.CommandLog;'
+    return [long]$data.Tables[0].Rows[0]['Mark']
+}
+
+function New-FixtureDatabase {
+    param([string]$Name, [bool]$FailureFixture = $false)
+    [void](Invoke-Sql -Query "CREATE DATABASE [$Name]; ALTER DATABASE [$Name] SET AUTO_UPDATE_STATISTICS OFF;")
+    $createdDatabases.Add($Name)
+    if ($FailureFixture) {
+        [void](Invoke-Sql -Database $Name -Query @'
+CREATE TABLE dbo.AgentFailureTarget(id int NOT NULL PRIMARY KEY,c1 int NOT NULL);
+CREATE TABLE dbo.AgentLaterTarget(id int NOT NULL PRIMARY KEY,c1 int NOT NULL);
+;WITH n AS (SELECT TOP (20000) rn=CONVERT(int,ROW_NUMBER() OVER (ORDER BY (SELECT NULL))) FROM sys.all_objects a CROSS JOIN sys.all_objects b)
+INSERT dbo.AgentFailureTarget SELECT rn,rn%97 FROM n;
+INSERT dbo.AgentLaterTarget SELECT id,c1 FROM dbo.AgentFailureTarget;
+CREATE STATISTICS st_AgentFailureTarget_c1 ON dbo.AgentFailureTarget(c1);
+CREATE STATISTICS st_AgentLaterTarget_c1 ON dbo.AgentLaterTarget(c1);
+UPDATE STATISTICS dbo.AgentFailureTarget WITH FULLSCAN;
+UPDATE STATISTICS dbo.AgentLaterTarget WITH FULLSCAN;
+UPDATE dbo.AgentFailureTarget SET c1=c1+1 WHERE id<=10000;
+UPDATE dbo.AgentLaterTarget SET c1=c1+1 WHERE id=1;
+'@)
+        return
+    }
+    $parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($n in 1..4) {
+        $table = 'AgentTarget{0:D2}' -f $n
+        $cols = (1..8 | ForEach-Object { "c$_ int NOT NULL" }) -join ','
+        $parts.Add("CREATE TABLE dbo.[$table](id int NOT NULL PRIMARY KEY,$cols);")
+        $select = (1..8 | ForEach-Object { "CONVERT(int,(rn*$_)%997)" }) -join ','
+        $parts.Add(";WITH n AS (SELECT TOP (50000) rn=CONVERT(int,ROW_NUMBER() OVER (ORDER BY (SELECT NULL))) FROM sys.all_objects a CROSS JOIN sys.all_objects b) INSERT dbo.[$table] SELECT rn,$select FROM n;")
+        foreach ($col in 1..8) { $parts.Add("CREATE STATISTICS [st_${table}_$col] ON dbo.[$table](c$col);") }
+        $parts.Add("UPDATE STATISTICS dbo.[$table] WITH FULLSCAN;")
+    }
+    [void](Invoke-Sql -Database $Name -Query ($parts -join "`n"))
+}
+
+function New-RunJobs {
+    param([string]$Round, [string]$Database, [string]$Tables, [int]$Count = 4, [int]$LockTimeout = -1, [int]$TimeLimit = 120)
+    $jobs = @()
+    foreach ($i in 1..$Count) {
+        $name = "StatUpdate parallel $($Round.ToLowerInvariant()) $i $suffix"
+        $jobs += Add-AgentJob -JobName $name -Database $Database -Tables $Tables -LockTimeout $LockTimeout -TimeLimit $TimeLimit
+    }
+    return $jobs
+}
+
+function Format-JobFailures {
+    param([object]$Evidence)
+    $parts = @()
+    foreach ($history in $Evidence.History) {
+        if ($history.Status -ne 1) { $parts += "$($history.Name) history=$($history.Status): $($history.Message)" }
+    }
+    foreach ($outcome in $Evidence.Outcomes) {
+        if ([int]$outcome.ReturnCode -ne 0 -or [int]$outcome.StatsFailed -ne 0) { $parts += "$($outcome.JobName) return=$($outcome.ReturnCode) failed=$($outcome.StatsFailed) stop=$($outcome.StopReason)" }
+    }
+    foreach ($summary in $Evidence.Summaries) {
+        if ([string]$summary.SummaryStatus -eq 'ERROR') { $parts += "$($summary.JobName) summary=ERROR warnings=$($summary.WarningsCodes) stop=$($summary.StopReason)" }
+    }
+    if ($parts.Count) { return $parts -join '; ' }
+    return 'all Agent histories succeeded; all procedure summaries returned success with no failed statistics'
+}
+
+function Invoke-Round {
+    param([string]$Round, [int]$StaggerSeconds = 0)
+    Set-StatsStale
+    $mark = Get-CommandLogMark
+    $tables = (1..4 | ForEach-Object { 'dbo.AgentTarget{0:D2}' -f $_ }) -join ', '
+    $jobs = @(New-RunJobs -Round $Round -Database $targetName -Tables $tables)
+    $schedule = $null
+    if ($Round -eq 'SameSecond') {
+        $schedule = New-AgentOneTimeSchedule -Jobs $jobs
+    } else {
+        Start-AgentJobs -Jobs $jobs -StaggerSeconds $StaggerSeconds
+    }
+    $state = @(Wait-AgentJobs -Jobs $jobs)
+    $ev = Get-RunEvidence -Jobs $jobs -Mark $mark
+    $roundKey = if ($Round -eq 'SameSecond') { 'same_second' } else { $Round.ToLowerInvariant() }
+    $roundEvidence = [ordered]@{
+        scheduled_start = if ($schedule) { "$($schedule.Date)/$($schedule.Time)" } else { $null }
+        starts = @($state | ForEach-Object { [ordered]@{ job = $_.Name; requested = if ($_.Requested) { $_.Requested.ToString('o') } else { $null }; request_source = $_.RequestSource; start = if ($_.Started) { $_.Started.ToString('o') } else { $null }; stop = if ($_.Stopped) { $_.Stopped.ToString('o') } else { $null } } })
+        history = @($ev.History | ForEach-Object { [ordered]@{ job = $_.Name; status = $_.Status; message = $_.Message } })
+        outcomes = @($ev.Outcomes | ForEach-Object { [ordered]@{ job = $_.JobName; return_code = $_.ReturnCode; found = $_.StatsFound; processed = $_.StatsProcessed; failed = $_.StatsFailed; remaining = $_.StatsRemaining; stop_reason = $_.StopReason } })
+        summaries = @($ev.Summaries | ForEach-Object { [ordered]@{ job = $_.JobName; run_label = $_.RunLabel; status = $_.SummaryStatus; warning_codes = $_.WarningsCodes; found = $_.StatsFound; processed = $_.StatsProcessed; failed = $_.StatsFailed; remaining = $_.StatsRemaining; stop_reason = $_.StopReason } })
+        statistic_updates = @($ev.Counts | ForEach-Object { [ordered]@{ object = $_.ObjectName; statistic = $_.StatisticsName; count = $_.UpdateCount; error_count = $_.ErrorCount } })
+        schedule = $null
+    }
+    $evidence[$roundKey] = $roundEvidence
+    $success = $ev.History.Count -eq 4 -and @($ev.History | Where-Object Status -ne 1).Count -eq 0 -and
+        $ev.Outcomes.Count -eq 4 -and @($ev.Outcomes | Where-Object { [int]$_.ReturnCode -ne 0 -or [int]$_.StatsFailed -ne 0 }).Count -eq 0 -and
+        $ev.Summaries.Count -eq 4 -and @($ev.Summaries | Where-Object SummaryStatus -eq 'ERROR').Count -eq 0
+    $allOnce = $success -and $ev.Counts.Count -eq 32 -and @($ev.Counts | Where-Object { [int]$_.UpdateCount -ne 1 -or [int]$_.ErrorCount -ne 0 }).Count -eq 0
+    $startSeconds = @($state | Where-Object Started | ForEach-Object { $_.Started.ToString('yyyy-MM-dd HH:mm:ss') } | Sort-Object -Unique)
+    if ($Round -eq 'SameSecond') {
+        $requestedSeconds = @($state | Where-Object Requested | ForEach-Object { $_.Requested.ToString('yyyy-MM-dd HH:mm:ss') } | Sort-Object -Unique)
+        $sourcesAreSchedules = $state.Count -eq 4 -and @($state | Where-Object { $_.RequestSource -notin @('1','SOURCE_SCHEDULER') }).Count -eq 0
+        $scheduleRows = @(Get-AgentScheduleState -Jobs $jobs)
+        $sharedSchedule = $schedule -and $scheduleRows.Count -eq 4 -and
+            @($scheduleRows | Where-Object { $_.ScheduleId -ne $schedule.Id -or $_.FrequencyType -ne 1 -or $_.StartDate -ne $schedule.Date -or $_.StartTime -ne $schedule.Time }).Count -eq 0
+        $validActual = @($state | Where-Object { $null -ne $_.Started -and $null -ne $_.Stopped }).Count -eq 4
+        if ($validActual) {
+            $minStart = ($state | ForEach-Object Started | Measure-Object -Minimum).Minimum
+            $maxStart = ($state | ForEach-Object Started | Measure-Object -Maximum).Maximum
+            $startSpread = ($maxStart - $minStart).TotalSeconds
+        } else { $startSpread = $null }
+        $overlapPairs = 0
+        for ($i=0; $i -lt $state.Count; $i++) {
+            for ($j=$i+1; $j -lt $state.Count; $j++) {
+                if ($state[$i].Started -and $state[$i].Stopped -and $state[$j].Started -and $state[$j].Stopped -and
+                    $state[$i].Started -lt $state[$j].Stopped -and $state[$j].Started -lt $state[$i].Stopped) { $overlapPairs++ }
+            }
+        }
+        $expectedRequestedSecond = if ($schedule) {
+            $value = '{0:D8}{1:D6}' -f $schedule.Date,$schedule.Time
+            [datetime]::ParseExact($value,'yyyyMMddHHmmss',[Globalization.CultureInfo]::InvariantCulture).ToString('yyyy-MM-dd HH:mm:ss')
+        } else { '' }
+        $requestedAtExpectedSecond = $requestedSeconds.Count -eq 1 -and $requestedSeconds[0] -eq $expectedRequestedSecond
+        $timing = $sharedSchedule -and $sourcesAreSchedules -and $requestedAtExpectedSecond -and $validActual -and $startSpread -le 5
+        $roundEvidence['schedule'] = [ordered]@{ id=if($schedule){$schedule.Id}else{$null}; rows=$scheduleRows.Count; shared=$sharedSchedule; requested_sources_are_schedule=$sourcesAreSchedules; expected_requested_second=$expectedRequestedSecond; common_requested_second=if($requestedSeconds.Count -eq 1){$requestedSeconds[0]}else{$requestedSeconds}; start_spread_seconds=$startSpread; overlap_pairs=$overlapPairs }
+        Add-Check 'SQL Agent schedules four parallel jobs for the same second' $timing "schedule_shared=$sharedSchedule requested_source=schedule common_requested_second=$(if($requestedSeconds.Count -eq 1){$requestedSeconds[0]}else{$requestedSeconds -join ', '}) actual_start_spread=${startSpread}s overlap_pairs=$overlapPairs; observed starts: $($startSeconds -join ', ')"
+        Add-Check 'Same-second SQL Agent jobs each update every stale statistic once' $allOnce $(if ($allOnce) { '32 statistics updated once; no CommandLog errors' } else { (Format-JobFailures $ev) + '; ' + (@($ev.Counts | Where-Object { [int]$_.UpdateCount -ne 1 -or [int]$_.ErrorCount -ne 0 } | ForEach-Object { "$($_.ObjectName).$($_.StatisticsName) count=$($_.UpdateCount) errors=$($_.ErrorCount)" }) -join ', ') })
+    } else {
+        $times = @($state | Where-Object Started | ForEach-Object Started)
+        if ($times.Count -ge 2) {
+            $minimum = ($times | Measure-Object -Minimum).Minimum
+            $maximum = ($times | Measure-Object -Maximum).Maximum
+            $span = ($maximum - $minimum).TotalSeconds
+        } else { $span = 0 }
+        $timing = $state.Count -eq 4 -and $span -ge 4
+        Add-Check 'SQL Agent jobs run with staggered start times' $timing "start span ${span}s; $(Format-JobFailures $ev)"
+        Add-Check 'Staggered SQL Agent jobs each update every stale statistic once' $allOnce $(if ($allOnce) { '32 statistics updated once; no CommandLog errors' } else { (Format-JobFailures $ev) + '; ' + (@($ev.Counts | Where-Object { [int]$_.UpdateCount -ne 1 -or [int]$_.ErrorCount -ne 0 } | ForEach-Object { "$($_.ObjectName).$($_.StatisticsName) count=$($_.UpdateCount) errors=$($_.ErrorCount)" }) -join ', ') })
+    }
+    if (-not $success) {
+        $jobDetail = Format-JobFailures $ev
+        Write-Warning "$Round worker/job outcome: $jobDetail"
+    }
+    return $ev
+}
+
+Write-Host "SQL Agent parallel job tests ($Version)" -ForegroundColor Cyan
+try {
+    $service = Invoke-Sql -Query "SELECT running=COUNT(*) FROM sys.dm_server_services WHERE servicename LIKE N'%SQL Server Agent%' AND status_desc=N'Running';"
+    $agentRunning = [int]$service.Tables[0].Rows[0]['running'] -gt 0
+    Add-Check 'SQL Server Agent is running in the test server' $agentRunning $(if ($agentRunning) { 'service status is Running' } else { 'SQL Server Agent service is missing or not running' })
+    if (-not $agentRunning) { throw 'SQL Server Agent is not running; no jobs were created.' }
+
+    [void](Invoke-Sql -Query "CREATE DATABASE [$maintenanceName];")
+    $createdDatabases.Add($maintenanceName)
+    $maintenanceSchema = @'
+CREATE TABLE dbo.CommandLog(ID int IDENTITY(1,1) NOT NULL PRIMARY KEY,DatabaseName nvarchar(128) NULL,SchemaName nvarchar(128) NULL,ObjectName nvarchar(128) NULL,ObjectType nvarchar(50) NULL,IndexName nvarchar(128) NULL,IndexType tinyint NULL,StatisticsName nvarchar(128) NULL,PartitionNumber int NULL,ExtendedInfo xml NULL,Command nvarchar(max) NULL,CommandType nvarchar(60) NULL,StartTime datetime2 NULL,EndTime datetime2 NULL,ErrorNumber int NULL,ErrorMessage nvarchar(max) NULL);
+CREATE TABLE dbo.Queue(QueueID int NOT NULL IDENTITY(1,1) PRIMARY KEY,QueueType nvarchar(50) NOT NULL DEFAULT N'sp_StatUpdate',SchemaName sysname NOT NULL DEFAULT N'dbo',ObjectName sysname NOT NULL DEFAULT N'sp_StatUpdate',Parameters nvarchar(max) NULL,ParameterFingerprint int NULL,QueueStartTime datetime2(3) NULL,SessionID smallint NULL,RequestID int NULL,RequestStartTime datetime NULL);
+CREATE TABLE dbo.AgentJobOutcome(JobName sysname NOT NULL PRIMARY KEY,ReturnCode int NULL,StopReason nvarchar(100) NULL,StatsFound int NULL,StatsProcessed int NULL,StatsFailed int NULL,StatsRemaining int NULL,CapturedAt datetime2 NOT NULL);
+CREATE TABLE dbo.AgentExpectedStats(ObjectName sysname NOT NULL,StatisticsName sysname NOT NULL,PRIMARY KEY(ObjectName,StatisticsName));
+CREATE TABLE dbo.AgentFailureInjection(Attempted bit NOT NULL,Dropped bit NOT NULL,Detail nvarchar(2000) NULL);
+'@
+    [void](Invoke-Sql -Database $maintenanceName -Query $maintenanceSchema)
+    Install-Procedure
+
+    New-FixtureDatabase -Name $targetName
+    Invoke-Round -Round 'SameSecond' | Out-Null
+    Invoke-Round -Round 'Staggered' -StaggerSeconds 2 | Out-Null
+
+    New-FixtureDatabase -Name $failureName -FailureFixture $true
+    [void](Invoke-Sql -Database $maintenanceName -Query 'INSERT dbo.AgentFailureInjection(Attempted,Dropped,Detail) VALUES(0,0,NULL);')
+    $escapedFailureName = $failureName.Replace("'", "''")
+    [void](Invoke-Sql -Database $maintenanceName -Query @"
+CREATE TRIGGER dbo.AgentFailureInjectionTrigger ON dbo.CommandLog AFTER INSERT AS
+BEGIN
+    SET NOCOUNT ON;
+    IF EXISTS (
+        SELECT 1 FROM inserted
+        WHERE DatabaseName=N'$escapedFailureName'
+          AND ObjectName=N'AgentFailureTarget'
+          AND StatisticsName=N'st_AgentFailureTarget_c1'
+          AND CommandType=N'UPDATE_STATISTICS'
+          AND EndTime IS NULL
+    ) AND EXISTS (SELECT 1 FROM dbo.AgentFailureInjection WHERE Attempted=0)
+    BEGIN
+        UPDATE dbo.AgentFailureInjection SET Attempted=1;
+        BEGIN TRY
+            DECLARE @drop nvarchar(1000)=N'USE [$escapedFailureName]; DROP STATISTICS dbo.AgentFailureTarget.st_AgentFailureTarget_c1;';
+            EXEC sys.sp_executesql @drop;
+            UPDATE dbo.AgentFailureInjection SET Dropped=1,Detail=N'target statistic dropped after its CommandLog start row';
+        END TRY
+        BEGIN CATCH
+            UPDATE dbo.AgentFailureInjection SET Detail=ERROR_MESSAGE();
+        END CATCH;
+    END;
+END;
+"@)
+    $failureTables = 'dbo.AgentFailureTarget,dbo.AgentLaterTarget'
+    $failureJobs = @(New-RunJobs -Round 'StatisticFailure' -Database $failureName -Tables $failureTables -Count 1 -LockTimeout 0 -TimeLimit 120)
+    $failureMark = Get-CommandLogMark
+    Start-AgentJobs -Jobs $failureJobs
+    [void](Wait-AgentJobs -Jobs $failureJobs)
+    $failureEvidence = Get-RunEvidence -Jobs $failureJobs -Mark $failureMark
+    $failureRow = $failureEvidence.Outcomes | Select-Object -First 1
+    $failureLogs = Invoke-Sql -Database $maintenanceName -Query @"
+SELECT FailureCount=COALESCE(SUM(CASE WHEN StatisticsName=N'st_AgentFailureTarget_c1' AND ErrorNumber IS NOT NULL AND ErrorNumber<>0 THEN 1 ELSE 0 END),0),
+       LaterUpdateCount=COALESCE(SUM(CASE WHEN StatisticsName=N'st_AgentLaterTarget_c1' AND CommandType=N'UPDATE_STATISTICS' THEN 1 ELSE 0 END),0),
+       EndRowCount=COALESCE(SUM(CASE WHEN CommandType=N'SP_STATUPDATE_END' THEN 1 ELSE 0 END),0),
+       FailureLogId=MIN(CASE WHEN StatisticsName=N'st_AgentFailureTarget_c1' AND ErrorNumber IS NOT NULL AND ErrorNumber<>0 THEN ID END),
+       LaterLogId=MIN(CASE WHEN StatisticsName=N'st_AgentLaterTarget_c1' AND CommandType=N'UPDATE_STATISTICS' THEN ID END)
+FROM dbo.CommandLog
+WHERE ID>$failureMark;
+"@
+    $failureHistory = $failureEvidence.History | Select-Object -First 1
+    $logRow = $failureLogs.Tables[0].Rows[0]
+    $failureCount = [int]$logRow['FailureCount']
+    $laterCount = [int]$logRow['LaterUpdateCount']
+    $endCount = [int]$logRow['EndRowCount']
+    $failureLogId = if ($logRow['FailureLogId'] -eq [DBNull]::Value) { $null } else { [long]$logRow['FailureLogId'] }
+    $laterLogId = if ($logRow['LaterLogId'] -eq [DBNull]::Value) { $null } else { [long]$logRow['LaterLogId'] }
+    $queue = Invoke-Sql -Database $maintenanceName -Query @"
+SELECT TOP (1)
+    TableStartTime=CONVERT(nvarchar(30),qs.TableStartTime,126),
+    TableEndTime=CONVERT(nvarchar(30),qs.TableEndTime,126)
+FROM dbo.Queue AS q
+JOIN dbo.QueueStatistic AS qs ON qs.QueueID=q.QueueID
+WHERE q.Parameters LIKE N'%$failureName%'
+  AND qs.ObjectName=N'AgentFailureTarget'
+ORDER BY qs.QueueID DESC;
+"@
+    $queueRow = if ($queue.Tables[0].Rows.Count) { $queue.Tables[0].Rows[0] } else { $null }
+    $queueStarted = $queueRow -and $queueRow['TableStartTime'] -ne [DBNull]::Value
+    $queueEnded = $queueRow -and $queueRow['TableEndTime'] -ne [DBNull]::Value
+    $failureHistoryStatus = if ($failureHistory) { $failureHistory.Status } else { $null }
+    $failureHistoryMessage = if ($failureHistory) { $failureHistory.Message } else { 'no job history row' }
+    $injection = Invoke-Sql -Database $maintenanceName -Query 'SELECT TOP (1) Attempted,Dropped,Detail FROM dbo.AgentFailureInjection;'
+    $injectionRow = $injection.Tables[0].Rows[0]
+    $injectionAttempted = [bool]$injectionRow['Attempted']
+    $injectionDropped = [bool]$injectionRow['Dropped']
+    $injectionDetail = if ($injectionRow['Detail'] -eq [DBNull]::Value) { '' } else { [string]$injectionRow['Detail'] }
+    $cutOffAtFailure = $failureHistoryStatus -eq 0 -and $endCount -eq 0 -and $laterCount -eq 0 -and $queueStarted -and -not $queueEnded
+    $completedAfterFailure = $endCount -eq 1 -and $laterCount -gt 0 -and $queueEnded -and $failureLogId -lt $laterLogId
+    $failureRecorded = $injectionAttempted -and $injectionDropped -and $failureEvidence.History.Count -eq 1 -and $null -ne $failureHistoryStatus -and $failureCount -gt 0 -and ($cutOffAtFailure -or $completedAfterFailure)
+    $evidence.failure = [ordered]@{
+        injection_attempted=$injectionAttempted; injection_dropped=$injectionDropped; injection_detail=$injectionDetail
+        job=$failureJobs[0].Name; history_status=$failureHistoryStatus; history_message=$failureHistoryMessage
+        outcome_row=($null -ne $failureRow); return_code=if($failureRow){$failureRow.ReturnCode}else{$null}
+        failed_stat='st_AgentFailureTarget_c1'; commandlog_errors=$failureCount; error_log_id=$failureLogId; end_rows=$endCount
+        later_stat='st_AgentLaterTarget_c1'; later_updates=$laterCount; later_log_id=$laterLogId
+        queue_table_start=if($queueStarted){[string]$queueRow['TableStartTime']}else{$null}
+        queue_table_end=if($queueEnded){[string]$queueRow['TableEndTime']}else{$null}
+        observed_pattern=if($cutOffAtFailure){'Agent cut off the step at the first statistic error'}elseif($completedAfterFailure){'Procedure continued and wrote its END row'}else{'unrecognized failure outcome'}
+    }
+    Add-Check 'A failed statistic records Agent history, END, later work and queue state' $failureRecorded "injection_attempted=$injectionAttempted injection_dropped=$injectionDropped injection_detail=$injectionDetail job=$($failureJobs[0].Name) statistic=st_AgentFailureTarget_c1 CommandLogErrors=$failureCount history=$failureHistoryStatus`: $failureHistoryMessage end_rows=$endCount later_stat_updates=$laterCount queue_start=$(if($queueStarted){$queueRow['TableStartTime']}else{'NULL'}) queue_end=$(if($queueEnded){$queueRow['TableEndTime']}else{'NULL'})"
+
+    Set-StatsStale
+    $noWorkJobs = @(New-RunJobs -Round 'NoProcessing' -Database $targetName -Tables ((1..4 | ForEach-Object { 'dbo.AgentTarget{0:D2}' -f $_ }) -join ', ') -Count 1 -TimeLimit 0)
+    $noWorkMark = Get-CommandLogMark
+    Start-AgentJobs -Jobs $noWorkJobs
+    [void](Wait-AgentJobs -Jobs $noWorkJobs)
+    $noWorkEvidence = Get-RunEvidence -Jobs $noWorkJobs -Mark $noWorkMark
+    $noWorkRow = $noWorkEvidence.Outcomes | Select-Object -First 1
+    $noWorkHistory = $noWorkEvidence.History | Select-Object -First 1
+    $noWorkSummary = $noWorkEvidence.Summaries | Select-Object -First 1
+    $noWorkRecorded = $noWorkRow -and [int]$noWorkRow.ReturnCode -eq 2 -and [int]$noWorkRow.StatsFound -gt 0 -and [int]$noWorkRow.StatsProcessed -eq 0 -and
+        [string]$noWorkSummary.SummaryStatus -eq 'ERROR' -and [string]$noWorkSummary.WarningsCodes -match '(^|\|)SILENT_NOOP($|\|)'
+    $evidence.no_processing = [ordered]@{ job=$noWorkJobs[0].Name; history_status=$noWorkHistory.Status; history_message=$noWorkHistory.Message; return_code=$noWorkRow.ReturnCode; stats_found=$noWorkRow.StatsFound; stats_processed=$noWorkRow.StatsProcessed; stop_reason=$noWorkRow.StopReason; summary_status=$noWorkSummary.SummaryStatus; warning_codes=$noWorkSummary.WarningsCodes }
+    # SQL Agent does not treat a T-SQL step's nonzero procedure return value as a failed job; retain the observed history result while verifying the procedure's ERROR summary.
+    Add-Check 'Agent records the history and ERROR summary for a found-but-unprocessed run' ($noWorkRecorded -and $noWorkHistory.Status -eq 1) "job=$($noWorkJobs[0].Name) return=$($noWorkRow.ReturnCode) found=$($noWorkRow.StatsFound) processed=$($noWorkRow.StatsProcessed) stop=$($noWorkRow.StopReason) summary=$($noWorkSummary.SummaryStatus) warnings=$($noWorkSummary.WarningsCodes) history=$($noWorkHistory.Status): $($noWorkHistory.Message)"
+} catch {
+    $fatal = [string]$_.Exception.Message
+    if ($Password) { $fatal = $fatal.Replace($Password, '***') }
+    Write-Warning "SQL Agent suite stopped: $fatal"
+} finally {
+    foreach ($job in $createdJobs) {
+        try {
+            [void](Invoke-Sql -Query "IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobactivity WHERE job_id=CONVERT(uniqueidentifier,N'$($job.Id)') AND stop_execution_date IS NULL AND start_execution_date IS NOT NULL) EXEC msdb.dbo.sp_stop_job @job_id=N'$($job.Id)';")
+            [void](Invoke-Sql -Query "IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs WHERE job_id=CONVERT(uniqueidentifier,N'$($job.Id)')) EXEC msdb.dbo.sp_delete_job @job_id=N'$($job.Id)', @delete_history=1, @delete_unused_schedule=1;")
+        } catch { $message=[string]$_.Exception.Message; if ($Password) { $message=$message.Replace($Password,'***') }; $cleanupDetail += "$($job.Name): $message; " }
+    }
+    foreach ($scheduleId in $createdSchedules) {
+        try { [void](Invoke-Sql -Query "IF EXISTS (SELECT 1 FROM msdb.dbo.sysschedules WHERE schedule_id=$scheduleId) EXEC msdb.dbo.sp_delete_schedule @schedule_id=$scheduleId, @force_delete=1;") }
+        catch { $message=[string]$_.Exception.Message; if ($Password) { $message=$message.Replace($Password,'***') }; $cleanupDetail += "schedule cleanup: $message; " }
+    }
+    foreach ($database in @($createdDatabases | Select-Object -Unique)) {
+        try { [void](Invoke-Sql -Query "IF DB_ID(N'$database') IS NOT NULL BEGIN ALTER DATABASE [$database] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$database]; END;") }
+        catch { $message=[string]$_.Exception.Message; if ($Password) { $message=$message.Replace($Password,'***') }; $cleanupDetail += "database cleanup: $message; " }
+    }
+}
+
+$cleanupPassed = -not $cleanupDetail
+try {
+    $nameList = ($createdJobs | ForEach-Object { "CONVERT(uniqueidentifier,N'$($_.Id)')" }) -join ','
+    $remainingJobs = 0; $remainingHistory = 0
+    if ($nameList) {
+        $cleanup = Invoke-Sql -Query "SELECT jobs=(SELECT COUNT(*) FROM msdb.dbo.sysjobs WHERE job_id IN ($nameList)), history=(SELECT COUNT(*) FROM msdb.dbo.sysjobhistory WHERE job_id IN ($nameList));"
+        $remainingJobs = [int]$cleanup.Tables[0].Rows[0]['jobs']; $remainingHistory = [int]$cleanup.Tables[0].Rows[0]['history']
+    }
+    $remainingSchedules = 0
+    if ($createdSchedules.Count) {
+        $scheduleList = $createdSchedules -join ','
+        $cleanup = Invoke-Sql -Query "SELECT remaining=COUNT(*) FROM msdb.dbo.sysschedules WHERE schedule_id IN ($scheduleList);"
+        $remainingSchedules = [int]$cleanup.Tables[0].Rows[0]['remaining']
+    }
+    $remainingDatabases = 0
+    if ($createdDatabases.Count) {
+        $dbList = ($createdDatabases | Select-Object -Unique | ForEach-Object { "N'$_'" }) -join ','
+        $cleanup = Invoke-Sql -Query "SELECT remaining=COUNT(*) FROM sys.databases WHERE name IN ($dbList);"
+        $remainingDatabases = [int]$cleanup.Tables[0].Rows[0]['remaining']
+    }
+    $cleanupPassed = $cleanupPassed -and $remainingJobs -eq 0 -and $remainingHistory -eq 0 -and $remainingSchedules -eq 0 -and $remainingDatabases -eq 0
+    if ($cleanupPassed) { $cleanupDetail = 'run-created jobs, history and databases removed' }
+    else { $cleanupDetail += "remaining jobs=$remainingJobs history=$remainingHistory schedules=$remainingSchedules databases=$remainingDatabases" }
+} catch { $cleanupPassed = $false; $message=[string]$_.Exception.Message; if ($Password) { $message=$message.Replace($Password,'***') }; $cleanupDetail += $message }
+Add-Check 'SQL Agent test objects are cleaned up' $cleanupPassed $cleanupDetail
+
+$requiredNames = @(
+    'SQL Server Agent is running in the test server',
+    'SQL Agent schedules four parallel jobs for the same second',
+    'Same-second SQL Agent jobs each update every stale statistic once',
+    'SQL Agent jobs run with staggered start times',
+    'Staggered SQL Agent jobs each update every stale statistic once',
+    'A failed statistic records Agent history, END, later work and queue state',
+    'Agent records the history and ERROR summary for a found-but-unprocessed run',
+    'SQL Agent test objects are cleaned up'
+)
+foreach ($name in $requiredNames) {
+    if (@($results | Where-Object Test -eq $name).Count -eq 0) {
+        Add-Check $name $false $(if ($fatal) { $fatal } else { 'The scenario did not produce evidence.' })
+    }
+}
+
+if ($ResultsPath) {
+    $alive = $false; $build = 'unavailable'
+    try {
+        $server = Invoke-Sql -Query "SELECT CONVERT(nvarchar(64),SERVERPROPERTY(N'ProductVersion')) AS ProductVersion;"
+        $alive = $true; $build = [string]$server.Tables[0].Rows[0]['ProductVersion']
+    } catch { }
+    $checks = @($results | ForEach-Object {
+        $c = [ordered]@{ check=$_.Test; result=$_.Result; duration_ms=[long]$_.DurationMs }
+        if ($_.Result -ne 'PASS') { $c.reason=[string]$_.Detail }
+        $c
+    })
+    $evidencePath = Join-Path (Split-Path -Parent $ResultsPath) 'sql-agent-job-evidence.json'
+    $evidence | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $evidencePath -Encoding utf8
+    Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $alive -Suite 'SqlAgentParallelJobs' -ExpectedCount 8 -Checks $checks -StartedAt $startedAt -EndedAt (Get-Date) -DurationMs ([Math]::Max(1,[long]((Get-Date)-$startedAt).TotalMilliseconds)))
+}
+if (@($results | Where-Object Result -ne 'PASS').Count -gt 0) { exit 1 }
