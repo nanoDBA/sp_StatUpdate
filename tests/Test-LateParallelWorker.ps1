@@ -301,11 +301,12 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
             $worker=Invoke-Worker $databaseName
             $counts=Get-Counts $databaseName $mark
             $updates=[int](($counts|Measure-Object -Property update_count -Sum).Sum)
-            $actual=[ordered]@{status=$worker.Summary.Status;return_code=$worker.ReturnCode;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_remaining=$worker.Summary.StatsRemaining;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;holder_session=$holder.SessionId;holder_mode=$mode}
+            $actual=[ordered]@{status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;return_code=$worker.ReturnCode;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_remaining=$worker.Summary.StatsRemaining;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;holder_session=$holder.SessionId;holder_mode=$mode}
             $evidence[($mode.ToLowerInvariant()+'_holder')]=$actual
             if($mode -eq 'Running') {
                 $ok=$updates -eq 0 -and [string]$worker.Summary.Status -eq 'SUCCESS' -and $worker.ReturnCode -eq 0 -and
-                    [string]$worker.Summary.WarningsCodes -match '(^|\|)QUEUE_HELD_BY_PEERS($|\|)' -and [int]$worker.Summary.StatsRemaining -eq 0
+                    [string]$worker.Summary.WarningsCodes -match '(^|\|)QUEUE_HELD_BY_PEERS($|\|)' -and [int]$worker.Summary.StatsRemaining -eq 0 -and
+                    [string]$worker.Summary.StatusMessage -eq 'Other parallel workers hold all remaining tables; this worker updated nothing'
                 Add-Result 'Active peer requests report QUEUE_HELD_BY_PEERS without updates' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
             } else {
                 $ok=$updates -eq 0 -and [string]$worker.Summary.Status -eq 'ERROR' -and $worker.ReturnCode -eq 2 -and
