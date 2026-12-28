@@ -27,6 +27,10 @@
            The warning contract documents a worker that declines after another worker
            fills or completes its queue during the current run.
 
+    T_WC7: @Help WARNINGS topic contains QUEUE_HELD_BY_PEERS.
+           The warning contract documents a worker that declines while every
+           unfinished table is held by a matching active peer request.
+
     T_WC5: Early-return (NO_QUALIFYING_STATS) END row also carries WarningsCodes.
            Trigger: an EMPTY scratch database (zero user tables => zero candidates =>
                     NO_QUALIFYING_STATS early return) + @Statistics = N'' (to generate
@@ -316,7 +320,7 @@ Add-Result "T_WC2: @WarningsCodesOut OUTPUT contains EMPTY_STRING_PARAM" $(if ($
 # T_WC3: @Help WARNINGS topic contains CONSECUTIVE_FAILURES_ELEVATED
 # T_WC4: @Help WARNINGS topic contains TOCTOU_SKIPS
 # ================================================================
-Write-Host "  Running T_WC3/T_WC4/T_WC6..." -NoNewline
+Write-Host "  Running T_WC3/T_WC4/T_WC6/T_WC7..." -NoNewline
 
 $rHelp = Invoke-Sql -ServerAddr $Server -SrvPort $Port -Pwd $Password -Timeout 60 `
     -Query "EXEC dbo.sp_StatUpdate @Help = N'1';"
@@ -324,6 +328,7 @@ $rHelp = Invoke-Sql -ServerAddr $Server -SrvPort $Port -Pwd $Password -Timeout 6
 $t3Ok = $false; $t3Detail = "WARNINGS topic not found in @Help output"
 $t4Ok = $false; $t4Detail = "WARNINGS topic not found in @Help output"
 $t6Ok = $false; $t6Detail = "WARNINGS topic not found in @Help output"
+$t7Ok = $false; $t7Detail = "WARNINGS topic not found in @Help output"
 
 if ($rHelp.ExitCode -eq 0 -and $rHelp.DataSet -and $rHelp.DataSet.Tables.Count -gt 0) {
     foreach ($tbl in $rHelp.DataSet.Tables) {
@@ -352,6 +357,13 @@ if ($rHelp.ExitCode -eq 0 -and $rHelp.DataSet -and $rHelp.DataSet.Tables.Count -
                     } else {
                         $t6Detail = "WARNINGS topic found but QUEUE_COMPLETED_BY_PEER absent"
                     }
+
+                    if ($detail -like "*QUEUE_HELD_BY_PEERS*") {
+                        $t7Ok     = $true
+                        $t7Detail = "WARNINGS topic detail contains QUEUE_HELD_BY_PEERS"
+                    } else {
+                        $t7Detail = "WARNINGS topic found but QUEUE_HELD_BY_PEERS absent"
+                    }
                     break
                 }
             }
@@ -362,11 +374,13 @@ if ($rHelp.ExitCode -eq 0 -and $rHelp.DataSet -and $rHelp.DataSet.Tables.Count -
     $t3Detail = "Proc raised exception: $($rHelp.Output | Select-Object -First 1)"
     $t4Detail = $t3Detail
     $t6Detail = $t3Detail
+    $t7Detail = $t3Detail
 }
 Write-Host " done"
 Add-Result "T_WC3: @Help WARNINGS topic contains CONSECUTIVE_FAILURES_ELEVATED" $(if ($t3Ok) { "PASS" } else { "FAIL" }) $t3Detail
 Add-Result "T_WC4: @Help WARNINGS topic contains TOCTOU_SKIPS" $(if ($t4Ok) { "PASS" } else { "FAIL" }) $t4Detail
 Add-Result "T_WC6: @Help WARNINGS topic contains QUEUE_COMPLETED_BY_PEER" $(if ($t6Ok) { "PASS" } else { "FAIL" }) $t6Detail
+Add-Result "T_WC7: @Help WARNINGS topic contains QUEUE_HELD_BY_PEERS" $(if ($t7Ok) { "PASS" } else { "FAIL" }) $t7Detail
 
 # ================================================================
 # T_WC5: Early-return (NO_QUALIFYING_STATS) END row carries WarningsCodes
@@ -508,7 +522,7 @@ if ($ResultsPath) {
     $commit = (& git -C $RepoRoot rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-fA-F]{40}$') { throw 'Could not resolve the tested source commit.' }
     Write-StructuredLegacyResults -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $sqlStatus.Build `
-        -ServerAliveAtEnd $sqlStatus.Alive -Suite 'WarningsContract' -ExpectedCount 6 `
+        -ServerAliveAtEnd $sqlStatus.Alive -Suite 'WarningsContract' -ExpectedCount 7 `
         -Results @($results) -StartedAt $startedAt -EndedAt (Get-Date)
 }
 

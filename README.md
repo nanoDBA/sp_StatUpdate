@@ -927,11 +927,12 @@ EXEC dbo.sp_StatUpdate
 
 ## Version History 📜
 
-**Current version:** `3.12.3.2026.12.28` (proc) &nbsp;·&nbsp; `2026.11.12.2` (diag)
+**Current version:** `3.12.4.2026.12.28` (proc) &nbsp;·&nbsp; `2026.11.12.2` (diag)
 
 <details>
 <summary><strong>📜 Show full changelog (60+ releases)</strong></summary>
 
+- **3.12.4.2026.12.28** - A parallel worker that finds every unfinished table held by another worker's matching active request reports SUCCESS with `QUEUE_HELD_BY_PEERS`. Idle sessions and later unrelated requests do not count as active holders.
 - **3.12.3.2026.12.28** - A parallel worker declines leadership when the queue was started after it began or a table finished after it began, preventing a stale statistics list from being processed again. A later run can still claim a completed queue. A worker that declines a drained queue reports success with QUEUE_COMPLETED_BY_PEER; unfinished queues remain errors.
 - **3.12.2.2026.12.28** - NIGHTLY Query Store Phase 6 now reads the selected plan XML once before extracting object references. On a test database with a few hundred Query Store plans, the median Query Store step fell from about 7.0 s to 1.9 s, and median time to first update fell from about 9.2 s to 4.3 s. Plan references and update order were unchanged.
 - **3.12.1.2026.12.27** - Fixed the debug RLS warning check. It now reports `RLS_DETECTED` when an enabled row-level security policy covers a qualifying table, and no longer reports `RLS_CHECK_FAILED` for databases with no policy.
