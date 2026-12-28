@@ -199,8 +199,8 @@ try {
         }
         $resultFiles.Add($outputPath)
     }
-    if ($resultFiles.Count -ne $suiteScripts.Count) { throw 'A selected suite did not produce its result file.' }
-    foreach ($suiteName in $suiteScripts.Keys) {
+    if ($resultFiles.Count -ne $shuffledOrder.Count) { throw 'A selected suite did not produce its result file.' }
+    foreach ($suiteName in $shuffledOrder) {
         if (-not (Test-Path -LiteralPath (Join-Path $resultDirectory "1-$suiteName.json") -PathType Leaf)) {
             throw "A declared suite is missing from the run: $suiteName."
         }

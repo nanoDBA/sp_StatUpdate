@@ -176,10 +176,11 @@ IF @@ROWCOUNT<>3 THROW 51000,'Expected holder to claim all three unfinished tabl
         $deadline=(Get-Date).AddSeconds(10);$state=$null
         do {
             $r=Invoke-Sql -Db $maintenanceName -Query @"
-SELECT claimed=COUNT(*),
- exact_active=SUM(CASE WHEN EXISTS(SELECT 1 FROM sys.dm_exec_requests AS r WHERE r.session_id=qs.SessionID AND r.request_id=qs.RequestID AND r.start_time=qs.RequestStartTime AND r.start_time<=qs.TableStartTime) THEN 1 ELSE 0 END),
- active_request=SUM(CASE WHEN EXISTS(SELECT 1 FROM sys.dm_exec_requests AS r WHERE r.session_id=qs.SessionID) THEN 1 ELSE 0 END)
-FROM dbo.QueueStatistic AS qs WHERE qs.QueueID=$QueueId AND qs.TableEndTime IS NULL AND qs.SessionID=$spid;
+SELECT claimed=COUNT(*),exact_active=COUNT(exact_request.session_id),active_request=COUNT(any_request.session_id)
+FROM dbo.QueueStatistic AS qs
+OUTER APPLY (SELECT TOP(1) r.session_id FROM sys.dm_exec_requests AS r WHERE r.session_id=qs.SessionID AND r.request_id=qs.RequestID AND r.start_time=qs.RequestStartTime AND r.start_time<=qs.TableStartTime) AS exact_request
+OUTER APPLY (SELECT TOP(1) r.session_id FROM sys.dm_exec_requests AS r WHERE r.session_id=qs.SessionID) AS any_request
+WHERE qs.QueueID=$QueueId AND qs.TableEndTime IS NULL AND qs.SessionID=$spid;
 "@
             if($r.ExitCode){throw "Could not verify holder claims: $($r.Error)"}
             $state=$r.DataSet.Tables[0].Rows[0]
