@@ -12874,6 +12874,8 @@ OPTION (RECOMPILE);';
                     + N' stat(s) discovered, 0 processed (' + ISNULL(@stop_reason, N'unknown') + N')'
             WHEN @peer_queue_completed = 1
                 THEN N'Another parallel worker completed the queue; no statistics needed updating'
+            WHEN @peer_queue_held = 1
+                THEN N'Other parallel workers hold all remaining tables; this worker updated nothing'
             WHEN @stats_failed > 0 AND @remaining_stats > 0
                 THEN N'Failed: ' + CONVERT(nvarchar(10), @stats_failed) + N' stat(s), '
                     + CONVERT(nvarchar(10), @remaining_stats) + N' remaining (' + ISNULL(@stop_reason, N'unknown') + N')'
