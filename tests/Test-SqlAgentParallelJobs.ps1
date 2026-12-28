@@ -22,6 +22,7 @@ $failureName = 'AgentFailure_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
 $suffix = [guid]::NewGuid().ToString('N').Substring(0, 6)
 $createdDatabases = [System.Collections.Generic.List[string]]::new()
 $script:LastCheckAt = $startedAt
+$script:SqlBuild = ''
 $fatal = ''
 $cleanupDetail = ''
 $evidence = [ordered]@{ version = $Version; same_second = $null; staggered = $null; failure = $null; no_processing = $null }
@@ -458,8 +459,10 @@ function Invoke-Round {
 
 Write-Host "SQL Agent parallel job tests ($Version)" -ForegroundColor Cyan
 try {
-    $service = Invoke-Sql -Query "SELECT running=COUNT(*) FROM sys.dm_server_services WHERE servicename LIKE N'%SQL Server Agent%' AND status_desc=N'Running';"
+    $service = Invoke-Sql -Query "SELECT running=COUNT(*), ProductVersion=CONVERT(nvarchar(64),SERVERPROPERTY(N'ProductVersion')) FROM sys.dm_server_services WHERE servicename LIKE N'%SQL Server Agent%' AND status_desc=N'Running';"
     $agentRunning = [int]$service.Tables[0].Rows[0]['running'] -gt 0
+    $script:SqlBuild = [string]$service.Tables[0].Rows[0]['ProductVersion']
+    if ([string]::IsNullOrWhiteSpace($script:SqlBuild)) { throw 'SQL Server ProductVersion was not returned by SERVERPROPERTY.' }
     Add-Check 'SQL Server Agent is running in the test server' $agentRunning $(if ($agentRunning) { 'service status is Running' } else { 'SQL Server Agent service is missing or not running' })
     if (-not $agentRunning) { throw 'SQL Server Agent is not running; no jobs were created.' }
 
@@ -643,11 +646,8 @@ foreach ($name in $requiredNames) {
 }
 
 if ($ResultsPath) {
-    $alive = $false; $build = 'unavailable'
-    try {
-        $server = Invoke-Sql -Query "SELECT CONVERT(nvarchar(64),SERVERPROPERTY(N'ProductVersion')) AS ProductVersion;"
-        $alive = $true; $build = [string]$server.Tables[0].Rows[0]['ProductVersion']
-    } catch { }
+    $build = $script:SqlBuild
+    $alive = $true
     $checks = @($results | ForEach-Object {
         $c = [ordered]@{ check=$_.Test; result=$_.Result; duration_ms=[long]$_.DurationMs }
         if ($_.Result -ne 'PASS') { $c.reason=[string]$_.Detail }
