@@ -42,6 +42,15 @@ def load_run_lists(paths: Iterable[str | Path]) -> list[dict]:
             records.append(json.load(f))
     return records
 
+def validate_suite_occurrences(occurrences: dict[str, int], pass_count: int, *, allow_filtered_trial: bool) -> set[str]:
+    expected_names = set(occurrences) if allow_filtered_trial else EXPECTED_RELEASE_SUITES
+    if allow_filtered_trial and not expected_names:
+        raise ValueError("a filtered trial must contain at least one suite")
+    expected_occurrences = {name: pass_count for name in expected_names}
+    if occurrences != expected_occurrences:
+        raise ValueError(f"suite results must contain each selected suite exactly {pass_count} times")
+    return expected_names
+
 def validate_run(record: dict, *, require_ssms: bool = True, require_complete: bool = True) -> list[Refusal]:
     out: list[Refusal] = []
     for key in ("run_id", "commit", "sql_version", "sql_build", "server_alive_at_end", "suites"):

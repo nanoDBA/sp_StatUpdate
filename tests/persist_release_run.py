@@ -10,7 +10,7 @@ import re
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
-from release_gate import EXPECTED_RELEASE_SUITES, evaluate_version, validate_run
+from release_gate import EXPECTED_RELEASE_SUITES, evaluate_version, validate_run, validate_suite_occurrences
 from results_store import DoltResultsStore, write_run_list
 from coverage_report import report as report_coverage
 
@@ -64,6 +64,7 @@ def main() -> int:
     inputs.add_argument("--result", nargs="+", type=Path)
     inputs.add_argument("--result-manifest", type=Path)
     args = parser.parse_args()
+    is_trial = str(args.orchestration_id or "").startswith("trial-")
     if not 1 <= args.pass_count <= 3:
         raise ValueError("pass count must be between 1 and 3")
     if not re.fullmatch(r"[0-9a-f]{64}", args.tooling_sha256):
@@ -106,12 +107,9 @@ def main() -> int:
         suite["suite"] = f"{name} (iteration {iteration})"
         suites.append(suite)
 
-    if occurrences != {name: args.pass_count for name in EXPECTED_RELEASE_SUITES}:
-        missing = sorted(EXPECTED_RELEASE_SUITES - set(occurrences))
-        extra = sorted(set(occurrences) - EXPECTED_RELEASE_SUITES)
-        raise ValueError(f"declared suites must run exactly {args.pass_count} times; missing={missing}, extra={extra}")
-    if any(set(order_by_pass[index]) != EXPECTED_RELEASE_SUITES for index in range(1, args.pass_count + 1)):
-        raise ValueError("every pass must contain every declared suite")
+    expected_names = validate_suite_occurrences(occurrences, args.pass_count, allow_filtered_trial=is_trial)
+    if any(set(order_by_pass[index]) != expected_names for index in range(1, args.pass_count + 1)):
+        raise ValueError("every pass must contain every selected suite")
     if args.pass_count >= 2 and order_by_pass[1] != order_by_pass[2]:
         raise ValueError("the first two suite passes must use the same order")
     if args.pass_count >= 3 and order_by_pass[3] == order_by_pass[1]:
@@ -171,7 +169,6 @@ def main() -> int:
         "checks": [{"check": "coverage_inventory", "result": "PASS", "reason": coverage_reason, "duration_ms": coverage_ms}],
     })
 
-    is_trial = str(args.orchestration_id or "").startswith("trial-")
     require_ssms = args.save_to_database and not is_trial
     errors = validate_run(run, require_ssms=require_ssms, require_complete=not is_trial)
     if errors:

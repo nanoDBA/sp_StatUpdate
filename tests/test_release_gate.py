@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from release_gate import EXPECTED_RELEASE_SUITES, evaluate_gate, evaluate_version, validate_run
+from release_gate import EXPECTED_RELEASE_SUITES, evaluate_gate, evaluate_version, validate_run, validate_suite_occurrences
 from results_store import MemoryResultsStore, validate_persistable_run, write_run_list
 
 COMMIT = "a" * 40
@@ -39,6 +39,16 @@ def valid_record(version="2022"):
 
 
 class PortableGateTests(unittest.TestCase):
+    def test_only_filtered_trials_may_contain_a_suite_subset(self):
+        self.assertEqual(
+            {"LateParallelWorker"},
+            validate_suite_occurrences({"LateParallelWorker": 1}, 1, allow_filtered_trial=True),
+        )
+        with self.assertRaises(ValueError):
+            validate_suite_occurrences({"LateParallelWorker": 1}, 1, allow_filtered_trial=False)
+        with self.assertRaises(ValueError):
+            validate_suite_occurrences({}, 1, allow_filtered_trial=True)
+
     def test_single_version_accepts_complete_portable_run_without_ssms(self):
         record = valid_record()
         self.assertEqual([], validate_run(record, require_ssms=False))
