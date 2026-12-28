@@ -12020,8 +12020,9 @@ OPTION (RECOMPILE);';
     A worker can discover statistics while another worker drains the queue, then
     reach the leadership claim with a stale list. If any queue table completed
     after this worker started and no queue work remains, treat its decline as a
-    peer completion. Keep this in a separate IF so QueueStatistic is only
-    name-resolved in parallel mode.
+    peer completion. Keep the table reads in a statement nested under the
+    variable-only gate: SQL Server compiles the full IF condition when reached,
+    so AND does not protect serial runs from a missing optional table.
     */
     DECLARE @peer_queue_completed bit = 0;
     IF  @StatsInParallel = N'Y'
@@ -12030,23 +12031,25 @@ OPTION (RECOMPILE);';
     AND @queue_id IS NOT NULL
     AND @total_stats > 0
     AND @stats_processed = 0
-    AND EXISTS
-        (
-            SELECT 1
-            FROM dbo.QueueStatistic AS qs
-            WHERE qs.QueueID = @queue_id
-            AND   qs.TableEndTime > @start_time
-        )
-    AND NOT EXISTS
-        (
-            SELECT 1
-            FROM dbo.QueueStatistic AS qs
-            WHERE qs.QueueID = @queue_id
-            AND   qs.TableEndTime IS NULL
-        )
     BEGIN
-        SET @peer_queue_completed = 1;
-        SET @remaining_stats = 0;
+        IF EXISTS
+            (
+                SELECT 1
+                FROM dbo.QueueStatistic AS qs
+                WHERE qs.QueueID = @queue_id
+                AND   qs.TableEndTime > @start_time
+            )
+        AND NOT EXISTS
+            (
+                SELECT 1
+                FROM dbo.QueueStatistic AS qs
+                WHERE qs.QueueID = @queue_id
+                AND   qs.TableEndTime IS NULL
+            )
+        BEGIN
+            SET @peer_queue_completed = 1;
+            SET @remaining_stats = 0;
+        END;
     END;
 
     /*
