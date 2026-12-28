@@ -241,24 +241,51 @@ function Get-RunEvidence {
     $history = @(Get-JobHistory -Jobs $Jobs)
     $state = @(Get-AgentState -Jobs $Jobs)
     $summarySql = @"
+;WITH WorkerStarts AS
+(
+    SELECT DISTINCT
+        RunLabel=s.ExtendedInfo.value('(/Parameters/RunLabel/text())[1]','nvarchar(128)'),
+        JobName=s.ExtendedInfo.value('(/Parameters/JobName/text())[1]','nvarchar(128)')
+    FROM dbo.CommandLog AS s
+    WHERE s.ID>$Mark AND s.CommandType=N'SP_STATUPDATE_START'
+      AND s.ExtendedInfo.value('(/Parameters/JobName/text())[1]','nvarchar(128)') IN ($names)
+), EndRows AS
+(
+    /* RunLabel has second-level precision. Read each END row once instead of
+       multiplying it by every START row that shares the label. */
+    SELECT
+        SummaryId=e.ID,
+        RunLabel=e.ExtendedInfo.value('(/Summary/RunLabel/text())[1]','nvarchar(128)'),
+        SummaryStatus=JSON_VALUE(e.ExtendedInfo.value('(/Summary/JsonSummary/text())[1]','nvarchar(500)'), '$.status'),
+        WarningsCodes=e.ExtendedInfo.value('(/Summary/WarningsCodes/text())[1]','nvarchar(500)'),
+        StatsFound=e.ExtendedInfo.value('(/Summary/StatsFound/text())[1]','int'),
+        StatsProcessed=e.ExtendedInfo.value('(/Summary/StatsProcessed/text())[1]','int'),
+        StatsFailed=e.ExtendedInfo.value('(/Summary/StatsFailed/text())[1]','int'),
+        StatsRemaining=e.ExtendedInfo.value('(/Summary/StatsRemaining/text())[1]','int'),
+        StopReason=e.ExtendedInfo.value('(/Summary/StopReason/text())[1]','nvarchar(50)')
+    FROM dbo.CommandLog AS e
+    WHERE e.ID>$Mark AND e.CommandType=N'SP_STATUPDATE_END'
+)
 SELECT
-    JobName=s.ExtendedInfo.value('(/Parameters/JobName/text())[1]','nvarchar(128)'),
-    RunLabel=e.ExtendedInfo.value('(/Summary/RunLabel/text())[1]','nvarchar(128)'),
-    SummaryStatus=JSON_VALUE(e.ExtendedInfo.value('(/Summary/JsonSummary/text())[1]','nvarchar(500)'), '$.status'),
-    WarningsCodes=e.ExtendedInfo.value('(/Summary/WarningsCodes/text())[1]','nvarchar(500)'),
-    StatsFound=e.ExtendedInfo.value('(/Summary/StatsFound/text())[1]','int'),
-    StatsProcessed=e.ExtendedInfo.value('(/Summary/StatsProcessed/text())[1]','int'),
-    StatsFailed=e.ExtendedInfo.value('(/Summary/StatsFailed/text())[1]','int'),
-    StatsRemaining=e.ExtendedInfo.value('(/Summary/StatsRemaining/text())[1]','int'),
-    StopReason=e.ExtendedInfo.value('(/Summary/StopReason/text())[1]','nvarchar(50)')
-FROM dbo.CommandLog AS s
-LEFT JOIN dbo.CommandLog AS e
-    ON e.CommandType=N'SP_STATUPDATE_END'
-   AND e.ExtendedInfo.value('(/Summary/RunLabel/text())[1]','nvarchar(128)')=
-       s.ExtendedInfo.value('(/Parameters/RunLabel/text())[1]','nvarchar(128)')
-WHERE s.ID>$Mark AND s.CommandType=N'SP_STATUPDATE_START'
-  AND s.ExtendedInfo.value('(/Parameters/JobName/text())[1]','nvarchar(128)') IN ($names)
-ORDER BY s.ID;
+    JobName=names.JobNames,
+    e.RunLabel,
+    e.SummaryId,
+    e.SummaryStatus,
+    e.WarningsCodes,
+    e.StatsFound,
+    e.StatsProcessed,
+    e.StatsFailed,
+    e.StatsRemaining,
+    e.StopReason
+FROM EndRows AS e
+CROSS APPLY
+(
+    SELECT JobNames=STRING_AGG(CONVERT(nvarchar(max),w.JobName), N', ')
+    FROM WorkerStarts AS w
+    WHERE w.RunLabel=e.RunLabel
+) AS names
+WHERE EXISTS (SELECT 1 FROM WorkerStarts AS w WHERE w.RunLabel=e.RunLabel)
+ORDER BY e.SummaryId;
 "@
     $summaries = Invoke-Sql -Database $maintenanceName -Query $summarySql
     $countsSql = @(
@@ -373,7 +400,7 @@ function Invoke-Round {
         starts = @($state | ForEach-Object { [ordered]@{ job = $_.Name; requested = if ($_.Requested) { $_.Requested.ToString('o') } else { $null }; request_source = $_.RequestSource; start = if ($_.Started) { $_.Started.ToString('o') } else { $null }; stop = if ($_.Stopped) { $_.Stopped.ToString('o') } else { $null } } })
         history = @($ev.History | ForEach-Object { [ordered]@{ job = $_.Name; status = $_.Status; message = $_.Message } })
         outcomes = @($ev.Outcomes | ForEach-Object { [ordered]@{ job = $_.JobName; return_code = $_.ReturnCode; found = $_.StatsFound; processed = $_.StatsProcessed; failed = $_.StatsFailed; remaining = $_.StatsRemaining; stop_reason = $_.StopReason } })
-        summaries = @($ev.Summaries | ForEach-Object { [ordered]@{ job = $_.JobName; run_label = $_.RunLabel; status = $_.SummaryStatus; warning_codes = $_.WarningsCodes; found = $_.StatsFound; processed = $_.StatsProcessed; failed = $_.StatsFailed; remaining = $_.StatsRemaining; stop_reason = $_.StopReason } })
+        summaries = @($ev.Summaries | ForEach-Object { [ordered]@{ job = $_.JobName; run_label = $_.RunLabel; summary_id = $_.SummaryId; status = $_.SummaryStatus; warning_codes = $_.WarningsCodes; found = $_.StatsFound; processed = $_.StatsProcessed; failed = $_.StatsFailed; remaining = $_.StatsRemaining; stop_reason = $_.StopReason } })
         statistic_updates = @($ev.Counts | ForEach-Object { [ordered]@{ object = $_.ObjectName; statistic = $_.StatisticsName; count = $_.UpdateCount; error_count = $_.ErrorCount } })
         schedule = $null
     }
