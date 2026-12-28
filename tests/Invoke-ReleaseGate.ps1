@@ -62,6 +62,7 @@ $suiteScripts = [ordered]@{
     FreshStatQualification = Join-Path $scriptDir 'Test-FreshStatQualification.ps1'
     BugHuntRegressions = Join-Path $scriptDir 'Test-BugHuntRegressions.ps1'
     WarningsContract = Join-Path $scriptDir 'Test-WarningsContract.ps1'
+    RlsDebugWarnings = Join-Path $scriptDir 'Test-RlsDebugWarnings.ps1'
     ParameterBehavior = Join-Path $scriptDir 'Test-ParameterBehavior.ps1'
     V3Regression = Join-Path $scriptDir 'Test-V3Regressions.ps1'
     SizeBoundaries = Join-Path $scriptDir 'Test-SizeBoundaries.ps1'
@@ -89,6 +90,7 @@ $requiredCounts = @{
     FreshStatQualification = 8
     BugHuntRegressions = 4
     WarningsContract = 5
+    RlsDebugWarnings = 2
     StatUpdateDiag = 293
     DiagChecksCoverage = 12
     DiagTargetChecks = 7
@@ -152,7 +154,7 @@ try {
             $args += @('-PortOverride', $Port, '-Password', $Password, '-Versions', $Version)
         } elseif ($suiteName -in @('DenialAndGuards', 'ExcludeTablesWildcards', 'FilteredStats', 'WhatIfNorecompute',
                 'StopReasonsCoverage', 'OutputParamCoverage', 'PresetStopByTime', 'LockTimeout',
-                'QueryStoreStates', 'SortOrderCoverage', 'AbortOnIntegrityError', 'FreshStatQualification', 'WarningsContract', 'BugHuntRegressions')) {
+                'QueryStoreStates', 'SortOrderCoverage', 'AbortOnIntegrityError', 'FreshStatQualification', 'WarningsContract', 'RlsDebugWarnings', 'BugHuntRegressions')) {
             $args += @('-Version', $Version)
         } elseif ($suiteName -in @('MopUpPassE2E', 'V3QAGaps', 'V3QAGaps2')) {
             $args += @('-Versions', $Version)
@@ -162,7 +164,7 @@ try {
         if ($suiteName -in @('QSCacheKey', 'ParamSweep', 'V3Bugs', 'CriticalTables', 'DenialAndGuards',
                 'DirectStringCSV', 'ExcludeTablesWildcards', 'FilteredStats', 'WhatIfNorecompute',
                 'MopUpPassE2E', 'V3QAGaps', 'V3QAGaps2', 'QueryStoreStates',
-                'AbortOnIntegrityError', 'WarningsContract')) {
+                'AbortOnIntegrityError', 'WarningsContract', 'RlsDebugWarnings')) {
             $args += '-SkipSetup'
         }
         $args += @('-ResultsPath', $outputPath)

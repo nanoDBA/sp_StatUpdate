@@ -36,11 +36,16 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    3.12.0.2026.12.27 (Major.Minor.Patch.YYYY.MM.DD)
+Version:    3.12.1.2026.12.27 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
 
-History:    3.12.0.2026.12.27 - Fixes for defects found on 3.11.6:
+History:    3.12.1.2026.12.27 - Fix debug RLS detection by counting target
+                            tables from sys.security_predicates. No-policy
+                            runs no longer report RLS_CHECK_FAILED; enabled
+                            policies over qualifying tables report RLS_DETECTED.
+
+            3.12.0.2026.12.27 - Fixes for defects found on 3.11.6:
                             (1) The statistics object owned by a columnstore index
                                 (clustered or nonclustered) is no longer a candidate.
                                 It never gets a last_updated value, so the gh-550
@@ -1113,7 +1118,7 @@ BEGIN
     SET CONCAT_NULL_YIELDS_NULL ON;
 
     DECLARE
-        @procedure_version varchar(20) = '3.12.0.2026.12.27',
+        @procedure_version varchar(20) = '3.12.1.2026.12.27',
         @procedure_version_date datetime = '20261227',
         @procedure_name sysname = OBJECT_NAME(@@PROCID),
         @procedure_schema sysname = OBJECT_SCHEMA_NAME(@@PROCID);
@@ -6679,7 +6684,7 @@ OPTION (RECOMPILE);';
             IF @Debug = 1
             BEGIN
                 DECLARE @rls_check_sql nvarchar(max) = N'
-                    SELECT @cnt = COUNT(DISTINCT sp.target_object_id)
+                    SELECT @cnt = COUNT(DISTINCT spd.target_object_id)
                     FROM ' + QUOTENAME(@CurrentDatabaseName) + N'.sys.security_policies AS sp
                     INNER JOIN ' + QUOTENAME(@CurrentDatabaseName) + N'.sys.security_predicates AS spd
                         ON spd.object_id = sp.object_id

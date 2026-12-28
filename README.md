@@ -917,11 +917,12 @@ EXEC dbo.sp_StatUpdate
 
 ## Version History 📜
 
-**Current version:** `3.12.0.2026.12.27` (proc) &nbsp;·&nbsp; `2026.11.12.2` (diag)
+**Current version:** `3.12.1.2026.12.27` (proc) &nbsp;·&nbsp; `2026.11.12.2` (diag)
 
 <details>
 <summary><strong>📜 Show full changelog (60+ releases)</strong></summary>
 
+- **3.12.1.2026.12.27** - Fixed the debug RLS warning check. It now reports `RLS_DETECTED` when an enabled row-level security policy covers a qualifying table, and no longer reports `RLS_CHECK_FAILED` for databases with no policy.
 - **3.12.0.2026.12.27** - The NIGHTLY and WEEKLY_FULL preset defaults now activate adaptive sampling for statistics with a matching long-run history. `@ExcludeTables` accepts bare table names as well as schema-qualified names. The `@StaleHours` help and debug text identify an hours-based OR qualification; its predicate is unchanged.
 - **3.11.6 / Diag 2026.11.12.2** - Diag accepts the full integer range documented for `@GradeWeights`, emits valid JSON for SingleResultSet Efficacy Detail text, and refreshes its cache when the CommandLog watermark row's payload changes. Existing cache tables upgrade in place. The statistics procedure has no code change in this release.
 - **3.11.5** - CommandLog rows now record the qualification rule that admitted each statistic. Ascending-key rescue reports `ASCENDING_KEY`; Query Store boost stays visible in `QSPriorityBoost`. New CommandLog rows no longer carry `QUERY_STORE_PRIORITY` in `QualifyReason`, which may affect filters that match that value. Existing rows remain readable by Diag.
