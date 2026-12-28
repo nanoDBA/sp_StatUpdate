@@ -69,6 +69,7 @@ $suiteScripts = [ordered]@{
     StatUpdateDiag = Join-Path $scriptDir 'diag/Test-StatUpdateDiag.ps1'
     DiagChecksCoverage = Join-Path $scriptDir 'diag/Test-DiagChecksCoverage.ps1'
     DiagTargetChecks = Join-Path $scriptDir 'diag/Test-DiagTargetChecks.ps1'
+    LateParallelWorker = Join-Path $scriptDir 'Test-LateParallelWorker.ps1'
 }
 $requiredCounts = @{
     QSCacheKey = 14
@@ -94,6 +95,7 @@ $requiredCounts = @{
     StatUpdateDiag = 293
     DiagChecksCoverage = 12
     DiagTargetChecks = 7
+    LateParallelWorker = 1
 }
 
 $previousPassword = $env:SPSTATUPDATE_TEST_SQL_PASSWORD
@@ -150,6 +152,8 @@ try {
             $args = @('-Server', $Server, '-Port', $Port, '-Password', $Password, '-SqlVersion', $Version, '-Commit', (& git -C $repoRoot rev-parse HEAD).Trim())
         } elseif ($suiteName -eq 'QSForcedBaselineAndWaitCpu') {
             $args += @('-Port', $Port)
+        } elseif ($suiteName -eq 'LateParallelWorker') {
+            $args += @('-Port', $Port, '-Password', $Password, '-Version', $Version)
         } elseif ($suiteName -eq 'Compile') {
             $args += @('-PortOverride', $Port, '-Password', $Password, '-Versions', $Version)
         } elseif ($suiteName -in @('DenialAndGuards', 'ExcludeTablesWildcards', 'FilteredStats', 'WhatIfNorecompute',

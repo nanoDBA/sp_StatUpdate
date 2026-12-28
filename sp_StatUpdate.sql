@@ -36,9 +36,14 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    3.12.2.2026.12.28 (Major.Minor.Patch.YYYY.MM.DD)
+Version:    3.12.3.2026.12.28 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
+
+History:    3.12.3.2026.12.28 - A parallel worker cannot take leadership of a
+                            queue filled after it started, preventing a stale
+                            statistics list from being processed again. A later
+                            run can still claim the completed queue.
 
 History:    3.12.2.2026.12.28 - NIGHTLY Query Store Phase 6 reads the selected
                             plan XML once before extracting object references.
@@ -1126,7 +1131,7 @@ BEGIN
     SET CONCAT_NULL_YIELDS_NULL ON;
 
     DECLARE
-        @procedure_version varchar(20) = '3.12.2.2026.12.28',
+        @procedure_version varchar(20) = '3.12.3.2026.12.28',
         @procedure_version_date datetime = '20261228',
         @procedure_name sysname = OBJECT_NAME(@@PROCID),
         @procedure_schema sysname = OBJECT_SCHEMA_NAME(@@PROCID);
@@ -7810,6 +7815,8 @@ OPTION (RECOMPILE);';
                 )
             FROM dbo.Queue AS q
             WHERE q.QueueID = @queue_id
+            /* Do not lead a queue that was filled after this worker started. */
+            AND   (q.QueueStartTime IS NULL OR q.QueueStartTime <= @start_time)
             /*
             tracking issue: leadership liveness must survive SPID reuse and
             pooled sessions.  A bare session_id probe deemed a recycled SPID (or
