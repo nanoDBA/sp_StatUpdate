@@ -18,7 +18,7 @@ EXPECTED_RELEASE_SUITES = frozenset({
     "OutputParamCoverage", "PresetStopByTime", "LockTimeout", "MopUpPassE2E",
     "V3QAGaps", "V3QAGaps2", "QueryStoreStates", "SortOrderCoverage",
     "QSForcedBaselineAndWaitCpu", "AbortOnIntegrityError",
-    "FreshStatQualification", "BugHuntRegressions", "WarningsContract", "RlsDebugWarnings", "StatUpdateDiag",
+    "FreshStatQualification", "BugHuntRegressions", "WarningsContract", "RlsDebugWarnings", "LateParallelWorker", "StatUpdateDiag",
     "DiagChecksCoverage", "DiagTargetChecks", "ParameterBehavior",
     "V3Regression", "SizeBoundaries",
 })

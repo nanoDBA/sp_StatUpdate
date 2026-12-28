@@ -40,10 +40,14 @@ Version:    3.12.3.2026.12.28 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
 
-History:    3.12.3.2026.12.28 - A parallel worker cannot take leadership of a
-                            queue filled after it started, preventing a stale
-                            statistics list from being processed again. A later
-                            run can still claim the completed queue.
+History:    3.12.3.2026.12.28 - A parallel worker declines leadership when the
+                            queue was started after it began or a table finished
+                            after it began. This prevents a stale statistics list
+                            from being processed again. A later run can still
+                            claim a completed queue. A worker that declines a
+                            drained queue reports SUCCESS with
+                            QUEUE_COMPLETED_BY_PEER; an unfinished queue remains
+                            an error.
 
 History:    3.12.2.2026.12.28 - NIGHTLY Query Store Phase 6 reads the selected
                             plan XML once before extracting object references.
@@ -1267,7 +1271,7 @@ BEGIN
             (N'PRESETS',       N'Packaged configs: DEFAULT=balanced, NIGHTLY=1h+QS+mop-up+adaptive-sampling(10min), WEEKLY_FULL=4h+FULLSCAN+adaptive-sampling(30min), OLTP_LIGHT=30m+high-thresh, WAREHOUSE=unlimited+FULLSCAN.  Bounded overrides when using a preset: @TimeLimit, @ModificationThreshold, @SortOrder, @StatisticsSample, @MopUpPass, @QueryStore, @LockTimeout -- these are wired to override preset internals.  All other params (e.g. @Databases, @Tables, @LogToTable) are independent of presets.'),
             (N'CONTEXT_INFO',  N'@JobName=NMyJobName sets CONTEXT_INFO on entry, restored on exit.  Visible in XE sessions, dm_exec_requests, and any session-level monitoring.'),
             (N'COLUMNSTORE',   N'@SkipTablesWithNCCI=Y (default) skips tables with nonclustered columnstore (plan stability).  @SkipTablesWithCCI=N (default) updates CCI tables.'),
-            (N'WARNINGS',      N'@WarningsCodesOut returns pipe-delimited codes for programmatic parsing.  @WarningsOut is human-readable.  Same codes appear in END row Summary/WarningsCodes element.  Policy: codes may be added in any release, never renamed/removed without a major version bump.  Current tokens: AG_SECONDARY_SERVER|ELASTIC_POOL|RCSI_VERSION_STORE|DEAD_WORKER_TIMEOUT_NULL_COERCED|EMPTY_STRING_PARAM|AZURE_SQL_DB|AZURE_SQL_MI|AZURE_SQL_EDGE|CASE_SENSITIVE_COLLATION|LOW_UPTIME|BACKUP_RUNNING|PEAK_HOURS|UNMATCHED_NAMES|CONTAINER_MEMORY|DB_SKIPPED|RLS_DETECTED|RLS_CHECK_FAILED|WIDESTAT_CHECK_FAILED|FILTER_MISMATCH|FILTER_CHECK_FAILED|COLUMNSTORE_TABLES|COLUMNSTORE_CHECK_FAILED|COMPRESSED_CHECK_FAILED|COMPUTEDCOL_CHECK_FAILED|CDC_TABLES|REPLICATION_MAJORITY|PARALLEL_ORPHAN_BACKLOG|STALE_QUEUE_SWEEP|BACKUP_STARTED_MID_RUN|LOG_SPACE_HIGH|PERSIST_SAMPLE_INADEQUATE|IO_CORRUPTION|STOPBYTIME_OVERSHOOT|QS_FORCED_PLANS|TOCTOU_SKIPS|CONSECUTIVE_FAILURES_ELEVATED|SILENT_NOOP|QUEUE_ALREADY_SATISFIED'),
+            (N'WARNINGS',      N'@WarningsCodesOut returns pipe-delimited codes for programmatic parsing.  @WarningsOut is human-readable.  Same codes appear in END row Summary/WarningsCodes element.  Policy: codes may be added in any release, never renamed/removed without a major version bump.  Current tokens: AG_SECONDARY_SERVER|ELASTIC_POOL|RCSI_VERSION_STORE|DEAD_WORKER_TIMEOUT_NULL_COERCED|EMPTY_STRING_PARAM|AZURE_SQL_DB|AZURE_SQL_MI|AZURE_SQL_EDGE|CASE_SENSITIVE_COLLATION|LOW_UPTIME|BACKUP_RUNNING|PEAK_HOURS|UNMATCHED_NAMES|CONTAINER_MEMORY|DB_SKIPPED|RLS_DETECTED|RLS_CHECK_FAILED|WIDESTAT_CHECK_FAILED|FILTER_MISMATCH|FILTER_CHECK_FAILED|COLUMNSTORE_TABLES|COLUMNSTORE_CHECK_FAILED|COMPRESSED_CHECK_FAILED|COMPUTEDCOL_CHECK_FAILED|CDC_TABLES|REPLICATION_MAJORITY|PARALLEL_ORPHAN_BACKLOG|STALE_QUEUE_SWEEP|BACKUP_STARTED_MID_RUN|LOG_SPACE_HIGH|PERSIST_SAMPLE_INADEQUATE|IO_CORRUPTION|STOPBYTIME_OVERSHOOT|QS_FORCED_PLANS|TOCTOU_SKIPS|CONSECUTIVE_FAILURES_ELEVATED|SILENT_NOOP|QUEUE_ALREADY_SATISFIED|QUEUE_COMPLETED_BY_PEER'),
             (N'PARALLEL',      N'@StatsInParallel=Y. Requires dbo.Queue + dbo.QueueStatistic (auto-created). Run same EXEC from multiple Agent steps. AG-secondary guard and orphan-row sweep run at startup.'),
             (N'QUERY STORE',   N'@QueryStore=CPU/DURATION/READS/etc. to prioritize stats on high-workload tables.  WAITS filters to Buffer Latch, Buffer IO, Memory, Other Disk IO -- wait classes statistics quality can influence.  WAIT_CPU: CPU-scheduler waits (SOS_SCHEDULER_YIELD) -- wait-bound queries the runtime metrics miss.  OFF to disable.  NOTE: these metrics PRESELECT which stats to update BEFORE the run; they are not proof of a spill in the UPDATE STATISTICS statement itself -- see SPILL PROOF.'),
             (N'SPILL PROOF',   N'Query Store TEMPDB_SPILLS/WAITS/WAIT_CPU rank candidates BEFORE the run; they are NOT evidence about the generated UPDATE STATISTICS statements.  For truthful proof of a sort spill in the stats-update command, run sp_StatUpdate_XE_Session.sql: its sort_warning event is the proof surface (hash_warning is secondary context), correlatable to the CommandLog UPDATE_STATISTICS row by time + statement (gh-552).'),
@@ -7818,6 +7822,18 @@ OPTION (RECOMPILE);';
             /* Do not lead a queue that was filled after this worker started. */
             AND   (q.QueueStartTime IS NULL OR q.QueueStartTime <= @start_time)
             /*
+            A table completed after this worker started means its discovery list
+            can be stale. This local-clock comparison may decline once during
+            the repeated hour at fall-back; it fails safe by avoiding duplicates.
+            */
+            AND   NOT EXISTS
+                  (
+                      SELECT 1
+                      FROM dbo.QueueStatistic AS qs
+                      WHERE qs.QueueID = q.QueueID
+                      AND   qs.TableEndTime > @start_time
+                  )
+            /*
             tracking issue: leadership liveness must survive SPID reuse and
             pooled sessions.  A bare session_id probe deemed a recycled SPID (or
             the leader's still-connected-but-finished pooled session) "alive",
@@ -12001,6 +12017,39 @@ OPTION (RECOMPILE);';
         );
 
     /*
+    A worker can discover statistics while another worker drains the queue, then
+    reach the leadership claim with a stale list. If any queue table completed
+    after this worker started and no queue work remains, treat its decline as a
+    peer completion. Keep this in a separate IF so QueueStatistic is only
+    name-resolved in parallel mode.
+    */
+    DECLARE @peer_queue_completed bit = 0;
+    IF  @StatsInParallel = N'Y'
+    AND @Execute = N'Y'
+    AND @skip_discovery = 0
+    AND @queue_id IS NOT NULL
+    AND @total_stats > 0
+    AND @stats_processed = 0
+    AND EXISTS
+        (
+            SELECT 1
+            FROM dbo.QueueStatistic AS qs
+            WHERE qs.QueueID = @queue_id
+            AND   qs.TableEndTime > @start_time
+        )
+    AND NOT EXISTS
+        (
+            SELECT 1
+            FROM dbo.QueueStatistic AS qs
+            WHERE qs.QueueID = @queue_id
+            AND   qs.TableEndTime IS NULL
+        )
+    BEGIN
+        SET @peer_queue_completed = 1;
+        SET @remaining_stats = 0;
+    END;
+
+    /*
     tracking issue (maintainer decision 2026-07-30): discovery-candidate log.
     When qualifying work remains unprocessed at run end (TIME_LIMIT, batch
     limit, early stop, killed-mid-queue recovery...), write ONE compact
@@ -12111,12 +12160,20 @@ OPTION (RECOMPILE);';
     so it still classifies.  Serial runs never set @skip_discovery and are
     unaffected.
     */
+    IF @peer_queue_completed = 1
+    BEGIN
+        SET @WarningsOut = ISNULL(@WarningsOut, N'') +
+            N'QUEUE_COMPLETED_BY_PEER: another parallel worker completed this queue during this run; ';
+        SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'QUEUE_COMPLETED_BY_PEER';
+        RAISERROR(N'Queue completed by another parallel worker; no statistics needed updating.', 10, 1) WITH NOWAIT;
+    END;
+
     DECLARE @silent_noop bit =
         CASE
             WHEN @Execute = N'Y'
              AND @total_stats > 0
              AND @stats_processed = 0
-             AND NOT (@skip_discovery = 1 AND @remaining_stats = 0)
+             AND NOT ((@skip_discovery = 1 OR @peer_queue_completed = 1) AND @remaining_stats = 0)
             THEN 1
             ELSE 0
         END;
@@ -12130,7 +12187,7 @@ OPTION (RECOMPILE);';
 
         RAISERROR(N'SILENT NO-OP: %d statistic(s) were discovered and none were processed. Statistics maintenance did NOT happen this run.', 10, 1, @total_stats) WITH NOWAIT;
     END
-    ELSE IF @Execute = N'Y' AND @total_stats > 0 AND @stats_processed = 0
+    ELSE IF @Execute = N'Y' AND @peer_queue_completed = 0 AND @total_stats > 0 AND @stats_processed = 0
     BEGIN
         /* The exempted recovery case -- still observable, just not an error */
         SET @WarningsOut = ISNULL(@WarningsOut, N'') +
@@ -12750,6 +12807,8 @@ OPTION (RECOMPILE);';
             WHEN @silent_noop = 1
                 THEN N'SILENT NO-OP: ' + CONVERT(nvarchar(10), @total_stats)
                     + N' stat(s) discovered, 0 processed (' + ISNULL(@stop_reason, N'unknown') + N')'
+            WHEN @peer_queue_completed = 1
+                THEN N'Another parallel worker completed the queue; no statistics needed updating'
             WHEN @stats_failed > 0 AND @remaining_stats > 0
                 THEN N'Failed: ' + CONVERT(nvarchar(10), @stats_failed) + N' stat(s), '
                     + CONVERT(nvarchar(10), @remaining_stats) + N' remaining (' + ISNULL(@stop_reason, N'unknown') + N')'
