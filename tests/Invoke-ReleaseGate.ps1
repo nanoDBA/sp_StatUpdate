@@ -148,7 +148,7 @@ try {
     $resultFiles = [System.Collections.Generic.List[string]]::new()
     $suiteNames = @($suiteScripts.Keys)
     $shuffledOrder = @($suiteNames | Sort-Object { Get-Random })
-    if ([string]::Join('|', $shuffledOrder) -eq [string]::Join('|', $suiteNames)) {
+    if ($suiteNames.Count -gt 1 -and [string]::Join('|', $shuffledOrder) -eq [string]::Join('|', $suiteNames)) {
         $shuffledOrder = @($suiteNames[-1]) + @($suiteNames[0..($suiteNames.Count - 2)])
     }
     foreach ($suiteName in $shuffledOrder) {
