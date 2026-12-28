@@ -18,9 +18,11 @@ class ResultStore(Protocol):
     def runs_for_commit(self, commit: str, tooling_sha256: str | None = None) -> list[dict]: ...
 
 
-def write_run_list(path: str | Path, record: dict, *, require_ssms: bool = True) -> None:
+def write_run_list(
+    path: str | Path, record: dict, *, require_ssms: bool = True, require_complete: bool = True
+) -> None:
     """Atomically write one validated run list so readers never load a partial file."""
-    errors = validate_persistable_run(record, require_ssms=require_ssms)
+    errors = validate_persistable_run(record, require_ssms=require_ssms, require_complete=require_complete)
     if errors:
         raise ValueError("invalid result list: " + "; ".join(x.detail for x in errors))
     target = Path(path)
@@ -59,7 +61,8 @@ class DoltResultsStore:
         fingerprint = record.get("tooling_sha256")
         if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
             raise ValueError("A startup tooling fingerprint is required for new database rows")
-        errors = validate_persistable_run(record)
+        is_trial = str(record.get("orchestration_id", "")).startswith("trial-")
+        errors = validate_persistable_run(record, require_ssms=not is_trial, require_complete=not is_trial)
         if errors:
             raise ValueError("invalid result list: " + "; ".join(x.detail for x in errors))
         cursor = self.connection.cursor()
@@ -151,8 +154,8 @@ def _run_duration_ms(record: dict) -> int:
     return duration
 
 
-def validate_persistable_run(record: dict, *, require_ssms: bool = True):
-    errors = validate_run(record, require_ssms=require_ssms)
+def validate_persistable_run(record: dict, *, require_ssms: bool = True, require_complete: bool = True):
+    errors = validate_run(record, require_ssms=require_ssms, require_complete=require_complete)
     if errors:
         return errors
     try:
@@ -206,7 +209,8 @@ class MemoryResultsStore:
         self._runs: list[dict] = []
 
     def save_run(self, record: dict) -> None:
-        errors = validate_persistable_run(record)
+        is_trial = str(record.get("orchestration_id", "")).startswith("trial-")
+        errors = validate_persistable_run(record, require_ssms=not is_trial, require_complete=not is_trial)
         if errors:
             raise ValueError("invalid result list: " + "; ".join(x.detail for x in errors))
         self._runs.append(json.loads(json.dumps(record)))

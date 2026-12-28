@@ -171,20 +171,30 @@ def main() -> int:
         "checks": [{"check": "coverage_inventory", "result": "PASS", "reason": coverage_reason, "duration_ms": coverage_ms}],
     })
 
-    errors = validate_run(run, require_ssms=args.save_to_database)
+    is_trial = str(args.orchestration_id or "").startswith("trial-")
+    require_ssms = args.save_to_database and not is_trial
+    errors = validate_run(run, require_ssms=require_ssms, require_complete=not is_trial)
     if errors:
         raise ValueError("result list validation refused: " + "; ".join(item.detail for item in errors))
-    write_run_list(args.output, run, require_ssms=args.save_to_database)
+    write_run_list(args.output, run, require_ssms=require_ssms, require_complete=not is_trial)
 
     check_count = sum(len(suite["checks"]) for suite in run["suites"])
     decision = evaluate_version(args.commit, args.version, run)
     print(f"results_file={args.output.name}")
     print(f"run_id={run['run_id']} commit={run['commit']} tooling_sha256={run['tooling_sha256']}")
     print(f"sql_version={args.version} suites={len(run['suites'])} checks={check_count}")
-    print("verdict=" + ("PASS" if decision.would_tag else "FAIL") + " source=local_results")
+    if is_trial:
+        print("verdict=" + ("PASS" if decision.would_tag else "NOT_RELEASEABLE") + " source=filtered_trial")
+    else:
+        print("verdict=" + ("PASS" if decision.would_tag else "FAIL") + " source=local_results")
     for refusal in decision.refusals:
         print(f"refusal={refusal.code}: {refusal.detail}")
-    if not decision.would_tag:
+    selected_check_failed = any(
+        check.get("result") in {"FAIL", "SKIPPED"}
+        for suite in run["suites"]
+        for check in suite.get("checks", [])
+    )
+    if not is_trial and not decision.would_tag:
         return 1
 
     if args.save_to_database:
@@ -200,12 +210,25 @@ def main() -> int:
                 raise RuntimeError("database read-back did not preserve source identity")
             if saved["orchestration_id"] != args.orchestration_id:
                 raise RuntimeError("database read-back did not preserve orchestration identity")
-            if not evaluate_version(args.commit, args.version, saved).would_tag:
+            if is_trial:
+                expected_checks = sorted(
+                    (suite["suite"], check["check"], check["result"], check.get("reason"), check.get("issue"))
+                    for suite in run["suites"]
+                    for check in suite["checks"]
+                )
+                saved_checks = sorted(
+                    (suite["suite"], check["check"], check["result"], check.get("reason"), check.get("issue"))
+                    for suite in saved["suites"]
+                    for check in suite["checks"]
+                )
+                if saved_checks != expected_checks:
+                    raise RuntimeError("database read-back did not preserve filtered trial checks")
+            elif not evaluate_version(args.commit, args.version, saved).would_tag:
                 raise RuntimeError("database read-back verdict differs from local results")
             print(f"database_readback=passed run_id={saved['run_id']} checks={sum(len(s['checks']) for s in saved['suites'])}")
         finally:
             connection.close()
-    return 0
+    return 1 if is_trial and selected_check_failed else 0
 
 
 if __name__ == "__main__":

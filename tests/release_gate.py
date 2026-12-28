@@ -42,7 +42,7 @@ def load_run_lists(paths: Iterable[str | Path]) -> list[dict]:
             records.append(json.load(f))
     return records
 
-def validate_run(record: dict, *, require_ssms: bool = True) -> list[Refusal]:
+def validate_run(record: dict, *, require_ssms: bool = True, require_complete: bool = True) -> list[Refusal]:
     out: list[Refusal] = []
     for key in ("run_id", "commit", "sql_version", "sql_build", "server_alive_at_end", "suites"):
         if key not in record:
@@ -107,7 +107,7 @@ def validate_run(record: dict, *, require_ssms: bool = True) -> list[Refusal]:
             if result == "SKIPPED" and not str(row.get("issue", "")).strip():
                 out.append(Refusal("skip_without_issue", f"{name}/{cid} has no issue id"))
     missing_suites = EXPECTED_RELEASE_SUITES - observed_release_suites
-    if missing_suites:
+    if require_complete and missing_suites:
         out.append(Refusal("missing_suite", "missing declared suite(s): " + ", ".join(sorted(missing_suites))))
     ssms = [suite for suite in suites if isinstance(suite, dict) and suite.get("suite") == "SSMS"]
     expected_ssms = {
@@ -147,7 +147,11 @@ def evaluate_gate(expected_commit: str, run_records: Iterable[dict], issue_is_op
     if not re.fullmatch(r"[0-9a-fA-F]{40}", expected_commit or ""):
         return GateDecision(False, (Refusal("invalid_commit", "release commit must be a full 40-character hash"),))
     by_version = defaultdict(list)
-    for record in run_records:
+    release_records = (
+        record for record in run_records
+        if not (isinstance(record, dict) and str(record.get("orchestration_id", "")).startswith("trial-"))
+    )
+    for record in release_records:
         refusals.extend(validate_run(record))
         if not isinstance(record, dict):
             continue

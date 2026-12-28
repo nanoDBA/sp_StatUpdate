@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from release_gate import EXPECTED_RELEASE_SUITES, evaluate_gate, evaluate_version, validate_run
-from results_store import validate_persistable_run, write_run_list
+from results_store import MemoryResultsStore, validate_persistable_run, write_run_list
 
 COMMIT = "a" * 40
 FINGERPRINT = "b" * 64
@@ -55,9 +55,22 @@ class PortableGateTests(unittest.TestCase):
         record = valid_record()
         record["orchestration_id"] = "trial-single-suite"
         record["suites"] = [next(suite for suite in record["suites"] if suite["suite"] == "LateParallelWorker")]
+        record["suites"][0]["checks"][0].update(result="FAIL", reason="expected red trial")
+        self.assertEqual([], validate_persistable_run(record, require_ssms=False, require_complete=False))
+        with tempfile.TemporaryDirectory() as directory:
+            trial_path = Path(directory) / "trial.json"
+            write_run_list(trial_path, record, require_ssms=False, require_complete=False)
+            self.assertEqual("FAIL", json.loads(trial_path.read_text(encoding="utf-8"))["suites"][0]["checks"][0]["result"])
+        store = MemoryResultsStore()
+        store.save_run(record)
+        saved = store.runs_for_commit(COMMIT, FINGERPRINT)[0]
+        self.assertEqual("FAIL", saved["suites"][0]["checks"][0]["result"])
         decision = evaluate_version(COMMIT, "2022", record)
         self.assertFalse(decision.would_tag)
         self.assertIn("missing_suite", {item.code for item in decision.refusals})
+        gate = evaluate_gate(COMMIT, [record], lambda _issue: True)
+        missing_versions = {item.detail for item in gate.refusals if item.code == "missing_version"}
+        self.assertIn("no results for SQL 2022", missing_versions)
 
     def test_single_version_rejects_failed_check_and_wrong_identity(self):
         record = valid_record()
