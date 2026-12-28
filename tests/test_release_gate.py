@@ -51,6 +51,14 @@ class PortableGateTests(unittest.TestCase):
         self.assertFalse(decision.would_tag)
         self.assertIn("missing_suite", {item.code for item in decision.refusals})
 
+    def test_filtered_trial_cannot_be_a_release_verdict(self):
+        record = valid_record()
+        record["orchestration_id"] = "trial-single-suite"
+        record["suites"] = [next(suite for suite in record["suites"] if suite["suite"] == "LateParallelWorker")]
+        decision = evaluate_version(COMMIT, "2022", record)
+        self.assertFalse(decision.would_tag)
+        self.assertIn("missing_suite", {item.code for item in decision.refusals})
+
     def test_single_version_rejects_failed_check_and_wrong_identity(self):
         record = valid_record()
         record["suites"][0]["checks"][0].update(result="FAIL", reason="expected failure")
