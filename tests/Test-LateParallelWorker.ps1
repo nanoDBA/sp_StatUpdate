@@ -404,6 +404,6 @@ if($ResultsPath){
     $isAlive=$alive.ExitCode -eq 0;$build=if($isAlive){[string]$alive.DataSet.Tables[0].Rows[0]['ProductVersion']}else{'unavailable'}
     $checks=@($results|ForEach-Object{$c=[ordered]@{check=$_.Test;result=$_.Result;duration_ms=[long]$_.DurationMs};if($_.Result -ne 'PASS'){$c.reason=[string]$_.Detail};$c})
     Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
-    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 5 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 6 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
 }
 if(@($results|Where-Object Result -ne 'PASS').Count -gt 0){exit 1}
