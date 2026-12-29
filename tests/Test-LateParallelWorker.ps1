@@ -43,12 +43,13 @@ function Install-Procedure {
     } finally { $connection.Dispose() }
 }
 function Invoke-Worker {
-    param([string]$Database, [int]$TimeLimit = -1, [string]$Preset = 'DEFAULT', [string]$Tables = '')
+    param([string]$Database, [int]$TimeLimit = -1, [int]$BatchLimit = 0, [string]$Preset = 'DEFAULT', [string]$Tables = '')
     $cs = "Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
     $connection = [System.Data.SqlClient.SqlConnection]::new($cs); $command = $null; $reader = $null
     try {
         $connection.Open(); $command = $connection.CreateCommand(); $command.CommandTimeout = 300
         $timeArgument = if ($TimeLimit -lt 0) { 'NULL' } else { [string]$TimeLimit }
+        $batchArgument = if ($BatchLimit -gt 0) { [string]$BatchLimit } else { 'NULL' }
         $tablesArgument = if ($Tables) { "N'$Tables'" } else { 'NULL' }
         $command.CommandText = @"
 DECLARE @procedure_return_code int;
@@ -57,7 +58,7 @@ EXEC @procedure_return_code = dbo.sp_StatUpdate
     @Preset = N'$Preset', @Databases = N'$Database', @Tables = $tablesArgument,
     @StatsInParallel = N'Y', @SortOrder = N'QUERY_STORE',
     @QueryStore = N'OFF', @ModificationThreshold = 1, @StatisticsSample = 1,
-    @TimeLimit = $timeArgument,
+    @TimeLimit = $timeArgument, @BatchLimit = $batchArgument,
     @WarningsCodesOut = @warnings_codes OUTPUT;
 SELECT ProcedureReturnCode = @procedure_return_code, WarningsCodes = @warnings_codes;
 "@
@@ -438,6 +439,37 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
         } finally { Stop-QueueHolder $holder }
     }
 
+    $holder=$null
+    try {
+        Set-StatsStale $databaseName
+        $firstWorker=Invoke-Worker $databaseName -BatchLimit 1
+        if([int]$firstWorker.Summary.StatsProcessed -ne 1){throw 'The batch-limit setup did not leave a partially processed parallel queue.'}
+        $q=Invoke-Sql -Db $maintenanceName -Query "SELECT TOP(1) QueueID FROM dbo.Queue WHERE Parameters LIKE N'%$databaseName%' ORDER BY QueueID DESC;"
+        if($q.ExitCode -or $q.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not identify the batch-limited queue.'}
+        $batchQueueId=[int]$q.DataSet.Tables[0].Rows[0]['QueueID']
+        $holder=Start-QueueHolder -QueueId $batchQueueId -Mode Running -TableCount 1
+        $mark=Get-Mark
+        $worker=Invoke-Worker $databaseName -BatchLimit 1
+        $remainingLog=Get-RemainingCommandLog $mark
+        $heldRow=Invoke-Sql -Db $maintenanceName -Query "SELECT TOP(1) ObjectName FROM dbo.QueueStatistic WHERE QueueID=$batchQueueId AND SessionID=$($holder.SessionId) AND TableEndTime IS NULL;"
+        if($heldRow.ExitCode -or $heldRow.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not identify the active peer-held table.'}
+        $heldTable=[string]$heldRow.DataSet.Tables[0].Rows[0]['ObjectName']
+        $logTables=@($remainingLog.Items|ForEach-Object{[string]$_.Tbl}|Sort-Object -Unique)
+        $loggedStats=[int](($remainingLog.Items|Measure-Object -Property StatsCount -Sum).Sum)
+        $remaining=[int]$worker.Summary.StatsRemaining
+        $actual=[ordered]@{status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;stop_reason=$worker.Summary.StopReason;return_code=$worker.ReturnCode;stats_processed=$worker.Summary.StatsProcessed;stats_remaining=$remaining;held_table=$heldTable;remaining_log_rows=$remainingLog.Summary.Count;remaining_log_kind=if($remainingLog.Summary.Count){[string]$remainingLog.Summary[0].Kind}else{$null};remaining_log_total=if($remainingLog.Summary.Count){[int]$remainingLog.Summary[0].TotalRemaining}else{$null};remaining_log_stats=$loggedStats;remaining_log_tables=$logTables}
+        $messagePattern='^Other parallel workers hold some unfinished tables; this worker updated 1 statistic\(s\); \d+ stat\(s\) remain unheld \(BATCH_LIMIT\)$'
+        $ok=[int]$worker.Summary.StatsProcessed -eq 1 -and $remaining -gt 0 -and [string]$worker.Summary.Status -eq 'WARNING' -and
+            [string]$worker.Summary.StopReason -eq 'BATCH_LIMIT' -and [string]$worker.Summary.WarningsCodes -match '(^|\|)QUEUE_HELD_BY_PEERS($|\|)' -and
+            [string]$worker.Summary.StatusMessage -match $messagePattern -and $remainingLog.Summary.Count -eq 1 -and
+            [string]$remainingLog.Summary[0].Kind -eq 'TABLE' -and [int]$remainingLog.Summary[0].TotalRemaining -eq $remaining -and
+            [int]$remainingLog.Summary[0].Listed -eq $remainingLog.Items.Count -and $loggedStats -eq $remaining -and
+            $logTables -notcontains $heldTable
+        Add-Result 'Mixed peer-held and unclaimed work includes the stop reason' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
+    } catch {
+        Add-Result 'Mixed peer-held and unclaimed work includes the stop reason' 'FAIL' $_.Exception.Message.Replace($Password,'***')
+    } finally { Stop-QueueHolder $holder }
+
     try {
         Set-StatsStale $databaseName
         $mark=Get-Mark
@@ -476,6 +508,6 @@ if($ResultsPath){
     $isAlive=$alive.ExitCode -eq 0;$build=if($isAlive){[string]$alive.DataSet.Tables[0].Rows[0]['ProductVersion']}else{'unavailable'}
     $checks=@($results|ForEach-Object{$c=[ordered]@{check=$_.Test;result=$_.Result;duration_ms=[long]$_.DurationMs};if($_.Result -ne 'PASS'){$c.reason=[string]$_.Detail};$c})
     Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
-    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 7 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 8 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
 }
 if(@($results|Where-Object Result -ne 'PASS').Count -gt 0){exit 1}
