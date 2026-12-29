@@ -129,10 +129,10 @@ WITH remaining_log AS
     ORDER BY ID DESC
 )
 SELECT
-    Db=item.node.value('(Db/text())[1]','sysname'),
-    Sch=item.node.value('(Sch/text())[1]','sysname'),
-    Tbl=item.node.value('(Tbl/text())[1]','sysname'),
-    Stat=item.node.value('(Stat/text())[1]','sysname'),
+    Db=item.node.value('(Db/text())[1]','nvarchar(128)'),
+    Sch=item.node.value('(Sch/text())[1]','nvarchar(128)'),
+    Tbl=item.node.value('(Tbl/text())[1]','nvarchar(128)'),
+    Stat=item.node.value('(Stat/text())[1]','nvarchar(128)'),
     StatsCount=item.node.value('(StatsCount/text())[1]','int')
 FROM remaining_log
 CROSS APPLY ExtendedInfo.nodes('/ExtendedInfo/Remaining/R') AS item(node);
@@ -471,7 +471,7 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
     try {
         Set-StatsStale $databaseName
         $mark=Get-Mark
-        $worker=Invoke-Worker $databaseName 5 'OLTP_LIGHT' 'dbo.Orders'
+        $worker=Invoke-Worker -Database $databaseName -TimeLimit 5 -Preset 'OLTP_LIGHT' -Tables 'dbo.Orders'
         $counts=Get-Counts $databaseName $mark
         $orders=@($counts|Where-Object{[string]$_.ObjectName -eq 'Orders'})
         $updatedNames=@($orders|Where-Object{[int]$_.update_count -gt 0}|ForEach-Object{[string]$_.StatisticsName}|Sort-Object)
