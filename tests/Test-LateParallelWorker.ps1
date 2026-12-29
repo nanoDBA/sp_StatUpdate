@@ -46,6 +46,9 @@ function Invoke-Worker {
     param([string]$Database, [int]$TimeLimit = -1, [int]$BatchLimit = 0, [string]$Preset = 'DEFAULT', [string]$Tables = '')
     $cs = "Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
     $connection = [System.Data.SqlClient.SqlConnection]::new($cs); $command = $null; $reader = $null
+    $messages=[System.Collections.Generic.List[string]]::new()
+    $handler=[System.Data.SqlClient.SqlInfoMessageEventHandler]{param($sender,$eventArgs) foreach($err in $eventArgs.Errors){[void]$messages.Add([string]$err.Message)}}
+    $connection.add_InfoMessage($handler);$connection.FireInfoMessageEventOnUserErrors=$true
     try {
         $connection.Open(); $command = $connection.CreateCommand(); $command.CommandTimeout = 300
         $timeArgument = if ($TimeLimit -lt 0) { 'NULL' } else { [string]$TimeLimit }
@@ -83,7 +86,7 @@ SELECT ProcedureReturnCode = @procedure_return_code, WarningsCodes = @warnings_c
             if ($row.Table.Columns.Contains($name)) { $value=$row[$name]; $summary[$name]=if ($value -eq [DBNull]::Value) { $null } else { $value } }
         }
         $summary['WarningsCodes'] = $warningsCodes
-        return [PSCustomObject]@{ Summary=$summary; ReturnCode=$returnCode }
+        return [PSCustomObject]@{ Summary=$summary; ReturnCode=$returnCode; Messages=@($messages.ToArray()) }
     } finally { if ($reader) { $reader.Dispose() }; if ($command) { $command.Dispose() }; $connection.Dispose() }
 }
 function Set-StatsStale {
@@ -178,6 +181,49 @@ WHERE QueueID=$QueueId;
 SELECT changed=@@ROWCOUNT;
 "@
     if($r.ExitCode -or [int]$r.DataSet.Tables[$r.DataSet.Tables.Count-1].Rows[0]['changed'] -ne 3){throw 'Could not reset all queue claims for a worker-state case.'}
+}
+function Set-DeadQueueOwner {
+    param([int]$QueueId)
+    $r=Invoke-Sql -Db $maintenanceName -Query @"
+SET NOCOUNT ON;
+DECLARE @dead_session_id smallint;
+SELECT TOP (1) @dead_session_id = candidate.session_id
+FROM (VALUES (CONVERT(smallint,32000)),(CONVERT(smallint,32001)),(CONVERT(smallint,32002))) AS candidate(session_id)
+WHERE NOT EXISTS (SELECT 1 FROM sys.dm_exec_sessions AS s WHERE s.session_id=candidate.session_id)
+ORDER BY candidate.session_id;
+IF @dead_session_id IS NULL THROW 51000,'Could not select an unused session id for the killed-worker fixture.',1;
+UPDATE dbo.Queue
+SET QueueStartTime=DATEADD(MINUTE,-1,SYSDATETIME()),SessionID=@dead_session_id,RequestID=1,
+    RequestStartTime=DATEADD(MINUTE,-1,CONVERT(datetime,SYSDATETIME()))
+WHERE QueueID=$QueueId;
+UPDATE dbo.QueueStatistic
+SET TableStartTime=DATEADD(MINUTE,-1,CONVERT(datetime2(7),SYSDATETIME())),TableEndTime=NULL,
+    SessionID=@dead_session_id,RequestID=1,RequestStartTime=DATEADD(MINUTE,-1,CONVERT(datetime,SYSDATETIME())),
+    ClaimLoginTime=DATEADD(HOUR,-1,CONVERT(datetime,SYSDATETIME())),LastStatCompletedAt=NULL,
+    StatsUpdated=0,StatsFailed=0,StatsSkipped=0
+WHERE QueueID=$QueueId;
+SELECT dead_session_id=CONVERT(int,@dead_session_id),queue_rows=COUNT(*)
+FROM dbo.QueueStatistic WHERE QueueID=$QueueId;
+"@
+    if($r.ExitCode -or $r.DataSet.Tables[$r.DataSet.Tables.Count-1].Rows.Count -ne 1 -or [int]$r.DataSet.Tables[$r.DataSet.Tables.Count-1].Rows[0]['queue_rows'] -ne 3){throw 'Could not create three unfinished rows owned by a gone session.'}
+    return [int]$r.DataSet.Tables[$r.DataSet.Tables.Count-1].Rows[0]['dead_session_id']
+}
+function Ensure-CompletedQueue {
+    param([string]$Database,[int]$QueueId)
+    $state=Invoke-Sql -Db $maintenanceName -Query "SELECT total=COUNT(*) FROM dbo.QueueStatistic WHERE QueueID=$QueueId;"
+    if($state.ExitCode){throw 'Could not check whether the queue needs reseeding.'}
+    if([int]$state.DataSet.Tables[0].Rows[0]['total'] -eq 3){return $QueueId}
+    Set-StatsStale $Database
+    $mark=Get-Mark
+    $seed=Invoke-Worker $Database
+    $counts=Get-Counts $Database $mark
+    if([string]$seed.Summary.Status -ne 'SUCCESS' -or $seed.ReturnCode -ne 0 -or @($counts|Where-Object{[int]$_.update_count -ne 1}).Count -ne 0 -or $counts.Count -ne 12){throw 'Could not reseed and complete the three-table queue.'}
+    $q=Invoke-Sql -Db $maintenanceName -Query "SELECT TOP(1) QueueID FROM dbo.Queue WHERE Parameters LIKE N'%$Database%' ORDER BY QueueID DESC;"
+    if($q.ExitCode -or $q.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not identify the reseeded queue.'}
+    $newQueueId=[int]$q.DataSet.Tables[0].Rows[0]['QueueID']
+    $state=Invoke-Sql -Db $maintenanceName -Query "SELECT total=COUNT(*),ended=SUM(CASE WHEN TableEndTime IS NOT NULL THEN 1 ELSE 0 END) FROM dbo.QueueStatistic WHERE QueueID=$newQueueId;"
+    if($state.ExitCode -or [int]$state.DataSet.Tables[0].Rows[0]['total'] -ne 3 -or [int]$state.DataSet.Tables[0].Rows[0]['ended'] -ne 3){throw 'The reseeded queue did not finish with three completed table rows.'}
+    return $newQueueId
 }
 function Start-QueueHolder {
     param([int]$QueueId,[ValidateSet('Running','Idle','Busy')][string]$Mode,[int]$TableCount=3)
@@ -439,6 +485,86 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
         } finally { Stop-QueueHolder $holder }
     }
 
+    foreach($mode in @('Busy','Idle')) {
+        $holder=$null
+        try {
+            $queueId=Ensure-CompletedQueue -Database $databaseName -QueueId $queueId
+            Reset-QueueClaims $queueId
+            Set-StatsStale $databaseName
+            $mark=Get-Mark
+            $holder=Start-QueueHolder -QueueId $queueId -Mode $mode -TableCount 3
+            $edit=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET TableStartTime=DATEADD(millisecond,-1,CONVERT(datetime2(7),ClaimLoginTime)) WHERE QueueID=$queueId AND SessionID=$($holder.SessionId); SELECT changed=@@ROWCOUNT;"
+            if($edit.ExitCode -or [int]$edit.DataSet.Tables[$edit.DataSet.Tables.Count-1].Rows[0]['changed'] -ne 3){throw 'Could not set the pre-login claim time for all held tables.'}
+            $before=Invoke-Sql -Db $maintenanceName -Query "SELECT total=COUNT(*),unfinished=ISNULL(SUM(CASE WHEN TableEndTime IS NULL THEN 1 ELSE 0 END),0) FROM dbo.QueueStatistic WHERE QueueID=$queueId;"
+            if($before.ExitCode -or [int]$before.DataSet.Tables[0].Rows[0]['total'] -ne 3){throw 'The pre-login claim fixture did not retain all three queue rows.'}
+            $worker=Invoke-Worker $databaseName
+            $counts=Get-Counts $databaseName $mark
+            $updates=[int](($counts|Measure-Object -Property update_count -Sum).Sum)
+            $after=Invoke-Sql -Db $maintenanceName -Query "SELECT total=COUNT(*),unfinished=ISNULL(SUM(CASE WHEN TableEndTime IS NULL THEN 1 ELSE 0 END),0) FROM dbo.QueueStatistic WHERE QueueID=$queueId;"
+            if($after.ExitCode){throw "Could not read queue rows after the $mode pre-login claim case."}
+            $actual=[ordered]@{holder_mode=$mode;holder_session=$holder.SessionId;holder_setup_attempt=$holder.SetupAttempt;holder_exact_active_requests=$holder.ExactActiveRequests;status=$worker.Summary.Status;return_code=$worker.ReturnCode;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;queue_rows_before=[int]$before.DataSet.Tables[0].Rows[0]['total'];queue_rows_after=[int]$after.DataSet.Tables[0].Rows[0]['total'];unfinished_after=[int]$after.DataSet.Tables[0].Rows[0]['unfinished']}
+            $ok=[int]$actual.queue_rows_before -eq 3 -and [int]$actual.queue_rows_after -eq 3 -and
+                [string]$worker.Summary.WarningsCodes -notmatch '(^|\|)QUEUE_ALREADY_SATISFIED($|\|)'
+            $name=if($mode -eq 'Busy'){'Connected busy peer with pre-login claims preserves the queue'}else{'Connected idle peer with pre-login claims preserves the queue'}
+            Add-Result $name $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
+        } catch {
+            $name=if($mode -eq 'Busy'){'Connected busy peer with pre-login claims preserves the queue'}else{'Connected idle peer with pre-login claims preserves the queue'}
+            Add-Result $name 'FAIL' $_.Exception.Message.Replace($Password,'***')
+        } finally { Stop-QueueHolder $holder }
+    }
+
+    try {
+        $queueId=Ensure-CompletedQueue -Database $databaseName -QueueId $queueId
+        Reset-QueueClaims $queueId
+        Set-StatsStale $databaseName
+        $mark=Get-Mark
+        $deadSession=Set-DeadQueueOwner $queueId
+        $worker=Invoke-Worker $databaseName
+        $counts=Get-Counts $databaseName $mark
+        $updates=[int](($counts|Measure-Object -Property update_count -Sum).Sum)
+        $updatedOnce=[int]@($counts|Where-Object{[int]$_.update_count -eq 1}).Count
+        $duplicates=[int]@($counts|Where-Object{[int]$_.update_count -gt 1}).Count
+        $after=Invoke-Sql -Db $maintenanceName -Query "SELECT total=COUNT(*),unfinished=ISNULL(SUM(CASE WHEN TableEndTime IS NULL THEN 1 ELSE 0 END),0) FROM dbo.QueueStatistic WHERE QueueID=$queueId;"
+        if($after.ExitCode){throw 'Could not read killed-run recovery queue state.'}
+        $fullRecovery=$updates -eq 12 -and $updatedOnce -eq 12 -and $duplicates -eq 0 -and [string]$worker.Summary.Status -eq 'SUCCESS' -and $worker.ReturnCode -eq 0
+        $nonSuccess=[string]$worker.Summary.Status -ne 'SUCCESS' -or $worker.ReturnCode -ne 0
+        $ok=$fullRecovery -or $nonSuccess
+        $actual=[ordered]@{dead_session_id=$deadSession;queue_rows_before=3;unfinished_before=3;status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;return_code=$worker.ReturnCode;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;updated_once=$updatedOnce;duplicates=$duplicates;queue_rows_after=[int]$after.DataSet.Tables[0].Rows[0]['total'];unfinished_after=[int]$after.DataSet.Tables[0].Rows[0]['unfinished'];accepted_outcome=if($fullRecovery){'all 12 stale stats updated exactly once'}elseif($nonSuccess){'non-success status'}else{'false success with incomplete updates'}}
+        Add-Result 'Killed-run recovery never reports success without completing stale work' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
+    } catch {
+        Add-Result 'Killed-run recovery never reports success without completing stale work' 'FAIL' $_.Exception.Message.Replace($Password,'***')
+    }
+
+    try {
+        Set-StatsStale $databaseName
+        $priorMark=Get-Mark
+        $prior=Invoke-Worker $databaseName
+        $priorCounts=Get-Counts $databaseName $priorMark
+        $priorUpdates=[int](($priorCounts|Measure-Object -Property update_count -Sum).Sum)
+        if($priorUpdates -ne 12 -or @($priorCounts|Where-Object{[int]$_.update_count -ne 1}).Count -ne 0 -or [string]$prior.Summary.Status -ne 'SUCCESS' -or $prior.ReturnCode -ne 0){throw 'Could not prepare a fully updated carried-over queue.'}
+        $q=Invoke-Sql -Db $maintenanceName -Query "SELECT TOP(1) QueueID FROM dbo.Queue WHERE Parameters LIKE N'%$databaseName%' ORDER BY QueueID DESC;"
+        if($q.ExitCode -or $q.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not identify the fully updated queue.'}
+        $queueId=[int]$q.DataSet.Tables[0].Rows[0]['QueueID']
+        $deadSession=Set-DeadQueueOwner $queueId
+        $before=Invoke-Sql -Db $maintenanceName -Query "SELECT total=COUNT(*),unfinished=ISNULL(SUM(CASE WHEN TableEndTime IS NULL THEN 1 ELSE 0 END),0) FROM dbo.QueueStatistic WHERE QueueID=$queueId;"
+        if($before.ExitCode -or [int]$before.DataSet.Tables[0].Rows[0]['total'] -ne 3 -or [int]$before.DataSet.Tables[0].Rows[0]['unfinished'] -ne 3){throw 'True recovery did not begin with three carried-over unfinished rows.'}
+        $mark=Get-Mark
+        $worker=Invoke-Worker $databaseName
+        $counts=Get-Counts $databaseName $mark
+        $updates=[int](($counts|Measure-Object -Property update_count -Sum).Sum)
+        $after=Invoke-Sql -Db $maintenanceName -Query "SELECT total=COUNT(*),ended=ISNULL(SUM(CASE WHEN TableEndTime IS NOT NULL THEN 1 ELSE 0 END),0),unfinished=ISNULL(SUM(CASE WHEN TableEndTime IS NULL THEN 1 ELSE 0 END),0) FROM dbo.QueueStatistic WHERE QueueID=$queueId;"
+        if($after.ExitCode){throw 'Could not read true-recovery queue state.'}
+        $ok=[string]$worker.Summary.Status -eq 'SUCCESS' -and $worker.ReturnCode -eq 0 -and
+            [string]$worker.Summary.WarningsCodes -match '(^|\|)QUEUE_ALREADY_SATISFIED($|\|)' -and
+            $updates -eq 0 -and [int]$after.DataSet.Tables[0].Rows[0]['total'] -eq [int]$before.DataSet.Tables[0].Rows[0]['total'] -and
+            [int]$after.DataSet.Tables[0].Rows[0]['ended'] -eq 3 -and [int]$after.DataSet.Tables[0].Rows[0]['unfinished'] -eq 0 -and
+            @($worker.Messages|Where-Object{$_ -match 'Claimed queue leadership'}).Count -eq 0
+        $actual=[ordered]@{dead_session_id=$deadSession;prior_status=$prior.Summary.Status;prior_updates=$priorUpdates;status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;return_code=$worker.ReturnCode;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;queue_rows_before=[int]$before.DataSet.Tables[0].Rows[0]['total'];unfinished_before=[int]$before.DataSet.Tables[0].Rows[0]['unfinished'];queue_rows_after=[int]$after.DataSet.Tables[0].Rows[0]['total'];ended_after=[int]$after.DataSet.Tables[0].Rows[0]['ended'];unfinished_after=[int]$after.DataSet.Tables[0].Rows[0]['unfinished'];claimed_leadership_message=[bool](@($worker.Messages|Where-Object{$_ -match 'Claimed queue leadership'}).Count)}
+        Add-Result 'Verified carried-over updates drain as QUEUE_ALREADY_SATISFIED' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
+    } catch {
+        Add-Result 'Verified carried-over updates drain as QUEUE_ALREADY_SATISFIED' 'FAIL' $_.Exception.Message.Replace($Password,'***')
+    }
+
     $holder=$null
     try {
         $limitTables='dbo.Orders,dbo.Customers,dbo.OrderArchive'
@@ -513,6 +639,6 @@ if($ResultsPath){
     $isAlive=$alive.ExitCode -eq 0;$build=if($isAlive){[string]$alive.DataSet.Tables[0].Rows[0]['ProductVersion']}else{'unavailable'}
     $checks=@($results|ForEach-Object{$c=[ordered]@{check=$_.Test;result=$_.Result;duration_ms=[long]$_.DurationMs};if($_.Result -ne 'PASS'){$c.reason=[string]$_.Detail};$c})
     Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
-    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 8 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 12 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
 }
 if(@($results|Where-Object Result -ne 'PASS').Count -gt 0){exit 1}
