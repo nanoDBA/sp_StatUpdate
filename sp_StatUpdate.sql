@@ -36,9 +36,16 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    3.12.4.2026.12.28 (Major.Minor.Patch.YYYY.MM.DD)
+Version:    3.12.5.2026.12.29 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
+
+History:    3.12.5.2026.12.29 - Parallel workers now report remaining work
+                            from one end-of-run queue snapshot. Discoverers
+                            count their own unprocessed stats on unheld tables;
+                            queue joiners sum StatsCount for unheld tables.
+                            The remaining-work log lists the same unheld work,
+                            and mixed-work messages include the stop reason.
 
 History:    3.12.4.2026.12.28 - A parallel worker that finds every unfinished
                             table held by a matching active request now reports
@@ -1140,7 +1147,7 @@ BEGIN
     SET CONCAT_NULL_YIELDS_NULL ON;
 
     DECLARE
-        @procedure_version varchar(20) = '3.12.4.2026.12.28',
+        @procedure_version varchar(20) = '3.12.5.2026.12.29',
         @procedure_version_date datetime = '20261228',
         @procedure_name sysname = OBJECT_NAME(@@PROCID),
         @procedure_schema sysname = OBJECT_SCHEMA_NAME(@@PROCID);
