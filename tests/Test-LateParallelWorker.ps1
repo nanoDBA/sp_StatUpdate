@@ -444,7 +444,9 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
         Reset-QueueClaims $queueId
         Set-StatsStale $databaseName
         $firstWorker=Invoke-Worker $databaseName -BatchLimit 1
-        if([int]$firstWorker.Summary.StatsProcessed -ne 1){throw 'The batch-limit setup did not leave a partially processed parallel queue.'}
+        if([int]$firstWorker.Summary.StatsProcessed -ne 1){
+            throw "The batch-limit setup did not leave a partially processed parallel queue: status=$($firstWorker.Summary.Status), processed=$($firstWorker.Summary.StatsProcessed), remaining=$($firstWorker.Summary.StatsRemaining), stop=$($firstWorker.Summary.StopReason), warnings=$($firstWorker.Summary.WarningsCodes)."
+        }
         $holder=Start-QueueHolder -QueueId $queueId -Mode Running -TableCount 1
         $mark=Get-Mark
         $worker=Invoke-Worker $databaseName -BatchLimit 1
