@@ -1148,7 +1148,7 @@ BEGIN
 
     DECLARE
         @procedure_version varchar(20) = '3.12.5.2026.12.29',
-        @procedure_version_date datetime = '20261228',
+        @procedure_version_date datetime = '20261229',
         @procedure_name sysname = OBJECT_NAME(@@PROCID),
         @procedure_schema sysname = OBJECT_SCHEMA_NAME(@@PROCID);
 

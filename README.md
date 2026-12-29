@@ -344,7 +344,7 @@ EXEC dbo.sp_StatUpdate
 | `@StatsProcessedOut` | This worker's statistics attempts (succeeded + failed) |
 | `@StatsSucceededOut` | This worker's successful statistics updates |
 | `@StatsFailedOut` | This worker's statistics attempts that failed |
-| `@StatsRemainingOut` | In parallel runs, unfinished queue statistics not held by another exact active request at run end; unclaimed and abandoned work remains. In serial runs, undispatched qualifying statistics. |
+| `@StatsRemainingOut` | Parallel discoverer: its own unprocessed stats on unfinished tables not held by exact active peer requests. Parallel queue joiner: the `StatsCount` sum for unfinished tables not held by exact active peer requests. Unclaimed and abandoned work counts; peer-held work does not. In serial runs, undispatched qualifying statistics. |
 | `@DurationSecondsOut` | Total run duration in seconds |
 | `@WarningsOut` | Collected warnings (see below) |
 | `@StopReasonOut` | Why execution stopped (see below) |
