@@ -48,7 +48,7 @@ function Invoke-Worker {
     $connection = [System.Data.SqlClient.SqlConnection]::new($cs); $command = $null; $reader = $null
     $messages=[System.Collections.Generic.List[string]]::new()
     $handler=[System.Data.SqlClient.SqlInfoMessageEventHandler]{param($sender,$eventArgs) foreach($err in $eventArgs.Errors){[void]$messages.Add([string]$err.Message)}}
-    $connection.add_InfoMessage($handler);$connection.FireInfoMessageEventOnUserErrors=$true
+    $connection.add_InfoMessage($handler)
     try {
         $connection.Open(); $command = $connection.CreateCommand(); $command.CommandTimeout = 300
         $timeArgument = if ($TimeLimit -lt 0) { 'NULL' } else { [string]$TimeLimit }
@@ -504,6 +504,7 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
             if($after.ExitCode){throw "Could not read queue rows after the $mode pre-login claim case."}
             $actual=[ordered]@{holder_mode=$mode;holder_session=$holder.SessionId;holder_setup_attempt=$holder.SetupAttempt;holder_exact_active_requests=$holder.ExactActiveRequests;status=$worker.Summary.Status;return_code=$worker.ReturnCode;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;queue_rows_before=[int]$before.DataSet.Tables[0].Rows[0]['total'];queue_rows_after=[int]$after.DataSet.Tables[0].Rows[0]['total'];unfinished_after=[int]$after.DataSet.Tables[0].Rows[0]['unfinished']}
             $ok=[int]$actual.queue_rows_before -eq 3 -and [int]$actual.queue_rows_after -eq 3 -and
+                [int]$actual.unfinished_after -eq 3 -and [int]$actual.updates -eq 0 -and
                 [string]$worker.Summary.WarningsCodes -notmatch '(^|\|)QUEUE_ALREADY_SATISFIED($|\|)'
             $name=if($mode -eq 'Busy'){'Connected busy peer with pre-login claims preserves the queue'}else{'Connected idle peer with pre-login claims preserves the queue'}
             Add-Result $name $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
