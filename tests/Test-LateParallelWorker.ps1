@@ -145,12 +145,14 @@ SELECT changed=@@ROWCOUNT;
 }
 function Start-QueueHolder {
     param([int]$QueueId,[ValidateSet('Running','Idle','Busy')][string]$Mode)
+    $lastAmbiguousRequest = ''
+    for($attempt=1;$attempt -le 5;$attempt++) {
     $connection=$null;$holder=$null;$claim=$null;$wait=$null
     try {
         $cs="Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
         $connection=[System.Data.SqlClient.SqlConnection]::new($cs);$connection.Open()
         $spidCommand=$connection.CreateCommand();$spidCommand.CommandText='SELECT @@SPID;';$spid=[int]$spidCommand.ExecuteScalar();$spidCommand.Dispose()
-        $holder=[pscustomobject]@{Connection=$connection;ClaimCommand=$null;WaitCommand=$null;Async=$null;SessionId=$spid;Mode=$Mode}
+        $holder=[pscustomobject]@{Connection=$connection;ClaimCommand=$null;WaitCommand=$null;Async=$null;SessionId=$spid;Mode=$Mode;SetupAttempt=$attempt;ExactActiveRequests=$null}
         $claim=$connection.CreateCommand();$holder.ClaimCommand=$claim
         $claim.CommandText=@"
 SET NOCOUNT ON;
@@ -169,6 +171,8 @@ IF @@ROWCOUNT<>3 THROW 51000,'Expected holder to claim all three unfinished tabl
         } else {
             $claim.ExecuteNonQuery()|Out-Null;$claim.Dispose();$claim=$null;$holder.ClaimCommand=$null
             if($Mode -eq 'Busy') {
+                # Request start times are stored as datetime. Separate the later request from the claim tick.
+                Start-Sleep -Milliseconds 50
                 $wait=$connection.CreateCommand();$wait.CommandText="WAITFOR DELAY '00:00:30';";$holder.WaitCommand=$wait
                 $holder.Async=$wait.BeginExecuteNonQuery()
             }
@@ -184,19 +188,36 @@ WHERE qs.QueueID=$QueueId AND qs.TableEndTime IS NULL AND qs.SessionID=$spid;
 "@
             if($r.ExitCode){throw "Could not verify holder claims: $($r.Error)"}
             $state=$r.DataSet.Tables[0].Rows[0]
-            if([int]$state.claimed -eq 3 -and (($Mode -eq 'Running' -and [int]$state.exact_active -eq 3) -or ($Mode -eq 'Idle' -and [int]$state.active_request -eq 0) -or ($Mode -eq 'Busy' -and [int]$state.active_request -eq 3))){break}
+            $modeReady = switch($Mode) {
+                'Running' { [int]$state.exact_active -eq 3 }
+                'Idle' { [int]$state.active_request -eq 0 }
+                'Busy' { [int]$state.active_request -eq 3 }
+            }
+            if([int]$state.claimed -eq 3 -and $modeReady) {
+                if($Mode -eq 'Running' -or [int]$state.exact_active -eq 0){break}
+                $lastAmbiguousRequest="attempt $attempt still matched the claim's exact request"
+                break
+            }
             Start-Sleep -Milliseconds 200
         } while((Get-Date) -lt $deadline)
+        if($lastAmbiguousRequest -match "^attempt $attempt ") {
+            Stop-QueueHolder $holder
+            $holder=$null
+            continue
+        }
         if([int]$state.claimed -ne 3){throw "Holder did not claim all tables (mode=$Mode)."}
         if($Mode -eq 'Running' -and [int]$state.exact_active -ne 3){throw 'Claiming request is not active for all tables.'}
         if($Mode -eq 'Idle' -and [int]$state.active_request -ne 0){throw 'Idle holder unexpectedly has an active request.'}
         if($Mode -eq 'Busy' -and [int]$state.active_request -ne 3){throw 'Busy holder does not have an active request.'}
+        $holder.ExactActiveRequests=[int]$state.exact_active
         return $holder
     } catch {
         if($holder){Stop-QueueHolder $holder}
         elseif($connection){if($wait){$wait.Dispose()};if($claim){$claim.Dispose()};$connection.Dispose()}
         throw
     }
+    }
+    throw "SETUP_FAILURE: could not build an unambiguous $Mode holder after five attempts; $lastAmbiguousRequest."
 }
 function Stop-QueueHolder {
     param($Holder)
@@ -301,7 +322,7 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
             $worker=Invoke-Worker $databaseName
             $counts=Get-Counts $databaseName $mark
             $updates=[int](($counts|Measure-Object -Property update_count -Sum).Sum)
-            $actual=[ordered]@{status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;return_code=$worker.ReturnCode;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_remaining=$worker.Summary.StatsRemaining;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;holder_session=$holder.SessionId;holder_mode=$mode}
+            $actual=[ordered]@{status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;return_code=$worker.ReturnCode;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_remaining=$worker.Summary.StatsRemaining;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;holder_session=$holder.SessionId;holder_mode=$mode;holder_setup_attempt=$holder.SetupAttempt;holder_exact_active_requests=$holder.ExactActiveRequests}
             $evidence[($mode.ToLowerInvariant()+'_holder')]=$actual
             if($mode -eq 'Running') {
                 $ok=$updates -eq 0 -and [string]$worker.Summary.Status -eq 'SUCCESS' -and $worker.ReturnCode -eq 0 -and
