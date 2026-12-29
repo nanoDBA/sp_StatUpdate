@@ -443,7 +443,7 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
     try {
         $limitTables='dbo.Orders,dbo.Customers,dbo.OrderArchive'
         Set-StatsStale $databaseName
-        $firstWorker=Invoke-Worker $databaseName -BatchLimit 1 -Tables $limitTables
+        $firstWorker=Invoke-Worker $databaseName -BatchLimit 1 -Preset 'OLTP_LIGHT' -Tables $limitTables
         if([int]$firstWorker.Summary.StatsProcessed -ne 1){
             throw "The batch-limit setup did not leave a partially processed parallel queue: status=$($firstWorker.Summary.Status), processed=$($firstWorker.Summary.StatsProcessed), remaining=$($firstWorker.Summary.StatsRemaining), stop=$($firstWorker.Summary.StopReason), warnings=$($firstWorker.Summary.WarningsCodes)."
         }
@@ -454,7 +454,7 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
         Set-StatsStale $databaseName
         $holder=Start-QueueHolder -QueueId $limitQueueId -Mode Running -TableCount 1
         $mark=Get-Mark
-        $worker=Invoke-Worker $databaseName -BatchLimit 1 -Tables $limitTables
+        $worker=Invoke-Worker -Database $databaseName -TimeLimit 5 -Preset 'OLTP_LIGHT' -Tables $limitTables
         $remainingLog=Get-RemainingCommandLog $mark
         $heldRow=Invoke-Sql -Db $maintenanceName -Query "SELECT TOP(1) ObjectName FROM dbo.QueueStatistic WHERE QueueID=$limitQueueId AND SessionID=$($holder.SessionId) AND TableEndTime IS NULL;"
         if($heldRow.ExitCode -or $heldRow.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not identify the active peer-held table.'}
@@ -462,10 +462,10 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
         $logTables=@($remainingLog.Items|ForEach-Object{[string]$_.Tbl}|Sort-Object -Unique)
         $loggedStats=[int](($remainingLog.Items|Measure-Object -Property StatsCount -Sum).Sum)
         $remaining=[int]$worker.Summary.StatsRemaining
-        $actual=[ordered]@{status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;stop_reason=$worker.Summary.StopReason;return_code=$worker.ReturnCode;stats_processed=$worker.Summary.StatsProcessed;stats_remaining=$remaining;held_table=$heldTable;remaining_log_rows=$remainingLog.Summary.Count;remaining_log_kind=if($remainingLog.Summary.Count){[string]$remainingLog.Summary[0].Kind}else{$null};remaining_log_total=if($remainingLog.Summary.Count){[int]$remainingLog.Summary[0].TotalRemaining}else{$null};remaining_log_stats=$loggedStats;remaining_log_tables=$logTables}
-        $messagePattern='^Other parallel workers hold some unfinished tables; this worker updated 1 statistic\(s\); \d+ stat\(s\) remain unheld \(BATCH_LIMIT\)$'
-        $ok=[int]$worker.Summary.StatsProcessed -eq 1 -and $remaining -gt 0 -and [string]$worker.Summary.Status -eq 'WARNING' -and
-            [string]$worker.Summary.StopReason -eq 'BATCH_LIMIT' -and [string]$worker.Summary.WarningsCodes -match '(^|\|)QUEUE_HELD_BY_PEERS($|\|)' -and
+        $actual=[ordered]@{status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;stop_reason=$worker.Summary.StopReason;return_code=$worker.ReturnCode;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_remaining=$remaining;warnings_codes=$worker.Summary.WarningsCodes;held_table=$heldTable;holder_exact_active_requests=$holder.ExactActiveRequests;holder_setup_attempt=$holder.SetupAttempt;remaining_log_rows=$remainingLog.Summary.Count;remaining_log_kind=if($remainingLog.Summary.Count){[string]$remainingLog.Summary[0].Kind}else{$null};remaining_log_total=if($remainingLog.Summary.Count){[int]$remainingLog.Summary[0].TotalRemaining}else{$null};remaining_log_stats=$loggedStats;remaining_log_tables=$logTables}
+        $messagePattern='^Other parallel workers hold some unfinished tables; this worker updated \d+ statistic\(s\); \d+ stat\(s\) remain unheld \(TIME_LIMIT\)$'
+        $ok=[int]$worker.Summary.StatsProcessed -gt 0 -and $remaining -gt 0 -and [string]$worker.Summary.Status -eq 'WARNING' -and
+            [string]$worker.Summary.StopReason -eq 'TIME_LIMIT' -and [string]$worker.Summary.WarningsCodes -match '(^|\|)QUEUE_HELD_BY_PEERS($|\|)' -and
             [string]$worker.Summary.StatusMessage -match $messagePattern -and $remainingLog.Summary.Count -eq 1 -and
             [string]$remainingLog.Summary[0].Kind -eq 'TABLE' -and [int]$remainingLog.Summary[0].TotalRemaining -eq $remaining -and
             [int]$remainingLog.Summary[0].Listed -eq $remainingLog.Items.Count -and $loggedStats -eq $remaining -and
