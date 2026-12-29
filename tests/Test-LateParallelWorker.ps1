@@ -441,17 +441,15 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
 
     $holder=$null
     try {
+        Reset-QueueClaims $queueId
         Set-StatsStale $databaseName
         $firstWorker=Invoke-Worker $databaseName -BatchLimit 1
         if([int]$firstWorker.Summary.StatsProcessed -ne 1){throw 'The batch-limit setup did not leave a partially processed parallel queue.'}
-        $q=Invoke-Sql -Db $maintenanceName -Query "SELECT TOP(1) QueueID FROM dbo.Queue WHERE Parameters LIKE N'%$databaseName%' ORDER BY QueueID DESC;"
-        if($q.ExitCode -or $q.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not identify the batch-limited queue.'}
-        $batchQueueId=[int]$q.DataSet.Tables[0].Rows[0]['QueueID']
-        $holder=Start-QueueHolder -QueueId $batchQueueId -Mode Running -TableCount 1
+        $holder=Start-QueueHolder -QueueId $queueId -Mode Running -TableCount 1
         $mark=Get-Mark
         $worker=Invoke-Worker $databaseName -BatchLimit 1
         $remainingLog=Get-RemainingCommandLog $mark
-        $heldRow=Invoke-Sql -Db $maintenanceName -Query "SELECT TOP(1) ObjectName FROM dbo.QueueStatistic WHERE QueueID=$batchQueueId AND SessionID=$($holder.SessionId) AND TableEndTime IS NULL;"
+        $heldRow=Invoke-Sql -Db $maintenanceName -Query "SELECT TOP(1) ObjectName FROM dbo.QueueStatistic WHERE QueueID=$queueId AND SessionID=$($holder.SessionId) AND TableEndTime IS NULL;"
         if($heldRow.ExitCode -or $heldRow.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not identify the active peer-held table.'}
         $heldTable=[string]$heldRow.DataSet.Tables[0].Rows[0]['ObjectName']
         $logTables=@($remainingLog.Items|ForEach-Object{[string]$_.Tbl}|Sort-Object -Unique)
