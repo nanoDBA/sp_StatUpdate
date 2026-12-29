@@ -213,7 +213,12 @@ WHERE qs.QueueID=$QueueId AND qs.TableEndTime IS NULL AND qs.SessionID=$spid;
             continue
         }
         if([int]$state.claimed -ne $TableCount){throw "Holder did not claim all requested tables (mode=$Mode)."}
-        if($Mode -eq 'Running' -and [int]$state.exact_active -ne $TableCount){throw 'Claiming request is not active for all requested tables.'}
+        if($Mode -eq 'Running' -and [int]$state.exact_active -ne $TableCount){
+            $lastAmbiguousRequest="attempt $attempt claimed $($state.claimed)/$TableCount tables, but only $($state.exact_active) exact requests were active ($($state.active_request) active requests total)"
+            Stop-QueueHolder $holder
+            $holder=$null
+            continue
+        }
         if($Mode -eq 'Idle' -and [int]$state.active_request -ne 0){throw 'Idle holder unexpectedly has an active request.'}
         if($Mode -eq 'Busy' -and [int]$state.active_request -ne $TableCount){throw 'Busy holder does not have an active request.'}
         $holder.ExactActiveRequests=[int]$state.exact_active
