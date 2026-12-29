@@ -452,9 +452,9 @@ function Invoke-Round {
         Add-Check 'Staggered SQL Agent jobs each update every stale statistic once' $allOnce $(if ($allOnce) { '32 statistics updated once; no CommandLog errors' } else { (Format-JobFailures $ev) + '; ' + (@($ev.Counts | Where-Object { [int]$_.UpdateCount -ne 1 -or [int]$_.ErrorCount -ne 0 } | ForEach-Object { "$($_.ObjectName).$($_.StatisticsName) count=$($_.UpdateCount) errors=$($_.ErrorCount)" }) -join ', ') })
     }
     $evidence[$roundKey] = $roundEvidence
-    [void]($ev | Add-Member -NotePropertyName AllOnce -Value $allOnce -Force)
-    [void]($ev | Add-Member -NotePropertyName RunSuccessful -Value $success -Force)
-    if ($isSameSecond) { [void]($ev | Add-Member -NotePropertyName ScheduleValid -Value $timing -Force) }
+    [void](Add-Member -InputObject $ev -NotePropertyName AllOnce -NotePropertyValue $allOnce -Force)
+    [void](Add-Member -InputObject $ev -NotePropertyName RunSuccessful -NotePropertyValue $success -Force)
+    if ($isSameSecond) { [void](Add-Member -InputObject $ev -NotePropertyName ScheduleValid -NotePropertyValue $timing -Force) }
     if (-not $success) {
         $jobDetail = Format-JobFailures $ev
         Write-Warning "$Round worker/job outcome: $jobDetail"
@@ -601,6 +601,13 @@ ORDER BY qs.QueueID DESC;
     Add-Check 'Agent records the history and ERROR summary for a found-but-unprocessed run' ($noWorkRecorded -and $noWorkHistory.Status -eq 1) "job=$($noWorkJobs[0].Name) return=$($noWorkRow.ReturnCode) found=$($noWorkRow.StatsFound) processed=$($noWorkRow.StatsProcessed) stop=$($noWorkRow.StopReason) summary=$($noWorkSummary.SummaryStatus) warnings=$($noWorkSummary.WarningsCodes) history=$($noWorkHistory.Status): $($noWorkHistory.Message)"
 } catch {
     $fatal = [string]$_.Exception.Message
+    if ($_.InvocationInfo.ScriptLineNumber) {
+        $fatal += "`nTest script line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())"
+    }
+    if ($_.ScriptStackTrace) {
+        $safeStack = $_.ScriptStackTrace -replace '(?m)^at ([^,]+), .*?: line (\d+)$', 'at $1, line $2'
+        $fatal += "`n$safeStack"
+    }
     if ($Password) { $fatal = $fatal.Replace($Password, '***') }
     Write-Warning "SQL Agent suite stopped: $fatal"
 } finally {

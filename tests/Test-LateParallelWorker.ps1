@@ -341,6 +341,27 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
         Add-Result 'Partial worker excludes active peer-held statistics from remaining' 'FAIL' $_.Exception.Message.Replace($Password,'***')
     } finally { Stop-QueueHolder $holder }
 
+    $holder=$null
+    try {
+        Reset-QueueClaims $queueId
+        Set-StatsStale $databaseName
+        $mark=Get-Mark
+        $holder=Start-QueueHolder -QueueId $queueId -Mode Running -TableCount 1
+        $worker=Invoke-Worker $databaseName 0
+        $counts=Get-Counts $databaseName $mark
+        $updates=[int](($counts|Measure-Object -Property update_count -Sum).Sum)
+        $remaining=[int]$worker.Summary.StatsRemaining
+        $actual=[ordered]@{status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;return_code=$worker.ReturnCode;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_remaining=$remaining;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;holder_session=$holder.SessionId;holder_setup_attempt=$holder.SetupAttempt;holder_exact_active_requests=$holder.ExactActiveRequests}
+        $expectedMessage="SILENT NO-OP: $($worker.Summary.StatsFound) stat(s) discovered, 0 processed (TIME_LIMIT); other parallel workers hold some unfinished tables; $remaining unfinished stat(s) are not held by active peers"
+        $ok=$updates -eq 0 -and $remaining -gt 0 -and [string]$worker.Summary.Status -eq 'ERROR' -and $worker.ReturnCode -eq 2 -and
+            [string]$worker.Summary.WarningsCodes -match '(^|\|)QUEUE_HELD_BY_PEERS($|\|)' -and
+            [string]$worker.Summary.WarningsCodes -match '(^|\|)SILENT_NOOP($|\|)' -and
+            [string]$worker.Summary.StatusMessage -eq $expectedMessage
+        Add-Result 'Peer-held and unclaimed work are both described' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
+    } catch {
+        Add-Result 'Peer-held and unclaimed work are both described' 'FAIL' $_.Exception.Message.Replace($Password,'***')
+    } finally { Stop-QueueHolder $holder }
+
     foreach($mode in @('Running','Idle','Busy')) {
         $holder=$null
         try {
