@@ -25,7 +25,7 @@ $script:LastCheckAt = $startedAt
 $script:SqlBuild = ''
 $fatal = ''
 $cleanupDetail = ''
-$evidence = [ordered]@{ version = $Version; same_second = $null; staggered = $null; failure = $null; no_processing = $null }
+$evidence = [ordered]@{ version = $Version; staggered = $null; failure = $null; no_processing = $null }
 
 function Invoke-Sql {
     param([string]$Query, [string]$Database = 'master', [int]$Timeout = 300)
@@ -139,7 +139,7 @@ function Start-AgentJobs {
 }
 
 function New-AgentOneTimeSchedule {
-    param([object[]]$Jobs)
+    param([object[]]$Jobs, [string]$Round)
     $timing = Invoke-Sql -Query @"
 DECLARE @start datetime = DATEADD(MINUTE, 2, GETDATE());
 SELECT StartDate=CONVERT(int, CONVERT(char(8), @start, 112)),
@@ -147,7 +147,7 @@ SELECT StartDate=CONVERT(int, CONVERT(char(8), @start, 112)),
 "@
     $date = [int]$timing.Tables[0].Rows[0]['StartDate']
     $time = [int]$timing.Tables[0].Rows[0]['StartTime']
-    $scheduleName = "StatUpdate parallel one-time $suffix"
+    $scheduleName = "StatUpdate parallel $Round $suffix"
     $created = Invoke-Sql -Query @"
 DECLARE @schedule_id int;
 EXEC msdb.dbo.sp_add_schedule
@@ -383,19 +383,20 @@ function Format-JobFailures {
 
 function Invoke-Round {
     param([string]$Round, [int]$StaggerSeconds = 0)
+    $isSameSecond = $Round -like 'SameSecond*'
     Set-StatsStale
     $mark = Get-CommandLogMark
     $tables = (1..4 | ForEach-Object { 'dbo.AgentTarget{0:D2}' -f $_ }) -join ', '
     $jobs = @(New-RunJobs -Round $Round -Database $targetName -Tables $tables)
     $schedule = $null
-    if ($Round -eq 'SameSecond') {
-        $schedule = New-AgentOneTimeSchedule -Jobs $jobs
+    if ($isSameSecond) {
+        $schedule = New-AgentOneTimeSchedule -Jobs $jobs -Round $Round
     } else {
         Start-AgentJobs -Jobs $jobs -StaggerSeconds $StaggerSeconds
     }
     $state = @(Wait-AgentJobs -Jobs $jobs)
     $ev = Get-RunEvidence -Jobs $jobs -Mark $mark
-    $roundKey = if ($Round -eq 'SameSecond') { 'same_second' } else { $Round.ToLowerInvariant() }
+    $roundKey = if ($isSameSecond) { 'same_second_' + $Round.Substring(10).ToLowerInvariant() } else { $Round.ToLowerInvariant() }
     $roundEvidence = [ordered]@{
         scheduled_start = if ($schedule) { "$($schedule.Date)/$($schedule.Time)" } else { $null }
         starts = @($state | ForEach-Object { [ordered]@{ job = $_.Name; requested = if ($_.Requested) { $_.Requested.ToString('o') } else { $null }; request_source = $_.RequestSource; start = if ($_.Started) { $_.Started.ToString('o') } else { $null }; stop = if ($_.Stopped) { $_.Stopped.ToString('o') } else { $null } } })
@@ -405,13 +406,14 @@ function Invoke-Round {
         statistic_updates = @($ev.Counts | ForEach-Object { [ordered]@{ object = $_.ObjectName; statistic = $_.StatisticsName; count = $_.UpdateCount; error_count = $_.ErrorCount } })
         schedule = $null
     }
-    $evidence[$roundKey] = $roundEvidence
     $success = $ev.History.Count -eq 4 -and @($ev.History | Where-Object Status -ne 1).Count -eq 0 -and
         $ev.Outcomes.Count -eq 4 -and @($ev.Outcomes | Where-Object { [int]$_.ReturnCode -ne 0 -or [int]$_.StatsFailed -ne 0 }).Count -eq 0 -and
         $ev.Summaries.Count -eq 4 -and @($ev.Summaries | Where-Object SummaryStatus -eq 'ERROR').Count -eq 0
     $allOnce = $success -and $ev.Counts.Count -eq 32 -and @($ev.Counts | Where-Object { [int]$_.UpdateCount -ne 1 -or [int]$_.ErrorCount -ne 0 }).Count -eq 0
+    $roundEvidence['run_success'] = $success
+    $roundEvidence['all_once'] = $allOnce
     $startSeconds = @($state | Where-Object Started | ForEach-Object { $_.Started.ToString('yyyy-MM-dd HH:mm:ss') } | Sort-Object -Unique)
-    if ($Round -eq 'SameSecond') {
+    if ($isSameSecond) {
         $requestedSeconds = @($state | Where-Object Requested | ForEach-Object { $_.Requested.ToString('yyyy-MM-dd HH:mm:ss') } | Sort-Object -Unique)
         $sourcesAreSchedules = $state.Count -eq 4 -and @($state | Where-Object { $_.RequestSource -notin @('1','SOURCE_SCHEDULER') }).Count -eq 0
         $scheduleRows = @(Get-AgentScheduleState -Jobs $jobs)
@@ -437,8 +439,7 @@ function Invoke-Round {
         $requestedAtExpectedSecond = $requestedSeconds.Count -eq 1 -and $requestedSeconds[0] -eq $expectedRequestedSecond
         $timing = $sharedSchedule -and $sourcesAreSchedules -and $requestedAtExpectedSecond -and $validActual -and $startSpread -le 5
         $roundEvidence['schedule'] = [ordered]@{ id=if($schedule){$schedule.Id}else{$null}; rows=$scheduleRows.Count; shared=$sharedSchedule; requested_sources_are_schedule=$sourcesAreSchedules; expected_requested_second=$expectedRequestedSecond; common_requested_second=if($requestedSeconds.Count -eq 1){$requestedSeconds[0]}else{$requestedSeconds}; start_spread_seconds=$startSpread; overlap_pairs=$overlapPairs }
-        Add-Check 'SQL Agent schedules four parallel jobs for the same second' $timing "schedule_shared=$sharedSchedule requested_source=schedule common_requested_second=$(if($requestedSeconds.Count -eq 1){$requestedSeconds[0]}else{$requestedSeconds -join ', '}) actual_start_spread=${startSpread}s overlap_pairs=$overlapPairs; observed starts: $($startSeconds -join ', ')"
-        Add-Check 'Same-second SQL Agent jobs each update every stale statistic once' $allOnce $(if ($allOnce) { '32 statistics updated once; no CommandLog errors' } else { (Format-JobFailures $ev) + '; ' + (@($ev.Counts | Where-Object { [int]$_.UpdateCount -ne 1 -or [int]$_.ErrorCount -ne 0 } | ForEach-Object { "$($_.ObjectName).$($_.StatisticsName) count=$($_.UpdateCount) errors=$($_.ErrorCount)" }) -join ', ') })
+        $roundEvidence['schedule_valid'] = $timing
     } else {
         $times = @($state | Where-Object Started | ForEach-Object Started)
         if ($times.Count -ge 2) {
@@ -450,6 +451,10 @@ function Invoke-Round {
         Add-Check 'SQL Agent jobs run with staggered start times' $timing "start span ${span}s; $(Format-JobFailures $ev)"
         Add-Check 'Staggered SQL Agent jobs each update every stale statistic once' $allOnce $(if ($allOnce) { '32 statistics updated once; no CommandLog errors' } else { (Format-JobFailures $ev) + '; ' + (@($ev.Counts | Where-Object { [int]$_.UpdateCount -ne 1 -or [int]$_.ErrorCount -ne 0 } | ForEach-Object { "$($_.ObjectName).$($_.StatisticsName) count=$($_.UpdateCount) errors=$($_.ErrorCount)" }) -join ', ') })
     }
+    $evidence[$roundKey] = $roundEvidence
+    [void]($ev | Add-Member -NotePropertyName AllOnce -Value $allOnce -Force)
+    [void]($ev | Add-Member -NotePropertyName RunSuccessful -Value $success -Force)
+    if ($isSameSecond) { [void]($ev | Add-Member -NotePropertyName ScheduleValid -Value $timing -Force) }
     if (-not $success) {
         $jobDetail = Format-JobFailures $ev
         Write-Warning "$Round worker/job outcome: $jobDetail"
@@ -479,7 +484,19 @@ CREATE TABLE dbo.AgentFailureInjection(Attempted bit NOT NULL,Dropped bit NOT NU
     Install-Procedure
 
     New-FixtureDatabase -Name $targetName
-    Invoke-Round -Round 'SameSecond' | Out-Null
+    $sameSecondRounds = @()
+    for ($roundNumber = 1; $roundNumber -le 5; $roundNumber++) {
+        $sameSecondRounds += Invoke-Round -Round "SameSecond$roundNumber"
+    }
+    $sameSecondSchedulesOk = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.ScheduleValid }).Count -eq 0
+    $sameSecondAllOnce = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.AllOnce }).Count -eq 0
+    $sameSecondSuccessful = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.RunSuccessful }).Count -eq 0
+    $sameSecondSummaries = @($sameSecondRounds | ForEach-Object { $_.Summaries })
+    $sameSecondWarningCount = @($sameSecondSummaries | Where-Object SummaryStatus -eq 'WARNING').Count
+    Add-Check 'SQL Agent schedules four parallel jobs for the same second' $sameSecondSchedulesOk "five same-second rounds; valid schedules=$(@($sameSecondRounds | Where-Object ScheduleValid).Count)/5"
+    Add-Check 'Same-second SQL Agent jobs each update every stale statistic once' $sameSecondAllOnce "five rounds; complete rounds=$(@($sameSecondRounds | Where-Object AllOnce).Count)/5"
+    $sameSecondNoWarning = $sameSecondAllOnce -and $sameSecondSuccessful -and $sameSecondSummaries.Count -eq 20 -and $sameSecondWarningCount -eq 0
+    Add-Check 'Same-second SQL Agent summaries avoid WARNING when every statistic updates once' $sameSecondNoWarning "five rounds; warning summaries=$sameSecondWarningCount/20; summaries=$($sameSecondSummaries.Count)/20"
     Invoke-Round -Round 'Staggered' -StaggerSeconds 2 | Out-Null
 
     New-FixtureDatabase -Name $failureName -FailureFixture $true
@@ -633,6 +650,7 @@ $requiredNames = @(
     'SQL Server Agent is running in the test server',
     'SQL Agent schedules four parallel jobs for the same second',
     'Same-second SQL Agent jobs each update every stale statistic once',
+    'Same-second SQL Agent summaries avoid WARNING when every statistic updates once',
     'SQL Agent jobs run with staggered start times',
     'Staggered SQL Agent jobs each update every stale statistic once',
     'A failed statistic records Agent history, END, later work and queue state',
@@ -656,6 +674,6 @@ if ($ResultsPath) {
     $evidencePath = Join-Path (Split-Path -Parent $ResultsPath) 'sql-agent-job-evidence.json'
     $evidence | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $evidencePath -Encoding utf8
     Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
-    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $alive -Suite 'SqlAgentParallelJobs' -ExpectedCount 8 -Checks $checks -StartedAt $startedAt -EndedAt (Get-Date) -DurationMs ([Math]::Max(1,[long]((Get-Date)-$startedAt).TotalMilliseconds)))
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $alive -Suite 'SqlAgentParallelJobs' -ExpectedCount 9 -Checks $checks -StartedAt $startedAt -EndedAt (Get-Date) -DurationMs ([Math]::Max(1,[long]((Get-Date)-$startedAt).TotalMilliseconds)))
 }
 if (@($results | Where-Object Result -ne 'PASS').Count -gt 0) { exit 1 }

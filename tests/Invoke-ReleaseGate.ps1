@@ -98,7 +98,7 @@ $requiredCounts = @{
     DiagChecksCoverage = 12
     DiagTargetChecks = 7
     LateParallelWorker = 5
-    SqlAgentParallelJobs = 8
+    SqlAgentParallelJobs = 9
 }
 
 $declaredSuiteNames = @($suiteScripts.Keys)
