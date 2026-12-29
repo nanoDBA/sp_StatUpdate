@@ -144,7 +144,7 @@ SELECT changed=@@ROWCOUNT;
     if($r.ExitCode -or [int]$r.DataSet.Tables[$r.DataSet.Tables.Count-1].Rows[0]['changed'] -ne 3){throw 'Could not reset all queue claims for a worker-state case.'}
 }
 function Start-QueueHolder {
-    param([int]$QueueId,[ValidateSet('Running','Idle','Busy')][string]$Mode)
+    param([int]$QueueId,[ValidateSet('Running','Idle','Busy')][string]$Mode,[int]$TableCount=3)
     $lastAmbiguousRequest = ''
     for($attempt=1;$attempt -le 5;$attempt++) {
     $connection=$null;$holder=$null;$claim=$null;$wait=$null
@@ -159,11 +159,18 @@ SET NOCOUNT ON;
 DECLARE @request_id int=(SELECT request_id FROM sys.dm_exec_requests WHERE session_id=@@SPID);
 DECLARE @request_start datetime=(SELECT start_time FROM sys.dm_exec_requests WHERE session_id=@@SPID);
 DECLARE @login_time datetime=(SELECT login_time FROM sys.dm_exec_sessions WHERE session_id=@@SPID);
-UPDATE dbo.QueueStatistic
+;WITH holder_tables AS
+(
+    SELECT TOP ($TableCount) *
+    FROM dbo.QueueStatistic
+    WHERE QueueID=$QueueId AND TableEndTime IS NULL
+    ORDER BY ObjectName
+)
+UPDATE holder_tables
 SET TableStartTime=SYSDATETIME(),SessionID=@@SPID,RequestID=@request_id,RequestStartTime=@request_start,
     ClaimLoginTime=@login_time,LastStatCompletedAt=SYSDATETIME()
-WHERE QueueID=$QueueId AND TableEndTime IS NULL;
-IF @@ROWCOUNT<>3 THROW 51000,'Expected holder to claim all three unfinished tables.',1;
+;
+IF @@ROWCOUNT<>$TableCount THROW 51000,'Holder claimed an unexpected number of unfinished tables.',1;
 "@
         if($Mode -eq 'Running') {
             $claim.CommandText += "`nWAITFOR DELAY '00:00:30';"
@@ -189,11 +196,11 @@ WHERE qs.QueueID=$QueueId AND qs.TableEndTime IS NULL AND qs.SessionID=$spid;
             if($r.ExitCode){throw "Could not verify holder claims: $($r.Error)"}
             $state=$r.DataSet.Tables[0].Rows[0]
             $modeReady = switch($Mode) {
-                'Running' { [int]$state.exact_active -eq 3 }
+                'Running' { [int]$state.exact_active -eq $TableCount }
                 'Idle' { [int]$state.active_request -eq 0 }
-                'Busy' { [int]$state.active_request -eq 3 }
+                'Busy' { [int]$state.active_request -eq $TableCount }
             }
-            if([int]$state.claimed -eq 3 -and $modeReady) {
+            if([int]$state.claimed -eq $TableCount -and $modeReady) {
                 if($Mode -eq 'Running' -or [int]$state.exact_active -eq 0){break}
                 $lastAmbiguousRequest="attempt $attempt still matched the claim's exact request"
                 break
@@ -205,10 +212,10 @@ WHERE qs.QueueID=$QueueId AND qs.TableEndTime IS NULL AND qs.SessionID=$spid;
             $holder=$null
             continue
         }
-        if([int]$state.claimed -ne 3){throw "Holder did not claim all tables (mode=$Mode)."}
-        if($Mode -eq 'Running' -and [int]$state.exact_active -ne 3){throw 'Claiming request is not active for all tables.'}
+        if([int]$state.claimed -ne $TableCount){throw "Holder did not claim all requested tables (mode=$Mode)."}
+        if($Mode -eq 'Running' -and [int]$state.exact_active -ne $TableCount){throw 'Claiming request is not active for all requested tables.'}
         if($Mode -eq 'Idle' -and [int]$state.active_request -ne 0){throw 'Idle holder unexpectedly has an active request.'}
-        if($Mode -eq 'Busy' -and [int]$state.active_request -ne 3){throw 'Busy holder does not have an active request.'}
+        if($Mode -eq 'Busy' -and [int]$state.active_request -ne $TableCount){throw 'Busy holder does not have an active request.'}
         $holder.ExactActiveRequests=[int]$state.exact_active
         return $holder
     } catch {
@@ -312,6 +319,25 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
     if($peerOk -and $controlOk -and $unfinishedOk){$result='PASS';$detail='peer queue: 0 updates, SUCCESS/0, QUEUE_COMPLETED_BY_PEER; past-time control: 12 updates; unfinished queue: ERROR/2/SILENT_NOOP'}
     else{$detail='assertions failed: peer='+($evidence.peer|ConvertTo-Json -Compress)+'; control='+($evidence.control|ConvertTo-Json -Compress)+'; unfinished='+($evidence.unfinished|ConvertTo-Json -Compress)}
 
+    $holder=$null
+    try {
+        Reset-QueueClaims $queueId
+        Set-StatsStale $databaseName
+        $mark=Get-Mark
+        $holder=Start-QueueHolder -QueueId $queueId -Mode Running -TableCount 2
+        $worker=Invoke-Worker $databaseName
+        $counts=Get-Counts $databaseName $mark
+        $updates=[int](($counts|Measure-Object -Property update_count -Sum).Sum)
+        $actual=[ordered]@{status=$worker.Summary.Status;return_code=$worker.ReturnCode;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_remaining=$worker.Summary.StatsRemaining;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;holder_session=$holder.SessionId;holder_setup_attempt=$holder.SetupAttempt;holder_exact_active_requests=$holder.ExactActiveRequests}
+        $ok=$updates -eq 5 -and @($counts|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0 -and
+            [string]$worker.Summary.Status -eq 'SUCCESS' -and $worker.ReturnCode -eq 0 -and
+            [string]$worker.Summary.WarningsCodes -match '(^|\|)QUEUE_HELD_BY_PEERS($|\|)' -and [int]$worker.Summary.StatsProcessed -eq 5 -and [int]$worker.Summary.StatsRemaining -eq 0
+        $evidence.partial_holder=$actual
+        Add-Result 'Partial worker excludes active peer-held statistics from remaining' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
+    } catch {
+        Add-Result 'Partial worker excludes active peer-held statistics from remaining' 'FAIL' $_.Exception.Message.Replace($Password,'***')
+    } finally { Stop-QueueHolder $holder }
+
     foreach($mode in @('Running','Idle','Busy')) {
         $holder=$null
         try {
@@ -354,6 +380,6 @@ if($ResultsPath){
     $isAlive=$alive.ExitCode -eq 0;$build=if($isAlive){[string]$alive.DataSet.Tables[0].Rows[0]['ProductVersion']}else{'unavailable'}
     $checks=@($results|ForEach-Object{$c=[ordered]@{check=$_.Test;result=$_.Result;duration_ms=[long]$_.DurationMs};if($_.Result -ne 'PASS'){$c.reason=[string]$_.Detail};$c})
     Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
-    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 4 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 5 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
 }
 if(@($results|Where-Object Result -ne 'PASS').Count -gt 0){exit 1}
