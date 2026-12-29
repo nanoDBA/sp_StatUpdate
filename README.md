@@ -340,11 +340,11 @@ EXEC dbo.sp_StatUpdate
 |-----------|-------------|
 | `@Version` | Procedure version string |
 | `@VersionDate` | Procedure version date |
-| `@StatsFoundOut` | Total qualifying stats discovered |
-| `@StatsProcessedOut` | Stats attempted (succeeded + failed) |
-| `@StatsSucceededOut` | Stats updated successfully |
-| `@StatsFailedOut` | Stats that failed to update |
-| `@StatsRemainingOut` | Stats not processed (time/batch limit) |
+| `@StatsFoundOut` | Qualifying stats found in this worker's discovery; in parallel runs, workers can see the same stats, so this is not a group total |
+| `@StatsProcessedOut` | This worker's statistics attempts (succeeded + failed) |
+| `@StatsSucceededOut` | This worker's successful statistics updates |
+| `@StatsFailedOut` | This worker's statistics attempts that failed |
+| `@StatsRemainingOut` | In parallel runs, unfinished queue statistics not held by another exact active request at run end; unclaimed and abandoned work remains. In serial runs, undispatched qualifying statistics. |
 | `@DurationSecondsOut` | Total run duration in seconds |
 | `@WarningsOut` | Collected warnings (see below) |
 | `@StopReasonOut` | Why execution stopped (see below) |
