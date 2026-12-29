@@ -927,11 +927,12 @@ EXEC dbo.sp_StatUpdate
 
 ## Version History 📜
 
-**Current version:** `3.12.5.2026.12.29` (proc) &nbsp;·&nbsp; `2026.11.12.2` (diag)
+**Current version:** `3.12.6.2026.12.29` (proc) &nbsp;·&nbsp; `2026.11.12.2` (diag)
 
 <details>
 <summary><strong>📜 Show full changelog (60+ releases)</strong></summary>
 
+- **3.12.6.2026.12.29** - A worker joining an unfinished parallel queue no longer replaces it from an empty discovery list. It preserves queued work, updates stale statistics during recovery or returns a non-success status, and closes verified-complete rows without claiming leadership. A 4 ms tolerance accounts for SQL Server login-time rounding when checking live queue claims.
 - **3.12.5.2026.12.29** - Parallel workers now report remaining work from one end-of-run queue snapshot. Discoverers count their own unprocessed stats on unfinished tables not held by exact active peer requests; queue joiners sum `StatsCount` for those tables. In `SP_STATUPDATE_REMAINING` with `Kind=TABLE`, `TotalRemaining` now counts statistics rather than tables, and the list omits tables held by active peers; `Listed` and `Truncated` continue to describe table rows. Mixed-work status messages include the stop reason.
 - **3.12.4.2026.12.28** - A parallel worker that finds every unfinished table held by another worker's matching active request reports SUCCESS with `QUEUE_HELD_BY_PEERS`. Idle sessions and later unrelated requests do not count as active holders.
 - **3.12.3.2026.12.28** - A parallel worker declines leadership when the queue was started after it began or a table finished after it began, preventing a stale statistics list from being processed again. A later run can still claim a completed queue. A worker that declines a drained queue reports success with QUEUE_COMPLETED_BY_PEER; unfinished queues remain errors.

@@ -36,9 +36,17 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    3.12.5.2026.12.29 (Major.Minor.Patch.YYYY.MM.DD)
+Version:    3.12.6.2026.12.29 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
+
+History:    3.12.6.2026.12.29 - A worker that joins an unfinished parallel
+                            queue no longer claims leadership with an empty
+                            discovery list. It preserves and recovers queued
+                            work; a verified-complete recovery closes the
+                            carried-over rows without replacing the queue.
+                            Login-time rounding no longer marks a live claim
+                            as stale.
 
 History:    3.12.5.2026.12.29 - Parallel workers now report remaining work
                             from one end-of-run queue snapshot. Discoverers
@@ -1150,7 +1158,7 @@ BEGIN
     SET CONCAT_NULL_YIELDS_NULL ON;
 
     DECLARE
-        @procedure_version varchar(20) = '3.12.5.2026.12.29',
+        @procedure_version varchar(20) = '3.12.6.2026.12.29',
         @procedure_version_date datetime = '20261229',
         @procedure_name sysname = OBJECT_NAME(@@PROCID),
         @procedure_schema sysname = OBJECT_SCHEMA_NAME(@@PROCID);
@@ -7835,6 +7843,8 @@ OPTION (RECOMPILE);';
                 )
             FROM dbo.Queue AS q
             WHERE q.QueueID = @queue_id
+            /* A joiner has no discovery rows and must not replace the existing queue. */
+            AND   @skip_discovery = 0
             /* Do not lead a queue that was filled after this worker started. */
             AND   (q.QueueStartTime IS NULL OR q.QueueStartTime <= @start_time)
             /*
@@ -7859,9 +7869,10 @@ OPTION (RECOMPILE);';
             The work-claim loop and MAX_WORKERS count were already login_time-
             hardened (bd -h9a, gh-425); this claim was the unprotected spot.
             ClaimLoginTime cannot be referenced here (static SQL must compile on
-            legacy QueueStatistic schemas), so liveness is qualified with
-            login_time <= claim time: a genuine claimer logged in before it
-            claimed, a recycled SPID logged in after.
+            legacy QueueStatistic schemas), so liveness is qualified with a
+            4 ms allowance: datetime login_time has 3.33 ms steps while the
+            queue claim timestamps are datetime2. This avoids treating a fresh
+            connected session as stale at the precision boundary.
             */
             AND   (
                       /*
@@ -7875,7 +7886,7 @@ OPTION (RECOMPILE);';
                               1
                           FROM sys.dm_exec_sessions AS s
                           WHERE s.session_id = q.SessionID
-                          AND   s.login_time <= q.QueueStartTime
+                          AND   s.login_time <= DATEADD(MILLISECOND, 4, q.QueueStartTime)
                           AND   q.SessionID <> @@SPID
                       )
                       /*
@@ -7904,7 +7915,7 @@ OPTION (RECOMPILE);';
                       FROM dbo.QueueStatistic AS qs
                       JOIN sys.dm_exec_sessions AS s
                         ON  s.session_id = qs.SessionID
-                        AND s.login_time <= qs.TableStartTime
+                        AND s.login_time <= DATEADD(MILLISECOND, 4, qs.TableStartTime)
                       WHERE qs.QueueID = @queue_id
                       AND   qs.TableEndTime IS NULL
                       AND   qs.SessionID <> @@SPID
