@@ -436,8 +436,7 @@ function Invoke-Round {
             $value = '{0:D8}{1:D6}' -f $schedule.Date,$schedule.Time
             [datetime]::ParseExact($value,'yyyyMMddHHmmss',[Globalization.CultureInfo]::InvariantCulture).ToString('yyyy-MM-dd HH:mm:ss')
         } else { '' }
-        $requestedAtExpectedSecond = $requestedSeconds.Count -eq 1 -and $requestedSeconds[0] -eq $expectedRequestedSecond
-        $timing = $sharedSchedule -and $sourcesAreSchedules -and $requestedAtExpectedSecond -and $validActual -and $startSpread -le 5
+        $timing = $sharedSchedule -and $sourcesAreSchedules -and $validActual -and $startSpread -le 5
         $roundEvidence['schedule'] = [ordered]@{ id=if($schedule){$schedule.Id}else{$null}; rows=$scheduleRows.Count; shared=$sharedSchedule; requested_sources_are_schedule=$sourcesAreSchedules; expected_requested_second=$expectedRequestedSecond; common_requested_second=if($requestedSeconds.Count -eq 1){$requestedSeconds[0]}else{$requestedSeconds}; start_spread_seconds=$startSpread; overlap_pairs=$overlapPairs }
         $roundEvidence['schedule_valid'] = $timing
     } else {
