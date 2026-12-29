@@ -328,8 +328,10 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
         $worker=Invoke-Worker $databaseName
         $counts=Get-Counts $databaseName $mark
         $updates=[int](($counts|Measure-Object -Property update_count -Sum).Sum)
-        $actual=[ordered]@{status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;return_code=$worker.ReturnCode;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_remaining=$worker.Summary.StatsRemaining;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;holder_session=$holder.SessionId;holder_setup_attempt=$holder.SetupAttempt;holder_exact_active_requests=$holder.ExactActiveRequests}
-        $ok=$updates -eq 5 -and @($counts|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0 -and
+        $updatedOnce=[int]@($counts|Where-Object{[int]$_.update_count -eq 1}).Count
+        $duplicates=[int]@($counts|Where-Object{[int]$_.update_count -gt 1}).Count
+        $actual=[ordered]@{status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;return_code=$worker.ReturnCode;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_remaining=$worker.Summary.StatsRemaining;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;updated_once=$updatedOnce;duplicates=$duplicates;holder_session=$holder.SessionId;holder_setup_attempt=$holder.SetupAttempt;holder_exact_active_requests=$holder.ExactActiveRequests}
+        $ok=$updates -eq 5 -and $updatedOnce -eq 5 -and $duplicates -eq 0 -and
             [string]$worker.Summary.Status -eq 'SUCCESS' -and $worker.ReturnCode -eq 0 -and
             [string]$worker.Summary.WarningsCodes -match '(^|\|)QUEUE_HELD_BY_PEERS($|\|)' -and [int]$worker.Summary.StatsProcessed -eq 5 -and [int]$worker.Summary.StatsRemaining -eq 0 -and
             [string]$worker.Summary.StatusMessage -eq 'Other parallel workers hold all remaining tables; this worker updated 5 statistic(s)'
