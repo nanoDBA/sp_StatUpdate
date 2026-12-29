@@ -44,8 +44,11 @@ History:    3.12.5.2026.12.29 - Parallel workers now report remaining work
                             from one end-of-run queue snapshot. Discoverers
                             count their own unprocessed stats on unheld tables;
                             queue joiners sum StatsCount for unheld tables.
-                            The remaining-work log lists the same unheld work,
-                            and mixed-work messages include the stop reason.
+                            SP_STATUPDATE_REMAINING Kind=TABLE now reports
+                            TotalRemaining as a statistics count, not a table
+                            count, and omits peer-held tables. Listed and
+                            Truncated still count table rows. Mixed-work
+                            messages include the stop reason.
 
 History:    3.12.4.2026.12.28 - A parallel worker that finds every unfinished
                             table held by a matching active request now reports
@@ -12934,7 +12937,7 @@ OPTION (RECOMPILE);';
                     + CONVERT(nvarchar(10), @remaining_stats) + N' remaining (' + ISNULL(@stop_reason, N'unknown') + N')'
             WHEN @stats_failed > 0
                 THEN N'Failed: ' + CONVERT(nvarchar(10), @stats_failed) + N' stat(s)'
-            WHEN @peer_queue_held = 1 AND @stats_processed = 0
+            WHEN @peer_queue_held = 1 AND @stats_processed = 0 AND @remaining_stats = 0
                 THEN N'Other parallel workers hold all remaining tables; this worker updated nothing'
             WHEN @peer_queue_held = 1 AND @remaining_stats = 0
                 THEN N'Other parallel workers hold all remaining tables; this worker updated '
