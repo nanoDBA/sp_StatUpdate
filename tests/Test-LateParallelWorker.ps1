@@ -441,17 +441,22 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
 
     $holder=$null
     try {
-        Reset-QueueClaims $queueId
+        $limitTables='dbo.Orders,dbo.Customers,dbo.OrderArchive'
         Set-StatsStale $databaseName
-        $firstWorker=Invoke-Worker $databaseName -BatchLimit 1
+        $firstWorker=Invoke-Worker $databaseName -BatchLimit 1 -Tables $limitTables
         if([int]$firstWorker.Summary.StatsProcessed -ne 1){
             throw "The batch-limit setup did not leave a partially processed parallel queue: status=$($firstWorker.Summary.Status), processed=$($firstWorker.Summary.StatsProcessed), remaining=$($firstWorker.Summary.StatsRemaining), stop=$($firstWorker.Summary.StopReason), warnings=$($firstWorker.Summary.WarningsCodes)."
         }
-        $holder=Start-QueueHolder -QueueId $queueId -Mode Running -TableCount 1
+        $limitQueue=Invoke-Sql -Db $maintenanceName -Query "SELECT TOP(1) QueueID FROM dbo.Queue WHERE Parameters LIKE N'%$databaseName%' AND Parameters LIKE N'%@Tables=$limitTables%' ORDER BY QueueID DESC;"
+        if($limitQueue.ExitCode -or $limitQueue.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not identify the fresh batch-limit queue.'}
+        $limitQueueId=[int]$limitQueue.DataSet.Tables[0].Rows[0]['QueueID']
+        Reset-QueueClaims $limitQueueId
+        Set-StatsStale $databaseName
+        $holder=Start-QueueHolder -QueueId $limitQueueId -Mode Running -TableCount 1
         $mark=Get-Mark
-        $worker=Invoke-Worker $databaseName -BatchLimit 1
+        $worker=Invoke-Worker $databaseName -BatchLimit 1 -Tables $limitTables
         $remainingLog=Get-RemainingCommandLog $mark
-        $heldRow=Invoke-Sql -Db $maintenanceName -Query "SELECT TOP(1) ObjectName FROM dbo.QueueStatistic WHERE QueueID=$queueId AND SessionID=$($holder.SessionId) AND TableEndTime IS NULL;"
+        $heldRow=Invoke-Sql -Db $maintenanceName -Query "SELECT TOP(1) ObjectName FROM dbo.QueueStatistic WHERE QueueID=$limitQueueId AND SessionID=$($holder.SessionId) AND TableEndTime IS NULL;"
         if($heldRow.ExitCode -or $heldRow.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not identify the active peer-held table.'}
         $heldTable=[string]$heldRow.DataSet.Tables[0].Rows[0]['ObjectName']
         $logTables=@($remainingLog.Items|ForEach-Object{[string]$_.Tbl}|Sort-Object -Unique)
