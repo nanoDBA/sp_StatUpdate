@@ -43,17 +43,19 @@ function Install-Procedure {
     } finally { $connection.Dispose() }
 }
 function Invoke-Worker {
-    param([string]$Database, [int]$TimeLimit = -1)
+    param([string]$Database, [int]$TimeLimit = -1, [string]$Preset = 'DEFAULT', [string]$Tables = '')
     $cs = "Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
     $connection = [System.Data.SqlClient.SqlConnection]::new($cs); $command = $null; $reader = $null
     try {
         $connection.Open(); $command = $connection.CreateCommand(); $command.CommandTimeout = 300
         $timeArgument = if ($TimeLimit -lt 0) { 'NULL' } else { [string]$TimeLimit }
+        $tablesArgument = if ($Tables) { "N'$Tables'" } else { 'NULL' }
         $command.CommandText = @"
 DECLARE @procedure_return_code int;
 DECLARE @warnings_codes nvarchar(max);
 EXEC @procedure_return_code = dbo.sp_StatUpdate
-    @Databases = N'$Database', @StatsInParallel = N'Y', @SortOrder = N'QUERY_STORE',
+    @Preset = N'$Preset', @Databases = N'$Database', @Tables = $tablesArgument,
+    @StatsInParallel = N'Y', @SortOrder = N'QUERY_STORE',
     @QueryStore = N'OFF', @ModificationThreshold = 1, @StatisticsSample = 1,
     @TimeLimit = $timeArgument,
     @WarningsCodesOut = @warnings_codes OUTPUT;
@@ -103,6 +105,39 @@ WHERE p.modification_counter >= 500 AND (
 function Get-Mark {
     $r=Invoke-Sql -Db $maintenanceName -Query 'SELECT max_id=ISNULL(MAX(ID),0) FROM dbo.CommandLog;'
     if ($r.ExitCode) { throw "Could not mark CommandLog: $($r.Error)" }; return [long]$r.DataSet.Tables[0].Rows[0]['max_id']
+}
+function Get-RemainingCommandLog {
+    param([long]$AfterId)
+    $summary=Invoke-Sql -Db $maintenanceName -Query @"
+SELECT
+    TotalRemaining=ExtendedInfo.value('(/ExtendedInfo/TotalRemaining/text())[1]','int'),
+    Kind=ExtendedInfo.value('(/ExtendedInfo/Kind/text())[1]','nvarchar(10)'),
+    Listed=ExtendedInfo.value('(/ExtendedInfo/Listed/text())[1]','int'),
+    Truncated=ExtendedInfo.value('(/ExtendedInfo/Truncated/text())[1]','bit')
+FROM dbo.CommandLog
+WHERE ID>$AfterId AND CommandType=N'SP_STATUPDATE_REMAINING'
+ORDER BY ID;
+"@
+    if($summary.ExitCode){throw "Could not read SP_STATUPDATE_REMAINING summary: $($summary.Error)"}
+    $items=Invoke-Sql -Db $maintenanceName -Query @"
+WITH remaining_log AS
+(
+    SELECT TOP(1) ExtendedInfo
+    FROM dbo.CommandLog
+    WHERE ID>$AfterId AND CommandType=N'SP_STATUPDATE_REMAINING'
+    ORDER BY ID DESC
+)
+SELECT
+    Db=item.node.value('(Db/text())[1]','sysname'),
+    Sch=item.node.value('(Sch/text())[1]','sysname'),
+    Tbl=item.node.value('(Tbl/text())[1]','sysname'),
+    Stat=item.node.value('(Stat/text())[1]','sysname'),
+    StatsCount=item.node.value('(StatsCount/text())[1]','int')
+FROM remaining_log
+CROSS APPLY ExtendedInfo.nodes('/ExtendedInfo/Remaining/R') AS item(node);
+"@
+    if($items.ExitCode){throw "Could not read SP_STATUPDATE_REMAINING items: $($items.Error)"}
+    return @{ Summary=@($summary.DataSet.Tables[0].Rows); Items=@($items.DataSet.Tables[0].Rows) }
 }
 function Get-Counts {
     param([string]$Database,[long]$AfterId)
@@ -335,11 +370,12 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
         $updates=[int](($counts|Measure-Object -Property update_count -Sum).Sum)
         $updatedOnce=[int]@($counts|Where-Object{[int]$_.update_count -eq 1}).Count
         $duplicates=[int]@($counts|Where-Object{[int]$_.update_count -gt 1}).Count
-        $actual=[ordered]@{status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;return_code=$worker.ReturnCode;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_remaining=$worker.Summary.StatsRemaining;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;updated_once=$updatedOnce;duplicates=$duplicates;holder_session=$holder.SessionId;holder_setup_attempt=$holder.SetupAttempt;holder_exact_active_requests=$holder.ExactActiveRequests}
+        $remainingLog=Get-RemainingCommandLog $mark
+        $actual=[ordered]@{status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;return_code=$worker.ReturnCode;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_remaining=$worker.Summary.StatsRemaining;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;updated_once=$updatedOnce;duplicates=$duplicates;remaining_log_rows=$remainingLog.Summary.Count;holder_session=$holder.SessionId;holder_setup_attempt=$holder.SetupAttempt;holder_exact_active_requests=$holder.ExactActiveRequests}
         $ok=$updates -eq 5 -and $updatedOnce -eq 5 -and $duplicates -eq 0 -and
             [string]$worker.Summary.Status -eq 'SUCCESS' -and $worker.ReturnCode -eq 0 -and
             [string]$worker.Summary.WarningsCodes -match '(^|\|)QUEUE_HELD_BY_PEERS($|\|)' -and [int]$worker.Summary.StatsProcessed -eq 5 -and [int]$worker.Summary.StatsRemaining -eq 0 -and
-            [string]$worker.Summary.StatusMessage -eq 'Other parallel workers hold all remaining tables; this worker updated 5 statistic(s)'
+            [string]$worker.Summary.StatusMessage -eq 'Other parallel workers hold all remaining tables; this worker updated 5 statistic(s)' -and $remainingLog.Summary.Count -eq 0
         $evidence.partial_holder=$actual
         Add-Result 'Partial worker excludes active peer-held statistics from remaining' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
     } catch {
@@ -356,12 +392,19 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
         $counts=Get-Counts $databaseName $mark
         $updates=[int](($counts|Measure-Object -Property update_count -Sum).Sum)
         $remaining=[int]$worker.Summary.StatsRemaining
-        $actual=[ordered]@{status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;return_code=$worker.ReturnCode;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_remaining=$remaining;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;holder_session=$holder.SessionId;holder_setup_attempt=$holder.SetupAttempt;holder_exact_active_requests=$holder.ExactActiveRequests}
+        $remainingLog=Get-RemainingCommandLog $mark
+        $logTables=@($remainingLog.Items|ForEach-Object{[string]$_.Tbl}|Sort-Object -Unique)
+        $loggedStats=[int](($remainingLog.Items|Measure-Object -Property StatsCount -Sum).Sum)
+        $logOk=$remainingLog.Summary.Count -eq 1 -and [string]$remainingLog.Summary[0].Kind -eq 'TABLE' -and
+            [int]$remainingLog.Summary[0].TotalRemaining -eq 8 -and [int]$remainingLog.Summary[0].Listed -eq 2 -and
+            [int]$remainingLog.Summary[0].Truncated -eq 0 -and $remainingLog.Items.Count -eq 2 -and $loggedStats -eq 8 -and
+            $logTables.Count -eq 2 -and $logTables -contains 'Orders' -and $logTables -contains 'OrderArchive' -and $logTables -notcontains 'Customers'
+        $actual=[ordered]@{status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;return_code=$worker.ReturnCode;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_remaining=$remaining;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;remaining_log_rows=$remainingLog.Summary.Count;remaining_log_kind=if($remainingLog.Summary.Count){[string]$remainingLog.Summary[0].Kind}else{$null};remaining_log_total=if($remainingLog.Summary.Count){[int]$remainingLog.Summary[0].TotalRemaining}else{$null};remaining_log_stats=$loggedStats;remaining_log_tables=$logTables;holder_session=$holder.SessionId;holder_setup_attempt=$holder.SetupAttempt;holder_exact_active_requests=$holder.ExactActiveRequests}
         $expectedMessage="SILENT NO-OP: $($worker.Summary.StatsFound) stat(s) discovered, 0 processed (TIME_LIMIT); other parallel workers hold some unfinished tables; $remaining unfinished stat(s) are not held by active peers"
-        $ok=$updates -eq 0 -and $remaining -gt 0 -and [string]$worker.Summary.Status -eq 'ERROR' -and $worker.ReturnCode -eq 2 -and
+        $ok=$updates -eq 0 -and $remaining -eq 8 -and [string]$worker.Summary.Status -eq 'ERROR' -and $worker.ReturnCode -eq 2 -and
             [string]$worker.Summary.WarningsCodes -match '(^|\|)QUEUE_HELD_BY_PEERS($|\|)' -and
             [string]$worker.Summary.WarningsCodes -match '(^|\|)SILENT_NOOP($|\|)' -and
-            [string]$worker.Summary.StatusMessage -eq $expectedMessage
+            [string]$worker.Summary.StatusMessage -eq $expectedMessage -and $logOk
         Add-Result 'Peer-held and unclaimed work are both described' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
     } catch {
         Add-Result 'Peer-held and unclaimed work are both described' 'FAIL' $_.Exception.Message.Replace($Password,'***')
@@ -394,6 +437,30 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
             Add-Result "$mode peer-holder state is classified correctly" 'FAIL' $_.Exception.Message.Replace($Password,'***')
         } finally { Stop-QueueHolder $holder }
     }
+
+    try {
+        Set-StatsStale $databaseName
+        $mark=Get-Mark
+        $worker=Invoke-Worker $databaseName 5 'OLTP_LIGHT' 'dbo.Orders'
+        $counts=Get-Counts $databaseName $mark
+        $orders=@($counts|Where-Object{[string]$_.ObjectName -eq 'Orders'})
+        $updatedNames=@($orders|Where-Object{[int]$_.update_count -gt 0}|ForEach-Object{[string]$_.StatisticsName}|Sort-Object)
+        $allOrderNames=@('ix_Orders_a','ix_Orders_b','st_Orders_c','st_Orders_d','st_Orders_e')
+        $expectedNames=@($allOrderNames|Where-Object{$_ -notin $updatedNames}|Sort-Object)
+        $remainingLog=Get-RemainingCommandLog $mark
+        $loggedNames=@($remainingLog.Items|ForEach-Object{[string]$_.Stat}|Sort-Object)
+        $remaining=[int]$worker.Summary.StatsRemaining
+        $actual=[ordered]@{status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;stop_reason=$worker.Summary.StopReason;return_code=$worker.ReturnCode;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_remaining=$remaining;updated_order_stats=$updatedNames;remaining_log_rows=$remainingLog.Summary.Count;remaining_log_kind=if($remainingLog.Summary.Count){[string]$remainingLog.Summary[0].Kind}else{$null};remaining_log_total=if($remainingLog.Summary.Count){[int]$remainingLog.Summary[0].TotalRemaining}else{$null};remaining_log_names=$loggedNames}
+        $ok=$updatedNames.Count -ge 1 -and $updatedNames.Count -lt 5 -and [string]$worker.Summary.StopReason -eq 'TIME_LIMIT' -and
+            [int]$worker.Summary.StatsFound -eq 5 -and $remaining -eq (5-$updatedNames.Count) -and
+            $remainingLog.Summary.Count -eq 1 -and [string]$remainingLog.Summary[0].Kind -eq 'STAT' -and
+            [int]$remainingLog.Summary[0].TotalRemaining -eq $remaining -and [int]$remainingLog.Summary[0].Listed -eq $remaining -and
+            [int]$remainingLog.Summary[0].Truncated -eq 0 -and $loggedNames.Count -eq $remaining -and
+            (($loggedNames -join '|') -eq ($expectedNames -join '|'))
+        Add-Result 'Time limit mid-table keeps the remaining-stat log exact' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
+    } catch {
+        Add-Result 'Time limit mid-table keeps the remaining-stat log exact' 'FAIL' $_.Exception.Message.Replace($Password,'***')
+    }
 } catch { $detail=$_.Exception.Message.Replace($Password,'***') }
 finally {
     if($databaseCreated){$r=Invoke-Sql -Query "ALTER DATABASE [$databaseName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$databaseName];";if($r.ExitCode){$result='FAIL';$detail+='; target test database cleanup failed.'}}
@@ -409,6 +476,6 @@ if($ResultsPath){
     $isAlive=$alive.ExitCode -eq 0;$build=if($isAlive){[string]$alive.DataSet.Tables[0].Rows[0]['ProductVersion']}else{'unavailable'}
     $checks=@($results|ForEach-Object{$c=[ordered]@{check=$_.Test;result=$_.Result;duration_ms=[long]$_.DurationMs};if($_.Result -ne 'PASS'){$c.reason=[string]$_.Detail};$c})
     Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
-    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 6 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 7 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
 }
 if(@($results|Where-Object Result -ne 'PASS').Count -gt 0){exit 1}
