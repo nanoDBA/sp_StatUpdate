@@ -1278,7 +1278,7 @@ BEGIN
             (N'COLUMNSTORE',   N'@SkipTablesWithNCCI=Y (default) skips tables with nonclustered columnstore (plan stability).  @SkipTablesWithCCI=N (default) updates CCI tables.'),
             (N'WARNINGS',      N'@WarningsCodesOut returns pipe-delimited codes for programmatic parsing.  @WarningsOut is human-readable.  Same codes appear in END row Summary/WarningsCodes element.  Policy: codes may be added in any release, never renamed/removed without a major version bump.  Current tokens: AG_SECONDARY_SERVER|ELASTIC_POOL|RCSI_VERSION_STORE|DEAD_WORKER_TIMEOUT_NULL_COERCED|EMPTY_STRING_PARAM|AZURE_SQL_DB|AZURE_SQL_MI|AZURE_SQL_EDGE|CASE_SENSITIVE_COLLATION|LOW_UPTIME|BACKUP_RUNNING|PEAK_HOURS|UNMATCHED_NAMES|CONTAINER_MEMORY|DB_SKIPPED|RLS_DETECTED|RLS_CHECK_FAILED|WIDESTAT_CHECK_FAILED|FILTER_MISMATCH|FILTER_CHECK_FAILED|COLUMNSTORE_TABLES|COLUMNSTORE_CHECK_FAILED|COMPRESSED_CHECK_FAILED|COMPUTEDCOL_CHECK_FAILED|CDC_TABLES|REPLICATION_MAJORITY|PARALLEL_ORPHAN_BACKLOG|STALE_QUEUE_SWEEP|BACKUP_STARTED_MID_RUN|LOG_SPACE_HIGH|PERSIST_SAMPLE_INADEQUATE|IO_CORRUPTION|STOPBYTIME_OVERSHOOT|QS_FORCED_PLANS|TOCTOU_SKIPS|CONSECUTIVE_FAILURES_ELEVATED|SILENT_NOOP|QUEUE_ALREADY_SATISFIED|QUEUE_COMPLETED_BY_PEER|QUEUE_HELD_BY_PEERS'),
             (N'PARALLEL',      N'@StatsInParallel=Y. Requires dbo.Queue + dbo.QueueStatistic (auto-created). Run same EXEC from multiple Agent steps. AG-secondary guard and orphan-row sweep run at startup.'),
-            (N'PARALLEL COUNTS', N'In parallel mode, StatsFound is this worker''s qualifying-candidate count at discovery; workers can see the same stats, so it is not a group total. StatsProcessed, StatsSucceeded, and StatsFailed count this worker''s attempts. StatsRemaining counts unfinished queue stats not held by another exact active request at run end; unclaimed and abandoned work remains. These counters are not additive across workers.'),
+            (N'PARALLEL COUNTS', N'In parallel mode, StatsFound is this worker''s qualifying-candidate count at discovery; workers can see the same stats, so it is not a group total. StatsProcessed, StatsSucceeded, and StatsFailed count this worker''s attempts. At run end, a discovering worker counts its own unprocessed stats on unfinished tables not held by an exact active peer request. A queue joiner counts the StatsCount sum for unfinished tables not held by an exact active peer request. Unclaimed and abandoned work remains; peer-held work does not. StatsRemaining can differ from StatsFound minus StatsProcessed because of peer-held work, and these counters are not additive across workers.'),
             (N'QUERY STORE',   N'@QueryStore=CPU/DURATION/READS/etc. to prioritize stats on high-workload tables.  WAITS filters to Buffer Latch, Buffer IO, Memory, Other Disk IO -- wait classes statistics quality can influence.  WAIT_CPU: CPU-scheduler waits (SOS_SCHEDULER_YIELD) -- wait-bound queries the runtime metrics miss.  OFF to disable.  NOTE: these metrics PRESELECT which stats to update BEFORE the run; they are not proof of a spill in the UPDATE STATISTICS statement itself -- see SPILL PROOF.'),
             (N'SPILL PROOF',   N'Query Store TEMPDB_SPILLS/WAITS/WAIT_CPU rank candidates BEFORE the run; they are NOT evidence about the generated UPDATE STATISTICS statements.  For truthful proof of a sort spill in the stats-update command, run sp_StatUpdate_XE_Session.sql: its sort_warning event is the proof surface (hash_warning is secondary context), correlatable to the CommandLog UPDATE_STATISTICS row by time + statement (gh-552).'),
             (N'MOP-UP',        N'@MopUpPass=Y: after priority pass, sweep any stat with modification_counter>0.  Needs @TimeLimit + @LogToTable=Y.'),
@@ -11992,13 +11992,7 @@ OPTION (RECOMPILE);';
         @end_time datetime2(7) = SYSDATETIME(),
         @duration_seconds integer = DATEDIFF(SECOND, @start_time, SYSDATETIME()),
         @duration_ms_total bigint = DATEDIFF_BIG(MILLISECOND, @start_time, SYSDATETIME()), /* 0859.9: plain DATEDIFF overflows past ~24.8 days */
-        @remaining_stats integer =
-        (
-            SELECT
-                COUNT_BIG(*)
-            FROM #stats_to_process AS stp
-            WHERE stp.processed = 0
-        ),
+        @remaining_stats integer = 0,
         @end_time_display nvarchar(30) = CONVERT(nvarchar(30), SYSDATETIME(), 121);
 
     DECLARE @unfinished_queue TABLE
@@ -12006,18 +12000,26 @@ OPTION (RECOMPILE);';
         DatabaseName sysname NOT NULL,
         SchemaName sysname NOT NULL,
         ObjectName sysname NOT NULL,
+        ObjectID integer NOT NULL,
         StatsCount integer NOT NULL,
         TablePriority integer NOT NULL,
         IsHeldByLivePeer bit NOT NULL,
         PRIMARY KEY (DatabaseName, SchemaName, ObjectName)
     );
 
+    DECLARE @remaining_stat_ids TABLE
+    (
+        id integer NOT NULL PRIMARY KEY
+    );
+
     /*
-    In parallel mode, count queue work still outstanding at the end of this
-    worker. Another worker's exact active claim is in progress, not remaining
-    work for this status; unclaimed, abandoned, and this worker's own unfinished
-    tables still count. Discovery totals overlap between workers, so this queue
-    view is intentionally not additive with StatsFound across the group.
+    Take one end-of-run snapshot of unfinished queue tables and whether each is
+    held by an exact active peer request. Use that snapshot for remaining counts,
+    peer-held status, and the CommandLog payload so those outputs share the same
+    view. Discoverers count their own unprocessed stats on unheld tables;
+    joiners sum StatsCount for unheld tables. Unclaimed and abandoned work counts;
+    peer-held work does not. Discovery totals overlap between workers, so these
+    counters are not additive across the group.
 
     Keep the optional-table reference inside a variable-only IF. Referencing
     dbo.QueueStatistic on serial runs fails with Msg 208 because parallel mode
@@ -12028,11 +12030,12 @@ OPTION (RECOMPILE);';
     AND @queue_id IS NOT NULL
     BEGIN
         INSERT INTO @unfinished_queue
-            (DatabaseName, SchemaName, ObjectName, StatsCount, TablePriority, IsHeldByLivePeer)
+            (DatabaseName, SchemaName, ObjectName, ObjectID, StatsCount, TablePriority, IsHeldByLivePeer)
         SELECT
             qs.DatabaseName,
             qs.SchemaName,
             qs.ObjectName,
+            qs.ObjectID,
             qs.StatsCount,
             qs.TablePriority,
             CASE WHEN qs.SessionID IS NOT NULL
@@ -12054,12 +12057,37 @@ OPTION (RECOMPILE);';
         WHERE qs.QueueID = @queue_id
         AND   qs.TableEndTime IS NULL;
 
-        SET @remaining_stats =
-        (
-            SELECT ISNULL(SUM(uq.StatsCount), 0)
-            FROM @unfinished_queue AS uq
-            WHERE uq.IsHeldByLivePeer = 0
-        );
+        IF @skip_discovery = 1
+        BEGIN
+            SET @remaining_stats =
+            (
+                SELECT ISNULL(SUM(uq.StatsCount), 0)
+                FROM @unfinished_queue AS uq
+                WHERE uq.IsHeldByLivePeer = 0
+            );
+        END
+        ELSE
+        BEGIN
+            INSERT INTO @remaining_stat_ids (id)
+            SELECT stp.id
+            FROM #stats_to_process AS stp
+            INNER JOIN @unfinished_queue AS uq
+                ON  stp.object_id = uq.ObjectID
+                AND stp.database_name COLLATE DATABASE_DEFAULT = uq.DatabaseName COLLATE DATABASE_DEFAULT
+            WHERE stp.processed = 0
+            AND   uq.IsHeldByLivePeer = 0;
+
+            SET @remaining_stats = (SELECT COUNT(*) FROM @remaining_stat_ids);
+        END;
+    END
+    ELSE
+    BEGIN
+        INSERT INTO @remaining_stat_ids (id)
+        SELECT stp.id
+        FROM #stats_to_process AS stp
+        WHERE stp.processed = 0;
+
+        SET @remaining_stats = (SELECT COUNT(*) FROM @remaining_stat_ids);
     END;
 
     /*
@@ -12119,18 +12147,22 @@ OPTION (RECOMPILE);';
             DECLARE
                 @remaining_xml xml,
                 @remaining_total int = 0,
+                @remaining_listed_count int = 0,
                 @remaining_kind nvarchar(10);
 
             IF @skip_discovery = 1
             BEGIN
                 SET @remaining_kind = N'TABLE';
-                SELECT @remaining_total = COUNT(*)
-                FROM @unfinished_queue AS uq;
+                SELECT @remaining_total = ISNULL(SUM(uq.StatsCount), 0),
+                       @remaining_listed_count = COUNT(*)
+                FROM @unfinished_queue AS uq
+                WHERE uq.IsHeldByLivePeer = 0;
                 SET @remaining_xml = (
                     SELECT TOP (500)
                         uq.DatabaseName AS Db, uq.SchemaName AS Sch,
                         uq.ObjectName AS Tbl, uq.StatsCount AS StatsCount
                     FROM @unfinished_queue AS uq
+                    WHERE uq.IsHeldByLivePeer = 0
                     ORDER BY uq.TablePriority
                     FOR XML RAW(N'R'), ELEMENTS
                 );
@@ -12138,9 +12170,8 @@ OPTION (RECOMPILE);';
             ELSE
             BEGIN
                 SET @remaining_kind = N'STAT';
-                SELECT @remaining_total = COUNT(*)
-                FROM #stats_to_process
-                WHERE processed = 0;
+                SET @remaining_total = (SELECT COUNT(*) FROM @remaining_stat_ids);
+                SET @remaining_listed_count = @remaining_total;
                 SET @remaining_xml = (
                     SELECT TOP (500)
                         stp.database_name AS Db, stp.schema_name AS Sch,
@@ -12148,7 +12179,8 @@ OPTION (RECOMPILE);';
                         stp.priority AS Priority,
                         stp.modification_counter AS ModificationCounter
                     FROM #stats_to_process AS stp
-                    WHERE stp.processed = 0
+                    INNER JOIN @remaining_stat_ids AS rs
+                        ON rs.id = stp.id
                     ORDER BY stp.priority
                     FOR XML RAW(N'R'), ELEMENTS
                 );
@@ -12160,7 +12192,10 @@ OPTION (RECOMPILE);';
             (
                 DB_NAME(), N'dbo', N'sp_StatUpdate', N'P',
                 N'Qualifying work remaining at run end: ' + CONVERT(nvarchar(10), @remaining_total)
-                    + CASE WHEN @remaining_kind = N'TABLE' THEN N' table(s)' ELSE N' stat(s)' END
+                    + N' stat(s)'
+                    + CASE WHEN @remaining_kind = N'TABLE'
+                           THEN N' across ' + CONVERT(nvarchar(10), @remaining_listed_count) + N' table(s)'
+                           ELSE N'' END
                     + N' (' + ISNULL(@stop_reason, N'?') + N')',
                 N'SP_STATUPDATE_REMAINING',
                 SYSDATETIME(), SYSDATETIME(),
@@ -12170,8 +12205,8 @@ OPTION (RECOMPILE);';
                         @procedure_version AS [Version],
                         @remaining_kind AS Kind,
                         @remaining_total AS TotalRemaining,
-                        CASE WHEN @remaining_total > 500 THEN 500 ELSE @remaining_total END AS Listed,
-                        CASE WHEN @remaining_total > 500 THEN 1 ELSE 0 END AS Truncated,
+                        CASE WHEN @remaining_listed_count > 500 THEN 500 ELSE @remaining_listed_count END AS Listed,
+                        CASE WHEN @remaining_listed_count > 500 THEN 1 ELSE 0 END AS Truncated,
                         /* xml-typed column named Remaining wraps the <R> sequence exactly
                            once -> /ExtendedInfo/Remaining/R (an [*] alias emitted a literal
                            <_x002A_> wrapper element, caught in live verification) */
@@ -12901,6 +12936,8 @@ OPTION (RECOMPILE);';
                 THEN N'Other parallel workers hold some unfinished tables; this worker updated '
                     + CONVERT(nvarchar(10), @stats_succeeded) + N' statistic(s); '
                     + CONVERT(nvarchar(10), @remaining_stats) + N' stat(s) remain unheld'
+                    + CASE WHEN NULLIF(@stop_reason, N'') IS NOT NULL
+                           THEN N' (' + @stop_reason + N')' ELSE N'' END
             WHEN @remaining_stats > 0
                 THEN N'Incomplete: ' + CONVERT(nvarchar(10), @remaining_stats) + N' stat(s) remaining (' + ISNULL(@stop_reason, N'unknown') + N')'
             WHEN @stats_skipped > 0
