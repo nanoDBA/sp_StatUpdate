@@ -12001,6 +12001,17 @@ OPTION (RECOMPILE);';
         ),
         @end_time_display nvarchar(30) = CONVERT(nvarchar(30), SYSDATETIME(), 121);
 
+    DECLARE @unfinished_queue TABLE
+    (
+        DatabaseName sysname NOT NULL,
+        SchemaName sysname NOT NULL,
+        ObjectName sysname NOT NULL,
+        StatsCount integer NOT NULL,
+        TablePriority integer NOT NULL,
+        IsHeldByLivePeer bit NOT NULL,
+        PRIMARY KEY (DatabaseName, SchemaName, ObjectName)
+    );
+
     /*
     In parallel mode, count queue work still outstanding at the end of this
     worker. Another worker's exact active claim is in progress, not remaining
@@ -12016,26 +12027,38 @@ OPTION (RECOMPILE);';
     AND @Execute = N'Y'
     AND @queue_id IS NOT NULL
     BEGIN
+        INSERT INTO @unfinished_queue
+            (DatabaseName, SchemaName, ObjectName, StatsCount, TablePriority, IsHeldByLivePeer)
+        SELECT
+            qs.DatabaseName,
+            qs.SchemaName,
+            qs.ObjectName,
+            qs.StatsCount,
+            qs.TablePriority,
+            CASE WHEN qs.SessionID IS NOT NULL
+                   AND qs.SessionID <> @@SPID
+                   AND qs.RequestID IS NOT NULL
+                   AND qs.RequestStartTime IS NOT NULL
+                   AND qs.TableStartTime IS NOT NULL
+                   AND EXISTS
+                       (
+                           SELECT 1
+                           FROM sys.dm_exec_requests AS r
+                           WHERE r.session_id = qs.SessionID
+                           AND   r.request_id = qs.RequestID
+                           AND   r.start_time = qs.RequestStartTime
+                           AND   r.start_time <= qs.TableStartTime
+                       )
+                 THEN 1 ELSE 0 END
+        FROM dbo.QueueStatistic AS qs
+        WHERE qs.QueueID = @queue_id
+        AND   qs.TableEndTime IS NULL;
+
         SET @remaining_stats =
         (
-            SELECT ISNULL(SUM(qs.StatsCount), 0)
-            FROM dbo.QueueStatistic AS qs
-            WHERE qs.QueueID = @queue_id
-            AND   qs.TableEndTime IS NULL
-            AND   NOT EXISTS
-                  (
-                      SELECT 1
-                      FROM sys.dm_exec_requests AS r
-                      WHERE qs.SessionID IS NOT NULL
-                      AND   qs.SessionID <> @@SPID
-                      AND   qs.RequestID IS NOT NULL
-                      AND   qs.RequestStartTime IS NOT NULL
-                      AND   qs.TableStartTime IS NOT NULL
-                      AND   r.session_id = qs.SessionID
-                      AND   r.request_id = qs.RequestID
-                      AND   r.start_time = qs.RequestStartTime
-                      AND   r.start_time <= qs.TableStartTime
-                  )
+            SELECT ISNULL(SUM(uq.StatsCount), 0)
+            FROM @unfinished_queue AS uq
+            WHERE uq.IsHeldByLivePeer = 0
         );
     END;
 
@@ -12102,15 +12125,13 @@ OPTION (RECOMPILE);';
             BEGIN
                 SET @remaining_kind = N'TABLE';
                 SELECT @remaining_total = COUNT(*)
-                FROM dbo.QueueStatistic
-                WHERE QueueID = @queue_id AND TableEndTime IS NULL;
+                FROM @unfinished_queue AS uq;
                 SET @remaining_xml = (
                     SELECT TOP (500)
-                        qs.DatabaseName AS Db, qs.SchemaName AS Sch,
-                        qs.ObjectName AS Tbl, qs.StatsCount AS StatsCount
-                    FROM dbo.QueueStatistic AS qs
-                    WHERE qs.QueueID = @queue_id AND qs.TableEndTime IS NULL
-                    ORDER BY qs.TablePriority
+                        uq.DatabaseName AS Db, uq.SchemaName AS Sch,
+                        uq.ObjectName AS Tbl, uq.StatsCount AS StatsCount
+                    FROM @unfinished_queue AS uq
+                    ORDER BY uq.TablePriority
                     FOR XML RAW(N'R'), ELEMENTS
                 );
             END
@@ -12179,27 +12200,7 @@ OPTION (RECOMPILE);';
     AND @Execute = N'Y'
     AND @queue_id IS NOT NULL
     BEGIN
-        IF EXISTS
-            (
-                SELECT 1
-                FROM dbo.QueueStatistic AS qs
-                WHERE qs.QueueID = @queue_id
-                AND   qs.TableEndTime IS NULL
-                AND   qs.SessionID IS NOT NULL
-                AND   qs.SessionID <> @@SPID
-                AND   qs.RequestID IS NOT NULL
-                AND   qs.RequestStartTime IS NOT NULL
-                AND   qs.TableStartTime IS NOT NULL
-                AND   EXISTS
-                      (
-                          SELECT 1
-                          FROM sys.dm_exec_requests AS r
-                          WHERE r.session_id = qs.SessionID
-                          AND   r.request_id = qs.RequestID
-                          AND   r.start_time = qs.RequestStartTime
-                          AND   r.start_time <= qs.TableStartTime
-                      )
-            )
+        IF EXISTS (SELECT 1 FROM @unfinished_queue WHERE IsHeldByLivePeer = 1)
         BEGIN
             SET @peer_queue_held = 1;
         END;
