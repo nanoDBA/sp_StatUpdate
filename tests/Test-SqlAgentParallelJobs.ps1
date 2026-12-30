@@ -141,7 +141,7 @@ function Start-AgentJobs {
 function New-AgentOneTimeSchedule {
     param([object[]]$Jobs, [string]$Round)
     $timing = Invoke-Sql -Query @"
-DECLARE @start datetime = DATEADD(MINUTE, 2, GETDATE());
+DECLARE @start datetime = DATEADD(SECOND, 20, GETDATE());
 SELECT StartDate=CONVERT(int, CONVERT(char(8), @start, 112)),
        StartTime=DATEPART(HOUR, @start)*10000+DATEPART(MINUTE, @start)*100+DATEPART(SECOND, @start);
 "@
