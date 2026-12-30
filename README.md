@@ -351,11 +351,13 @@ EXEC dbo.sp_StatUpdate
 
 ### StopReason Values
 
-`COMPLETED`, `TIME_LIMIT`, `BATCH_LIMIT`, `FAIL_FAST`, `CONSECUTIVE_FAILURES`, `AG_REDO_QUEUE`, `TEMPDB_PRESSURE`, `NO_QUALIFYING_STATS`, `KILLED`
+`COMPLETED`, `TIME_LIMIT`, `BATCH_LIMIT`, `FAIL_FAST`, `CONSECUTIVE_FAILURES`, `AG_REDO_QUEUE`, `TEMPDB_PRESSURE`, `NO_QUALIFYING_STATS`, `KILLED`, `QUEUE_LOOKUP_FAILED`
+
+`QUEUE_LOOKUP_FAILED` means a parallel worker could not discover statistics for a table it claimed. The worker reports `ERROR`, returns the claim to the queue only if it still owns that claim, and counts no statistics attempt for the failed lookup.
 
 ### Warning Values
 
-`LOW_UPTIME`, `BACKUP_RUNNING`, `AZURE_SQL`, `AZURE_MI`, `RESOURCE_GOVERNOR`, `AG_REDO_ELEVATED`, `TEMPDB_LOW`, `RLS_DETECTED`, `COLUMNSTORE_CONTEXT`, `QS_FORCED_PLANS`, `LOG_SPACE_HIGH`, `WIDE_STATS`, `FILTER_MISMATCH`
+`LOW_UPTIME`, `BACKUP_RUNNING`, `AZURE_SQL`, `AZURE_MI`, `RESOURCE_GOVERNOR`, `AG_REDO_ELEVATED`, `TEMPDB_LOW`, `RLS_DETECTED`, `COLUMNSTORE_CONTEXT`, `QS_FORCED_PLANS`, `LOG_SPACE_HIGH`, `WIDE_STATS`, `FILTER_MISMATCH`, `QUEUE_LOOKUP_FAILED`
 
 </details>
 
@@ -927,11 +929,12 @@ EXEC dbo.sp_StatUpdate
 
 ## Version History 📜
 
-**Current version:** `3.12.6.2026.12.29` (proc) &nbsp;·&nbsp; `2026.11.12.2` (diag)
+**Current version:** `3.12.7.2026.12.30` (proc) &nbsp;·&nbsp; `2026.11.12.2` (diag)
 
 <details>
 <summary><strong>📜 Show full changelog (60+ releases)</strong></summary>
 
+- **3.12.7.2026.12.30** - A parallel worker now reports a lazy table-lookup failure as `ERROR` with `QUEUE_LOOKUP_FAILED`, returns its claim only when the claim still matches the worker's original identity, and leaves the statistics attempt counters unchanged. The queue remains available for a later worker to retry.
 - **3.12.6.2026.12.29** - A worker joining an unfinished parallel queue no longer replaces it from an empty discovery list. It preserves queued work, updates stale statistics during recovery or returns a non-success status, and closes verified-complete rows without claiming leadership. A 4 ms tolerance accounts for SQL Server login-time rounding when checking live queue claims.
 - **3.12.5.2026.12.29** - Parallel workers now report remaining work from one end-of-run queue snapshot. Discoverers count their own unprocessed stats on unfinished tables not held by exact active peer requests; queue joiners sum `StatsCount` for those tables. In `SP_STATUPDATE_REMAINING` with `Kind=TABLE`, `TotalRemaining` now counts statistics rather than tables, and the list omits tables held by active peers; `Listed` and `Truncated` continue to describe table rows. Mixed-work status messages include the stop reason.
 - **3.12.4.2026.12.28** - A parallel worker that finds every unfinished table held by another worker's matching active request reports SUCCESS with `QUEUE_HELD_BY_PEERS`. Idle sessions and later unrelated requests do not count as active holders.
