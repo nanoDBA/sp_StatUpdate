@@ -900,7 +900,7 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
         (' '*28)+"IF @test_barrier_result < 0 THROW 51001, 'Test lookup barrier was not acquired.', 1;"+$newline+
         (' '*28)+"EXEC sys.sp_releaseapplock @Resource=N'$resource', @LockOwner=N'Session';"+$newline+
         (' '*28)+'BEGIN TRY'
-    $instrumentedPath=Join-Path $env:TEMP ('stat-update-barrier-'+[guid]::NewGuid().ToString('N')+'.sql')
+    $instrumentedPath=[IO.Path]::Combine([IO.Path]::GetTempPath(), 'stat-update-barrier-'+[guid]::NewGuid().ToString('N')+'.sql')
     [IO.File]::WriteAllText($instrumentedPath,$source.Replace($anchor,$barrierCode),[Text.UTF8Encoding]::new($false))
     $barrierConnection=$null;$barrierWorker=$null;$barrierHeld=$false
     try {
