@@ -478,8 +478,8 @@ function Invoke-ExactTableClaimCase {
         $blocker=[System.Data.SqlClient.SqlConnection]::new("Server=$Server,$Port;Database=$Database;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30")
         $blocker.Open();$transaction=$blocker.BeginTransaction()
         $lockCommand=$blocker.CreateCommand();$lockCommand.Transaction=$transaction
-        $lockCommand.CommandText="ALTER TABLE dbo.$UpdatingTable ADD claim_hold_col int NULL;"
-        $null=$lockCommand.ExecuteNonQuery();$lockCommand.Dispose()
+        $lockCommand.CommandText="SELECT COUNT_BIG(*) FROM dbo.$UpdatingTable WITH (TABLOCKX,HOLDLOCK);"
+        $null=$lockCommand.ExecuteScalar();$lockCommand.Dispose()
         $statName="ix_${UpdatingTable}_a"
         $runningSql="EXEC sys.sp_executesql N'UPDATE STATISTICS [$Database].[dbo].[$UpdatingTable] ([$statName]) WITH FULLSCAN;';"
         $holder=Start-QueueHolder -QueueId $queueId -Mode Running -TableCount 1 -TargetObjectName 'Orders' -RunningTail $runningSql -MaintenanceDatabase $caseMaintenanceName
