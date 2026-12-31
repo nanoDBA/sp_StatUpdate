@@ -56,6 +56,7 @@ $suiteScripts = [ordered]@{
     PresetStopByTime = Join-Path $scriptDir 'Test-PresetStopByTime.ps1'
     LockTimeout = Join-Path $scriptDir 'Test-LockTimeout.ps1'
     MopUpPassE2E = Join-Path $scriptDir 'Test-MopUpPassE2E.ps1'
+    MopUpFailures = Join-Path $scriptDir 'Test-MopUpFailures.ps1'
     V3QAGaps = Join-Path $scriptDir 'Test-V3QAGaps.ps1'
     V3QAGaps2 = Join-Path $scriptDir 'Test-V3QAGaps2.ps1'
     QueryStoreStates = Join-Path $scriptDir 'Test-QueryStoreStates.ps1'
@@ -86,6 +87,7 @@ $requiredCounts = @{
     PresetStopByTime = 7
     LockTimeout = 4
     MopUpPassE2E = 6
+    MopUpFailures = 14
     V3QAGaps = 16
     V3QAGaps2 = 13
     QueryStoreStates = 7
@@ -182,14 +184,14 @@ try {
                 'StopReasonsCoverage', 'OutputParamCoverage', 'PresetStopByTime', 'LockTimeout',
                 'QueryStoreStates', 'SortOrderCoverage', 'AbortOnIntegrityError', 'FreshStatQualification', 'WarningsContract', 'RlsDebugWarnings', 'BugHuntRegressions')) {
             $args += @('-Version', $Version)
-        } elseif ($suiteName -in @('MopUpPassE2E', 'V3QAGaps', 'V3QAGaps2')) {
+        } elseif ($suiteName -in @('MopUpPassE2E', 'MopUpFailures', 'V3QAGaps', 'V3QAGaps2')) {
             $args += @('-Versions', $Version)
         } else {
             $args += @('-Versions', $Version)
         }
         if ($suiteName -in @('QSCacheKey', 'ParamSweep', 'V3Bugs', 'CriticalTables', 'DenialAndGuards',
                 'DirectStringCSV', 'ExcludeTablesWildcards', 'FilteredStats', 'WhatIfNorecompute',
-                'MopUpPassE2E', 'V3QAGaps', 'V3QAGaps2', 'QueryStoreStates',
+                'MopUpPassE2E', 'MopUpFailures', 'V3QAGaps', 'V3QAGaps2', 'QueryStoreStates',
                 'AbortOnIntegrityError', 'WarningsContract', 'RlsDebugWarnings')) {
             $args += '-SkipSetup'
         }

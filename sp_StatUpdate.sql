@@ -1968,6 +1968,10 @@ BEGIN
         @lazy_lookup_error_message nvarchar(2048) = NULL,
         @lazy_lookup_release_rows integer = NULL,
         @lazy_lookup_release_error nvarchar(2048) = NULL,
+        @mop_up_discovery_error_count integer = 0,
+        @mop_up_discovery_error_number integer = NULL,
+        @mop_up_discovery_error_message nvarchar(2048) = NULL,
+        @mop_up_discovery_error_database sysname = NULL,
         @queue_claim_lost_after_stat bit = 0,
         @queue_claim_write_rows integer = 0;
 
@@ -11497,6 +11501,14 @@ OPTION (RECOMPILE);';
                             @CriticalTablesFirst_param = @CriticalTablesFirst;
                     END TRY
                     BEGIN CATCH
+                        SET @mop_up_discovery_error_count += 1;
+                        IF @mop_up_discovery_error_number IS NULL
+                        BEGIN
+                            SELECT
+                                @mop_up_discovery_error_number = ERROR_NUMBER(),
+                                @mop_up_discovery_error_message = ERROR_MESSAGE(),
+                                @mop_up_discovery_error_database = @mop_up_db;
+                        END;
                         IF @Debug = 1
                         BEGIN
                             DECLARE @mop_up_err nvarchar(500) = ERROR_MESSAGE();
@@ -11755,7 +11767,8 @@ OPTION (RECOMPILE);';
                 ELSE
                 BEGIN
                     EXEC sp_releaseapplock @Resource = @mop_lock_resource, @LockOwner = N'Session';
-                    RAISERROR(N'Mop-up: no additional stats found with modifications.  All stats are current.', 10, 1) WITH NOWAIT;
+                    IF @mop_up_discovery_error_count = 0
+                        RAISERROR(N'Mop-up: no additional stats found with modifications.  All stats are current.', 10, 1) WITH NOWAIT;
                 END;
             END
             ELSE
@@ -11982,6 +11995,14 @@ OPTION (RECOMPILE);';
                         @CriticalTablesFirst_param = @CriticalTablesFirst;
                 END TRY
                 BEGIN CATCH
+                    SET @mop_up_discovery_error_count += 1;
+                    IF @mop_up_discovery_error_number IS NULL
+                    BEGIN
+                        SELECT
+                            @mop_up_discovery_error_number = ERROR_NUMBER(),
+                            @mop_up_discovery_error_message = ERROR_MESSAGE(),
+                            @mop_up_discovery_error_database = @mop_up_db;
+                    END;
                     IF @Debug = 1
                     BEGIN
                         DECLARE @mop_up_err_s nvarchar(500) = ERROR_MESSAGE();
@@ -12146,7 +12167,8 @@ OPTION (RECOMPILE);';
             END
             ELSE
             BEGIN
-                RAISERROR(N'Mop-up: no additional stats found with modifications.  All stats are current.', 10, 1) WITH NOWAIT;
+                IF @mop_up_discovery_error_count = 0
+                    RAISERROR(N'Mop-up: no additional stats found with modifications.  All stats are current.', 10, 1) WITH NOWAIT;
             END;
         END;
     END;
@@ -12975,6 +12997,21 @@ OPTION (RECOMPILE);';
             @lazy_lookup_database_for_message, @lazy_lookup_schema_for_message, @lazy_lookup_name_for_message, @lazy_lookup_error_number) WITH NOWAIT;
     END;
 
+    IF @mop_up_discovery_error_count > 0
+    BEGIN
+        SET @warnings = ISNULL(@warnings, N'') + N'MOPUP_DISCOVERY_FAILED: '
+            + CONVERT(nvarchar(10), @mop_up_discovery_error_count) + N' database(s) not scanned, first '
+            + QUOTENAME(ISNULL(@mop_up_discovery_error_database, N'<unknown>'))
+            + N' (error ' + CONVERT(nvarchar(10), @mop_up_discovery_error_number) + N'): '
+            + ISNULL(@mop_up_discovery_error_message, N'unknown error') + N'; ';
+        SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'MOPUP_DISCOVERY_FAILED';
+        RAISERROR(N'ERROR: Mop-up discovery failed for %d database(s); first [%s] (error %d).', 10, 1,
+            @mop_up_discovery_error_count, @mop_up_discovery_error_database,
+            @mop_up_discovery_error_number) WITH NOWAIT;
+        IF @stop_reason IN (N'COMPLETED', N'NATURAL_END', N'PARALLEL_COMPLETE')
+            SET @stop_reason = N'MOPUP_DISCOVERY_FAILED';
+    END;
+
     /* #mvgb/r2d0: TOCTOU_SKIPS must be appended before @summary_xml is built
        so the code appears in the WarningsCodes element.  (Previously placed
        after the INSERT -- that caused the code to be absent from CommandLog.) */
@@ -13021,6 +13058,7 @@ OPTION (RECOMPILE);';
             CASE
                 /* tracking issue: keep the CommandLog footer consistent with the Status column */
                 WHEN @lazy_lookup_error_number IS NOT NULL THEN N'ERROR'
+                WHEN @mop_up_discovery_error_count > 0 THEN N'ERROR'
                 WHEN @silent_noop = 1 THEN N'ERROR'
                 WHEN @stats_failed > 0 THEN N'ERROR'
                 WHEN @queue_claim_lost = 1 THEN N'WARNING'
@@ -13151,6 +13189,7 @@ OPTION (RECOMPILE);';
         */
         Status = CASE
             WHEN @lazy_lookup_error_number IS NOT NULL THEN N'ERROR'
+            WHEN @mop_up_discovery_error_count > 0 THEN N'ERROR'
             /* tracking issue: discovered work but processed none -- never a success */
             WHEN @silent_noop = 1 THEN N'ERROR'
             WHEN @stats_failed > 0 THEN N'ERROR'
@@ -13167,6 +13206,11 @@ OPTION (RECOMPILE);';
                     + CASE WHEN @lazy_lookup_release_rows = 1 THEN N'; claim returned to queue'
                            WHEN @lazy_lookup_release_rows = 0 THEN N'; claim ownership was lost, queue row left unchanged'
                            ELSE N'; claim release failed or its result is unknown: ' + ISNULL(@lazy_lookup_release_error, N'unknown error') END
+            WHEN @mop_up_discovery_error_count > 0
+                THEN N'Mop-up discovery failed for ' + CONVERT(nvarchar(10), @mop_up_discovery_error_count)
+                    + N' database(s); first ' + QUOTENAME(ISNULL(@mop_up_discovery_error_database, N'<unknown>'))
+                    + N' (error ' + CONVERT(nvarchar(10), @mop_up_discovery_error_number) + N'): '
+                    + ISNULL(@mop_up_discovery_error_message, N'unknown error')
             WHEN @silent_noop = 1 AND @peer_queue_held = 1
                 THEN N'SILENT NO-OP: ' + CONVERT(nvarchar(10), @total_stats)
                     + N' stat(s) discovered, 0 processed (' + ISNULL(@stop_reason, N'unknown')
@@ -13234,6 +13278,11 @@ OPTION (RECOMPILE);';
     IF @lazy_lookup_error_number IS NOT NULL AND @return_code = 0
     BEGIN
         SET @return_code = CASE WHEN @lazy_lookup_error_number > 0 THEN @lazy_lookup_error_number ELSE 1 END;
+    END;
+
+    IF @mop_up_discovery_error_count > 0 AND @return_code = 0
+    BEGIN
+        SET @return_code = CASE WHEN @mop_up_discovery_error_number > 0 THEN @mop_up_discovery_error_number ELSE 1 END;
     END;
 
     /*
