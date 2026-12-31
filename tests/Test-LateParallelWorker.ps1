@@ -269,7 +269,7 @@ function Get-WorkerEvidence {
     }
 }
 function Reset-QueueClaims {
-    param([int]$QueueId)
+    param([int]$QueueId,[int]$ExpectedRows=3)
     $r=Invoke-Sql -Db $maintenanceName -Query @"
 UPDATE dbo.QueueStatistic
 SET TableStartTime=NULL,TableEndTime=NULL,SessionID=NULL,RequestID=NULL,RequestStartTime=NULL,
@@ -277,7 +277,7 @@ SET TableStartTime=NULL,TableEndTime=NULL,SessionID=NULL,RequestID=NULL,RequestS
 WHERE QueueID=$QueueId;
 SELECT changed=@@ROWCOUNT;
 "@
-    if($r.ExitCode -or [int]$r.DataSet.Tables[$r.DataSet.Tables.Count-1].Rows[0]['changed'] -ne 3){throw 'Could not reset all queue claims for a worker-state case.'}
+    if($r.ExitCode -or [int]$r.DataSet.Tables[$r.DataSet.Tables.Count-1].Rows[0]['changed'] -ne $ExpectedRows){throw "Could not reset all $ExpectedRows queue claims for a worker-state case."}
 }
 function Set-DeadQueueOwner {
     param([int]$QueueId)
@@ -454,7 +454,7 @@ WHERE r.session_id=$SessionId;
 function Invoke-ExactTableClaimCase {
     param([string]$Database,[string]$UpdatingTable,[bool]$ExpectPreserved)
     $queueId=Start-OrdersOnlyQueue $Database
-    Reset-QueueClaims $queueId
+    Reset-QueueClaims -QueueId $queueId -ExpectedRows 1
     Set-StatsStale $Database
     $blocker=$null;$transaction=$null;$holder=$null;$worker=$null;$workerResult=$null
     $holderSessionId=$null
