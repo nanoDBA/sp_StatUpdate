@@ -390,6 +390,11 @@ WHERE qs.QueueID=$QueueId;
                 $lastAmbiguousRequest="attempt $attempt still matched the claim's exact request"
                 break
             }
+            if($Mode -eq 'Running' -and $holder.Async -and $holder.Async.IsCompleted) {
+                try { $null=$holder.ClaimCommand.EndExecuteNonQuery($holder.Async) }
+                catch { throw "SETUP_FAILURE: running holder batch failed: $($_.Exception.Message.Replace($Password,'***'))" }
+                $holder.Async=$null
+            }
             Start-Sleep -Milliseconds 200
         } while((Get-Date) -lt $deadline)
         if($lastAmbiguousRequest -match "^attempt $attempt ") {
