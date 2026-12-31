@@ -357,7 +357,9 @@ EXEC dbo.sp_StatUpdate
 
 ### Warning Values
 
-`LOW_UPTIME`, `BACKUP_RUNNING`, `AZURE_SQL`, `AZURE_MI`, `RESOURCE_GOVERNOR`, `AG_REDO_ELEVATED`, `TEMPDB_LOW`, `RLS_DETECTED`, `COLUMNSTORE_CONTEXT`, `QS_FORCED_PLANS`, `LOG_SPACE_HIGH`, `WIDE_STATS`, `FILTER_MISMATCH`, `QUEUE_LOOKUP_FAILED`
+`LOW_UPTIME`, `BACKUP_RUNNING`, `AZURE_SQL`, `AZURE_MI`, `RESOURCE_GOVERNOR`, `AG_REDO_ELEVATED`, `TEMPDB_LOW`, `RLS_DETECTED`, `COLUMNSTORE_CONTEXT`, `QS_FORCED_PLANS`, `LOG_SPACE_HIGH`, `WIDE_STATS`, `FILTER_MISMATCH`, `QUEUE_LOOKUP_FAILED`, `QUEUE_CLAIM_LOST`, `QUEUE_COMPLETED_BY_PEER`
+
+`QUEUE_CLAIM_LOST` means a worker no longer owns a table claim; it leaves the changed queue row untouched and continues with other work. If peer workers finish a queue with failed or skipped statistics, an idle worker reports `WARNING` with `QUEUE_COMPLETED_BY_PEER` and the affected count instead of clean success.
 
 </details>
 
@@ -929,11 +931,12 @@ EXEC dbo.sp_StatUpdate
 
 ## Version History 📜
 
-**Current version:** `3.12.8.2026.12.31` (proc) &nbsp;·&nbsp; `2026.11.12.2` (diag)
+**Current version:** `3.12.9.2026.12.31` (proc) &nbsp;·&nbsp; `2026.11.12.2` (diag)
 
 <details>
 <summary><strong>📜 Show full changelog (60+ releases)</strong></summary>
 
+- **3.12.9.2026.12.31** - Parallel queue writes now verify the claim identity before a heartbeat or completion update; a lost claim leaves the successor's row unchanged and is reported as `QUEUE_CLAIM_LOST`. When peers finish a queue with failed or skipped statistics, an idle worker reports `WARNING` and the count with `QUEUE_COMPLETED_BY_PEER` instead of clean success. Clean peer completion is unchanged.
 - **3.12.8.2026.12.31** - Preview runs ignore `@StatsInParallel`: they use their own discovery results and do not create, join, or change the shared queue. Claim identity values are cleared with each claim reset, and lookup-failure messages remain intact if a claimed name is NULL.
 - **3.12.7.2026.12.30** - A parallel worker now reports a lazy table-lookup failure as `ERROR` with `QUEUE_LOOKUP_FAILED`, returns its claim only when the claim still matches the worker's original identity, and leaves the statistics attempt counters unchanged. The queue remains available for a later worker to retry.
 - **3.12.6.2026.12.29** - A worker joining an unfinished parallel queue no longer replaces it from an empty discovery list. It preserves queued work, updates stale statistics during recovery or returns a non-success status, and closes verified-complete rows without claiming leadership. A 4 ms tolerance accounts for SQL Server login-time rounding when checking live queue claims.

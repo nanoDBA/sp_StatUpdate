@@ -36,11 +36,15 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    3.12.8.2026.12.31 (Major.Minor.Patch.YYYY.MM.DD)
+Version:    3.12.9.2026.12.31 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
 
-History:    3.12.8.2026.12.31 - Preview runs ignore parallel mode and leave
+History:    3.12.9.2026.12.31 - Parallel workers now verify claim identity
+                            before queue writes. Lost claims are reported and
+                            left untouched; failed peer updates are no longer
+                            credited as clean queue completion.
+            3.12.8.2026.12.31 - Preview runs ignore parallel mode and leave
                             the shared queue untouched. Clear the newer claim
                             identity values at each claim reset, and preserve
                             lookup-failure text when a claimed name is NULL.
@@ -1166,7 +1170,7 @@ BEGIN
     SET CONCAT_NULL_YIELDS_NULL ON;
 
     DECLARE
-        @procedure_version varchar(20) = '3.12.8.2026.12.31',
+        @procedure_version varchar(20) = '3.12.9.2026.12.31',
         @procedure_version_date datetime = '20261231',
         @procedure_name sysname = OBJECT_NAME(@@PROCID),
         @procedure_schema sysname = OBJECT_SCHEMA_NAME(@@PROCID);
@@ -1303,7 +1307,7 @@ BEGIN
             (N'CONTEXT_INFO',  N'@JobName=NMyJobName sets CONTEXT_INFO on entry, restored on exit.  Visible in XE sessions, dm_exec_requests, and any session-level monitoring.'),
             (N'COLUMNSTORE',   N'@SkipTablesWithNCCI=Y (default) skips tables with nonclustered columnstore (plan stability).  @SkipTablesWithCCI=N (default) updates CCI tables.'),
             (N'WARNINGS',      N'@WarningsCodesOut returns pipe-delimited codes for programmatic parsing.  @WarningsOut is human-readable.  Same codes appear in END row Summary/WarningsCodes element.  Policy: codes may be added in any release, never renamed/removed without a major version bump.  Current tokens: AG_SECONDARY_SERVER|ELASTIC_POOL|RCSI_VERSION_STORE|DEAD_WORKER_TIMEOUT_NULL_COERCED|EMPTY_STRING_PARAM|AZURE_SQL_DB|AZURE_SQL_MI|AZURE_SQL_EDGE|CASE_SENSITIVE_COLLATION|LOW_UPTIME|BACKUP_RUNNING|PEAK_HOURS|UNMATCHED_NAMES|CONTAINER_MEMORY|DB_SKIPPED|RLS_DETECTED|RLS_CHECK_FAILED|WIDESTAT_CHECK_FAILED|FILTER_MISMATCH|FILTER_CHECK_FAILED|COLUMNSTORE_TABLES|COLUMNSTORE_CHECK_FAILED|COMPRESSED_CHECK_FAILED|COMPUTEDCOL_CHECK_FAILED|CDC_TABLES|REPLICATION_MAJORITY|PARALLEL_ORPHAN_BACKLOG|STALE_QUEUE_SWEEP|BACKUP_STARTED_MID_RUN|LOG_SPACE_HIGH|PERSIST_SAMPLE_INADEQUATE|IO_CORRUPTION|STOPBYTIME_OVERSHOOT|QS_FORCED_PLANS|TOCTOU_SKIPS|CONSECUTIVE_FAILURES_ELEVATED|SILENT_NOOP|QUEUE_ALREADY_SATISFIED|QUEUE_COMPLETED_BY_PEER|QUEUE_HELD_BY_PEERS|QUEUE_LOOKUP_FAILED|QUEUE_CLAIM_LOST'),
-            (N'PARALLEL',      N'@StatsInParallel=Y. Requires dbo.Queue + dbo.QueueStatistic (auto-created). Run same EXEC from multiple Agent steps. @Execute=N ignores parallel mode and previews from this run''s discovery without touching the queue. AG-secondary guard and orphan-row sweep run at startup. A lazy table-lookup error returns this worker''s still-owned claim to the queue, stops this worker with ERROR/QUEUE_LOOKUP_FAILED, and does not count a statistics attempt.'),
+            (N'PARALLEL',      N'@StatsInParallel=Y. Requires dbo.Queue + dbo.QueueStatistic (auto-created). Run same EXEC from multiple Agent steps. @Execute=N ignores parallel mode and previews from this run''s discovery without touching the queue. AG-secondary guard and orphan-row sweep run at startup. A lazy table-lookup error returns this worker''s still-owned claim to the queue, stops this worker with ERROR/QUEUE_LOOKUP_FAILED, and does not count a statistics attempt. If a claim changes, QUEUE_CLAIM_LOST reports that the worker left the changed row untouched and continued with other work. If peers completed rows with failed or skipped statistics, the idle worker reports WARNING/QUEUE_COMPLETED_BY_PEER and the count; clean peer completion remains SUCCESS.'),
             (N'PARALLEL COUNTS', N'In parallel mode, StatsFound is this worker''s qualifying-candidate count at discovery; workers can see the same stats, so it is not a group total. StatsProcessed, StatsSucceeded, and StatsFailed count this worker''s attempts. At run end, a discovering worker counts its own unprocessed stats on unfinished tables not held by an exact active peer request. A queue joiner counts the StatsCount sum for unfinished tables not held by an exact active peer request. Unclaimed and abandoned work remains; peer-held work does not. StatsRemaining can differ from StatsFound minus StatsProcessed because of peer-held work, and these counters are not additive across workers.'),
             (N'QUERY STORE',   N'@QueryStore=CPU/DURATION/READS/etc. to prioritize stats on high-workload tables.  WAITS filters to Buffer Latch, Buffer IO, Memory, Other Disk IO -- wait classes statistics quality can influence.  WAIT_CPU: CPU-scheduler waits (SOS_SCHEDULER_YIELD) -- wait-bound queries the runtime metrics miss.  OFF to disable.  NOTE: these metrics PRESELECT which stats to update BEFORE the run; they are not proof of a spill in the UPDATE STATISTICS statement itself -- see SPILL PROOF.'),
             (N'SPILL PROOF',   N'Query Store TEMPDB_SPILLS/WAITS/WAIT_CPU rank candidates BEFORE the run; they are NOT evidence about the generated UPDATE STATISTICS statements.  For truthful proof of a sort spill in the stats-update command, run sp_StatUpdate_XE_Session.sql: its sort_warning event is the proof surface (hash_warning is secondary context), correlatable to the CommandLog UPDATE_STATISTICS row by time + statement (gh-552).'),
@@ -12285,21 +12289,38 @@ OPTION (RECOMPILE);';
     variable-only gate: SQL Server compiles the full IF condition when reached,
     so AND does not protect serial runs from a missing optional table.
     */
-    DECLARE @peer_queue_completed bit = 0;
+    DECLARE @peer_queue_completed bit = 0,
+            @peer_unsuccessful_stats integer = 0;
     IF  @StatsInParallel = N'Y'
     AND @Execute = N'Y'
-    AND @skip_discovery = 0
     AND @queue_id IS NOT NULL
     AND @lazy_lookup_error_number IS NULL
     AND @total_stats > 0
     AND @stats_processed = 0
     BEGIN
-        IF EXISTS
+        IF NOT EXISTS (SELECT 1 FROM @unfinished_queue)
+        BEGIN
+            SELECT @peer_unsuccessful_stats = ISNULL(SUM(ISNULL(qs.StatsFailed, 0) + ISNULL(qs.StatsSkipped, 0)), 0)
+            FROM dbo.QueueStatistic AS qs
+            WHERE qs.QueueID = @queue_id
+            AND   qs.TableEndTime IS NOT NULL
+            AND   (qs.SessionID IS NULL
+                   OR qs.SessionID <> @@SPID
+                   OR qs.TableStartTime IS NULL
+                   OR qs.TableStartTime < @start_time);
+        END;
+
+        IF @skip_discovery = 0
+        AND EXISTS
             (
                 SELECT 1
                 FROM dbo.QueueStatistic AS qs
                 WHERE qs.QueueID = @queue_id
                 AND   qs.TableEndTime > @start_time
+                AND   (qs.SessionID IS NULL
+                       OR qs.SessionID <> @@SPID
+                       OR qs.TableStartTime IS NULL
+                       OR qs.TableStartTime < @start_time)
             )
         AND NOT EXISTS
             (
@@ -12308,6 +12329,14 @@ OPTION (RECOMPILE);';
                 WHERE qs.QueueID = @queue_id
                 AND   qs.TableEndTime IS NULL
             )
+        BEGIN
+            SET @peer_queue_completed = 1;
+            SET @remaining_stats = 0;
+        END;
+
+        IF @skip_discovery = 1
+        AND @peer_unsuccessful_stats > 0
+        AND NOT EXISTS (SELECT 1 FROM @unfinished_queue)
         BEGIN
             SET @peer_queue_completed = 1;
             SET @remaining_stats = 0;
@@ -12449,10 +12478,20 @@ OPTION (RECOMPILE);';
     */
     IF @peer_queue_completed = 1
     BEGIN
-        SET @WarningsOut = ISNULL(@WarningsOut, N'') +
-            N'QUEUE_COMPLETED_BY_PEER: another parallel worker completed this queue during this run; ';
-        SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'QUEUE_COMPLETED_BY_PEER';
-        RAISERROR(N'Queue completed by another parallel worker; no statistics needed updating.', 10, 1) WITH NOWAIT;
+        IF @peer_unsuccessful_stats > 0
+        BEGIN
+            SET @warnings = ISNULL(@warnings, N'') + N'QUEUE_COMPLETED_BY_PEER: another parallel worker completed the queue with '
+                + CONVERT(nvarchar(20), @peer_unsuccessful_stats) + N' failed or skipped statistic(s); ';
+            RAISERROR(N'Queue completed by parallel workers; %d statistic(s) failed or were skipped.', 10, 1, @peer_unsuccessful_stats) WITH NOWAIT;
+        END
+        ELSE
+        BEGIN
+            SET @WarningsOut = ISNULL(@WarningsOut, N'') +
+                N'QUEUE_COMPLETED_BY_PEER: another parallel worker completed this queue during this run; ';
+            RAISERROR(N'Queue completed by another parallel worker; no statistics needed updating.', 10, 1) WITH NOWAIT;
+        END;
+        IF CHARINDEX(N'QUEUE_COMPLETED_BY_PEER', ISNULL(@WarningsCodesOut, N'')) = 0
+            SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'QUEUE_COMPLETED_BY_PEER';
     END;
 
     IF @peer_queue_held = 1
@@ -12984,6 +13023,8 @@ OPTION (RECOMPILE);';
                 WHEN @lazy_lookup_error_number IS NOT NULL THEN N'ERROR'
                 WHEN @silent_noop = 1 THEN N'ERROR'
                 WHEN @stats_failed > 0 THEN N'ERROR'
+                WHEN @queue_claim_lost = 1 THEN N'WARNING'
+                WHEN @peer_unsuccessful_stats > 0 THEN N'WARNING'
                 WHEN @remaining_stats > 0 THEN N'WARNING'
                 ELSE N'OK'
             END;
@@ -13114,6 +13155,7 @@ OPTION (RECOMPILE);';
             WHEN @silent_noop = 1 THEN N'ERROR'
             WHEN @stats_failed > 0 THEN N'ERROR'
             WHEN @queue_claim_lost = 1 THEN N'WARNING'
+            WHEN @peer_unsuccessful_stats > 0 THEN N'WARNING'
             WHEN @remaining_stats > 0 THEN N'WARNING'
             WHEN @stats_skipped > 0 AND @Execute = N'Y' THEN N'WARNING'
             ELSE N'SUCCESS'
@@ -13134,15 +13176,17 @@ OPTION (RECOMPILE);';
             WHEN @silent_noop = 1
                 THEN N'SILENT NO-OP: ' + CONVERT(nvarchar(10), @total_stats)
                     + N' stat(s) discovered, 0 processed (' + ISNULL(@stop_reason, N'unknown') + N')'
-            WHEN @queue_claim_lost = 1
-                THEN N'Queue claim ownership was lost for one or more tables; see warnings.'
-            WHEN @peer_queue_completed = 1
-                THEN N'Another parallel worker completed the queue; no statistics needed updating'
             WHEN @stats_failed > 0 AND @remaining_stats > 0
                 THEN N'Failed: ' + CONVERT(nvarchar(10), @stats_failed) + N' stat(s), '
                     + CONVERT(nvarchar(10), @remaining_stats) + N' remaining (' + ISNULL(@stop_reason, N'unknown') + N')'
             WHEN @stats_failed > 0
                 THEN N'Failed: ' + CONVERT(nvarchar(10), @stats_failed) + N' stat(s)'
+            WHEN @queue_claim_lost = 1
+                THEN N'Queue claim ownership was lost for one or more tables; see warnings.'
+            WHEN @peer_queue_completed = 1 AND @peer_unsuccessful_stats > 0
+                THEN N'Parallel workers completed the queue with ' + CONVERT(nvarchar(20), @peer_unsuccessful_stats) + N' failed or skipped statistic(s); see warnings.'
+            WHEN @peer_queue_completed = 1
+                THEN N'Another parallel worker completed the queue; no statistics needed updating'
             WHEN @peer_queue_held = 1 AND @stats_processed = 0 AND @remaining_stats = 0
                 THEN N'Other parallel workers hold all remaining tables; this worker updated nothing'
             WHEN @peer_queue_held = 1 AND @remaining_stats = 0

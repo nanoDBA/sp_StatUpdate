@@ -61,13 +61,14 @@ function Remove-MaintenanceDatabase {
     if($r.ExitCode){throw "Could not remove isolated maintenance database: $($r.Error)"}
 }
 function Invoke-Worker {
-    param([string]$Database, [int]$TimeLimit = -1, [int]$BatchLimit = 0, [string]$Preset = 'DEFAULT', [string]$Tables = '', [switch]$KeepConnection, [ValidateSet('Y','N')][string]$Parallel = 'Y', [ValidateSet('Y','N')][string]$Execute = 'Y', [ValidateSet('Y','N')][string]$FailFast = 'N', [string]$MopUpPass = '')
+    param([string]$Database, [int]$TimeLimit = -1, [int]$BatchLimit = 0, [string]$Preset = 'DEFAULT', [string]$Tables = '', [switch]$KeepConnection, [switch]$FireInfoMessageOnUserErrors, [ValidateSet('Y','N')][string]$Parallel = 'Y', [ValidateSet('Y','N')][string]$Execute = 'Y', [ValidateSet('Y','N')][string]$FailFast = 'N', [string]$MopUpPass = '')
     $cs = "Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
     $connection = [System.Data.SqlClient.SqlConnection]::new($cs); $command = $null; $reader = $null
     $messages=[System.Collections.Generic.List[string]]::new()
     $handler=[System.Data.SqlClient.SqlInfoMessageEventHandler]{param($sender,$eventArgs) foreach($err in $eventArgs.Errors){[void]$messages.Add([string]$err.Message)}}
     $connection.add_InfoMessage($handler)
     try {
+        $connection.FireInfoMessageEventOnUserErrors = [bool]$FireInfoMessageOnUserErrors
         $connection.Open(); $command = $connection.CreateCommand(); $command.CommandTimeout = 300
         $timeArgument = if ($TimeLimit -lt 0) { 'NULL' } else { [string]$TimeLimit }
         $batchArgument = if ($BatchLimit -gt 0) { [string]$BatchLimit } else { 'NULL' }
@@ -199,6 +200,12 @@ WHERE p.modification_counter >= 500 AND (
 function Get-Mark {
     $r=Invoke-Sql -Db $maintenanceName -Query 'SELECT max_id=ISNULL(MAX(ID),0) FROM dbo.CommandLog;'
     if ($r.ExitCode) { throw "Could not mark CommandLog: $($r.Error)" }; return [long]$r.DataSet.Tables[0].Rows[0]['max_id']
+}
+function Get-EndJsonStatus {
+    param([long]$AfterId)
+    $r=Invoke-Sql -Db $maintenanceName -Query "SELECT json_summary=ExtendedInfo.value('(/Summary/JsonSummary/text())[1]','nvarchar(500)') FROM dbo.CommandLog WHERE ID>$AfterId AND CommandType=N'SP_STATUPDATE_END' ORDER BY ID;"
+    if($r.ExitCode -or $r.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not read the run JSON summary.'}
+    return [string](ConvertFrom-Json ([string]$r.DataSet.Tables[0].Rows[0]['json_summary'])).status
 }
 function Get-RemainingCommandLog {
     param([long]$AfterId)
@@ -1159,6 +1166,7 @@ END;
             while(-not $claimWorker.Async.IsCompleted -and (Get-Date) -lt $deadline){Start-Sleep -Milliseconds 100}
             if(-not $claimWorker.Async.IsCompleted){throw "The $claimMode queue-claim worker did not finish after releasing the barrier."}
             $claimResult=Complete-WorkerAsync $claimWorker;$claimWorker=$null
+            $claimJsonStatus=Get-EndJsonStatus $claimMark
             $claimCounts=Get-Counts $databaseName $claimMark
             $claimUpdates=[int](($claimCounts|Measure-Object -Property update_count -Sum).Sum)
             $claimRowResult=Invoke-Sql -Db $maintenanceName -Query "SELECT TableStartTime,SessionID,RequestID,RequestStartTime,ClaimLoginTime,LastStatCompletedAt,TableEndTime,StatsUpdated,StatsFailed,StatsSkipped FROM dbo.QueueStatistic WHERE QueueID=$queueId AND ObjectName=N'Orders';"
@@ -1166,12 +1174,12 @@ END;
             $claimRow=Get-QueueClaimSnapshot $claimRowResult.DataSet.Tables[0].Rows[0]
             if($claimMode -eq 'successor') {
                 $claimRowPreserved=$claimRow.TableStartTime -eq ([datetime]::Parse($sentinelStart).ToString('O')) -and $claimRow.SessionID -eq [string]$successorSession -and $claimRow.RequestID -eq '<NULL>' -and $claimRow.RequestStartTime -eq '<NULL>' -and $claimRow.ClaimLoginTime -eq ([datetime]::Parse($successorLogin).ToString('O')) -and $claimRow.LastStatCompletedAt -eq ([datetime]::Parse($sentinelCompleted).ToString('O')) -and $claimRow.TableEndTime -eq '<NULL>' -and $claimRow.StatsUpdated -eq '7' -and $claimRow.StatsFailed -eq '8' -and $claimRow.StatsSkipped -eq '9'
-                $claimOk=$claimRowPreserved -and [string]$claimResult.Summary.Status -eq 'WARNING' -and $claimResult.ReturnCode -eq 0 -and [string]$claimResult.Summary.WarningsCodes -match '(^|\|)QUEUE_CLAIM_LOST($|\|)' -and $claimUpdates -eq 12 -and @($claimCounts|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0
+                $claimOk=$claimRowPreserved -and [string]$claimResult.Summary.Status -eq 'WARNING' -and $claimJsonStatus -eq 'WARNING' -and $claimResult.ReturnCode -eq 0 -and [string]$claimResult.Summary.WarningsCodes -match '(^|\|)QUEUE_CLAIM_LOST($|\|)' -and $claimUpdates -eq 12 -and @($claimCounts|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0
             } else {
-                $claimOk=[string]$claimResult.Summary.Status -eq 'WARNING' -and $claimResult.ReturnCode -eq 0 -and [string]$claimResult.Summary.WarningsCodes -match '(^|\|)QUEUE_CLAIM_LOST($|\|)' -and $claimUpdates -eq 12 -and @($claimCounts|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0 -and [int]$claimResult.Summary.StatsRemaining -eq 0 -and [string]$claimResult.Summary.Warnings -notmatch 'SILENT_NOOP'
+                $claimOk=[string]$claimResult.Summary.Status -eq 'WARNING' -and $claimJsonStatus -eq 'WARNING' -and $claimResult.ReturnCode -eq 0 -and [string]$claimResult.Summary.WarningsCodes -match '(^|\|)QUEUE_CLAIM_LOST($|\|)' -and $claimUpdates -eq 12 -and @($claimCounts|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0 -and [int]$claimResult.Summary.StatsRemaining -eq 0 -and [string]$claimResult.Summary.Warnings -notmatch 'SILENT_NOOP'
                 $claimRowPreserved=$null
             }
-            Add-Result $claimLossName $(if($claimOk){'PASS'}else{'FAIL'}) (@{mode=$claimMode;status=$claimResult.Summary.Status;return_code=$claimResult.ReturnCode;warnings_codes=$claimResult.Summary.WarningsCodes;stats_processed=$claimResult.Summary.StatsProcessed;stats_succeeded=$claimResult.Summary.StatsSucceeded;stats_remaining=$claimResult.Summary.StatsRemaining;updates=$claimUpdates;all_updates_once=@($claimCounts|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0;staged_row=$stagedClaim;row_preserved=$claimRowPreserved;row=$claimRow}|ConvertTo-Json -Compress)
+            Add-Result $claimLossName $(if($claimOk){'PASS'}else{'FAIL'}) (@{mode=$claimMode;status=$claimResult.Summary.Status;json_status=$claimJsonStatus;return_code=$claimResult.ReturnCode;warnings_codes=$claimResult.Summary.WarningsCodes;stats_processed=$claimResult.Summary.StatsProcessed;stats_succeeded=$claimResult.Summary.StatsSucceeded;stats_remaining=$claimResult.Summary.StatsRemaining;updates=$claimUpdates;all_updates_once=@($claimCounts|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0;staged_row=$stagedClaim;row_preserved=$claimRowPreserved;row=$claimRow}|ConvertTo-Json -Compress)
         } catch {
             Add-Result $claimLossName 'FAIL' $_.Exception.Message.Replace($Password,'***')
         } finally {
@@ -1184,6 +1192,110 @@ END;
         }
     }
 
+    $failedPeerName='Parallel peer failures are reported instead of credited as clean completion'
+    $failedPeerMaintenanceOriginal=$maintenanceName;$failedPeerMaintenanceName='ParallelPeerFailures_'+[guid]::NewGuid().ToString('N').Substring(0,8);$failedPeerMaintenanceCreated=$false;$joinerOwner=$null
+    try {
+        New-MaintenanceDatabase $failedPeerMaintenanceName;$failedPeerMaintenanceCreated=$true;$maintenanceName=$failedPeerMaintenanceName
+        Set-StatsStale $databaseName
+        $seed=Invoke-Worker $databaseName
+        if([string]$seed.Summary.Status -ne 'SUCCESS' -or $seed.ReturnCode -ne 0){throw 'Could not seed the failed-peer queue.'}
+        $q=Invoke-Sql -Db $maintenanceName -Query "SELECT TOP(1) QueueID FROM dbo.Queue WHERE Parameters LIKE N'%$databaseName%' ORDER BY QueueID DESC;"
+        if($q.ExitCode -or $q.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not identify the failed-peer queue.'}
+        $failedPeerQueueId=[int]$q.DataSet.Tables[0].Rows[0]['QueueID']
+        $joinerOwner=Invoke-Worker $databaseName -KeepConnection
+        if([string]$joinerOwner.Summary.Status -ne 'SUCCESS' -or $joinerOwner.ReturnCode -ne 0){throw 'Could not establish a live queue owner for the failed-peer joiner case.'}
+        Set-StatsStale $databaseName
+        $r=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET TableEndTime=DATEADD(HOUR,1,SYSDATETIME()),StatsUpdated=0,StatsFailed=StatsCount,StatsSkipped=0 WHERE QueueID=$failedPeerQueueId; SELECT changed=@@ROWCOUNT;"
+        if($r.ExitCode -or [int]$r.DataSet.Tables[$r.DataSet.Tables.Count-1].Rows[0]['changed'] -ne 3){throw 'Could not stage completed rows with failed peer statistics.'}
+        $failedPeerMark=Get-Mark
+        $failedPeer=Invoke-Worker $databaseName
+        $failedPeerJsonStatus=Get-EndJsonStatus $failedPeerMark
+        $failedPeerCounts=Get-Counts $databaseName $failedPeerMark
+        $failedPeerUpdates=[int](($failedPeerCounts|Measure-Object -Property update_count -Sum).Sum)
+        $failedPeerText=[string]$failedPeer.Summary.Warnings
+        $joinedExistingQueue=@($failedPeer.Messages|Where-Object{$_ -match 'Joined existing queue'}).Count -gt 0
+        $failedPeerOk=$joinedExistingQueue -and $failedPeerUpdates -eq 0 -and [string]$failedPeer.Summary.Status -eq 'WARNING' -and $failedPeerJsonStatus -eq 'WARNING' -and $failedPeer.ReturnCode -eq 0 -and [string]$failedPeer.Summary.WarningsCodes -match '(^|\|)QUEUE_COMPLETED_BY_PEER($|\|)' -and $failedPeerText -match '12' -and $failedPeerText -match 'QUEUE_COMPLETED_BY_PEER' -and [string]$failedPeer.Summary.WarningsCodes -notmatch 'QUEUE_ALREADY_SATISFIED'
+        Add-Result $failedPeerName $(if($failedPeerOk){'PASS'}else{'FAIL'}) (@{joined_existing_queue=$joinedExistingQueue;status=$failedPeer.Summary.Status;json_status=$failedPeerJsonStatus;return_code=$failedPeer.ReturnCode;warnings_codes=$failedPeer.Summary.WarningsCodes;warnings=$failedPeerText;updates=$failedPeerUpdates;stale_statistics=12;ok=$failedPeerOk}|ConvertTo-Json -Compress)
+    } catch {
+        Add-Result $failedPeerName 'FAIL' $_.Exception.Message.Replace($Password,'***')
+    } finally {
+        if($joinerOwner -and $joinerOwner.Connection){$joinerOwner.Connection.Dispose()}
+        $maintenanceName=$failedPeerMaintenanceOriginal
+        if($failedPeerMaintenanceCreated){Remove-MaintenanceDatabase $failedPeerMaintenanceName}
+    }
+
+    $combinedName='Failed statistic remains ERROR when the queue claim is lost'
+    $combinedMaintenanceOriginal=$maintenanceName;$combinedMaintenanceName='ClaimFailureCombined_'+[guid]::NewGuid().ToString('N').Substring(0,8);$combinedMaintenanceCreated=$false
+    $combinedDatabaseTrigger='trg_LateParallelWorkerCombinedFailure_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+    $combinedLogTrigger='dbo.trg_LateParallelWorkerCombinedClaim_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+    $combinedDatabaseTriggerCreated=$false;$combinedLogTriggerCreated=$false;$combinedSuccessorConnection=$null
+    try {
+        New-MaintenanceDatabase $combinedMaintenanceName;$combinedMaintenanceCreated=$true;$maintenanceName=$combinedMaintenanceName
+        Set-StatsStale $databaseName
+        $combinedSeed=Invoke-Worker $databaseName
+        if([string]$combinedSeed.Summary.Status -ne 'SUCCESS' -or $combinedSeed.ReturnCode -ne 0){throw 'Could not seed the combined claim-loss queue.'}
+        $combinedQueueResult=Invoke-Sql -Db $maintenanceName -Query "SELECT TOP(1) QueueID FROM dbo.Queue WHERE Parameters LIKE N'%$databaseName%' ORDER BY QueueID DESC;"
+        if($combinedQueueResult.ExitCode -or $combinedQueueResult.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not identify the combined claim-loss queue.'}
+        $combinedQueueId=[int]$combinedQueueResult.DataSet.Tables[0].Rows[0]['QueueID']
+        Reset-QueueClaims $combinedQueueId
+        Set-StatsStale $databaseName
+
+        $combinedConnectionString="Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
+        $combinedSuccessorConnection=[System.Data.SqlClient.SqlConnection]::new($combinedConnectionString);$combinedSuccessorConnection.Open()
+        $combinedIdentityCommand=$combinedSuccessorConnection.CreateCommand()
+        $combinedIdentityCommand.CommandText='SELECT successor_session=@@SPID,successor_login=CONVERT(varchar(23),login_time,121) FROM sys.dm_exec_sessions WHERE session_id=@@SPID;'
+        $combinedIdentityReader=$combinedIdentityCommand.ExecuteReader()
+        try { if(-not $combinedIdentityReader.Read()){throw 'Could not read the combined successor session identity.'};$combinedSuccessorSession=[int]$combinedIdentityReader['successor_session'];$combinedSuccessorLogin=[string]$combinedIdentityReader['successor_login'] } finally { $combinedIdentityReader.Dispose();$combinedIdentityCommand.Dispose() }
+        $combinedSentinelStart='2098-02-03T04:05:06.1234567';$combinedSentinelCompleted='2098-02-03T04:05:07'
+        $combinedDatabaseTriggerSql=@"
+CREATE TRIGGER [$combinedDatabaseTrigger] ON DATABASE FOR UPDATE_STATISTICS
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @command nvarchar(max)=EVENTDATA().value('(/EVENT_INSTANCE/TSQLCommand/CommandText)[1]','nvarchar(max)');
+    IF CHARINDEX(N'[st_Orders_e]',@command)>0
+        THROW 51100,'Injected one-stat failure for the claim-loss regression.',1;
+END;
+"@
+        $r=Invoke-Sql -Db $databaseName -Query $combinedDatabaseTriggerSql
+        if($r.ExitCode){throw 'Could not create the combined one-stat failure trigger.'};$combinedDatabaseTriggerCreated=$true
+        $combinedLogTriggerSql=@"
+CREATE TRIGGER $combinedLogTrigger ON dbo.CommandLog AFTER UPDATE AS
+BEGIN
+    SET NOCOUNT ON;
+    IF EXISTS (SELECT 1 FROM inserted WHERE CommandType=N'UPDATE_STATISTICS' AND ErrorNumber=51100 AND DatabaseName=N'$databaseName' AND ObjectName=N'Orders' AND StatisticsName=N'st_Orders_e')
+        UPDATE qs
+        SET TableStartTime=CONVERT(datetime2(7),'$combinedSentinelStart'),SessionID=$combinedSuccessorSession,
+            RequestID=NULL,RequestStartTime=NULL,ClaimLoginTime=CONVERT(datetime,'$combinedSuccessorLogin',121),
+            LastStatCompletedAt=CONVERT(datetime2(7),'$combinedSentinelCompleted'),TableEndTime=NULL,
+            StatsUpdated=7,StatsFailed=8,StatsSkipped=9
+        FROM dbo.QueueStatistic AS qs
+        WHERE qs.QueueID=$combinedQueueId AND qs.ObjectName=N'Orders';
+END;
+"@
+        $r=Invoke-Sql -Db $maintenanceName -Query $combinedLogTriggerSql
+        if($r.ExitCode){throw 'Could not create the combined failed-log claim mutation trigger.'};$combinedLogTriggerCreated=$true
+
+        $combinedMark=Get-Mark
+        $combinedResult=Invoke-Worker $databaseName -FireInfoMessageOnUserErrors
+        $combinedJsonStatus=Get-EndJsonStatus $combinedMark
+        $combinedErrorResult=Invoke-Sql -Db $maintenanceName -Query "SELECT error_number=ErrorNumber FROM dbo.CommandLog WHERE ID>$combinedMark AND CommandType=N'UPDATE_STATISTICS' AND StatisticsName=N'st_Orders_e' AND ErrorNumber=51100;"
+        $combinedRowResult=Invoke-Sql -Db $maintenanceName -Query "SELECT TableStartTime,SessionID,RequestID,RequestStartTime,ClaimLoginTime,LastStatCompletedAt,TableEndTime,StatsUpdated,StatsFailed,StatsSkipped FROM dbo.QueueStatistic WHERE QueueID=$combinedQueueId AND ObjectName=N'Orders';"
+        if($combinedErrorResult.ExitCode -or $combinedRowResult.ExitCode -or $combinedRowResult.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not read the combined claim-loss evidence.'}
+        $combinedErrorCount=$combinedErrorResult.DataSet.Tables[0].Rows.Count
+        $combinedRow=Get-QueueClaimSnapshot $combinedRowResult.DataSet.Tables[0].Rows[0]
+        $combinedRowPreserved=$combinedRow.TableStartTime -eq ([datetime]::Parse($combinedSentinelStart).ToString('O')) -and $combinedRow.SessionID -eq [string]$combinedSuccessorSession -and $combinedRow.RequestID -eq '<NULL>' -and $combinedRow.RequestStartTime -eq '<NULL>' -and $combinedRow.ClaimLoginTime -eq ([datetime]::Parse($combinedSuccessorLogin).ToString('O')) -and $combinedRow.LastStatCompletedAt -eq ([datetime]::Parse($combinedSentinelCompleted).ToString('O')) -and $combinedRow.TableEndTime -eq '<NULL>' -and $combinedRow.StatsUpdated -eq '7' -and $combinedRow.StatsFailed -eq '8' -and $combinedRow.StatsSkipped -eq '9'
+        $combinedOk=$combinedErrorCount -eq 1 -and [string]$combinedResult.Summary.Status -eq 'ERROR' -and $combinedJsonStatus -eq 'ERROR' -and [int]$combinedResult.Summary.StatsFailed -eq 1 -and [string]$combinedResult.Summary.StatusMessage -match 'Failed: 1 stat\(s\)' -and [string]$combinedResult.Summary.WarningsCodes -match '(^|\|)QUEUE_CLAIM_LOST($|\|)' -and $combinedRowPreserved
+        Add-Result $combinedName $(if($combinedOk){'PASS'}else{'FAIL'}) (@{status=$combinedResult.Summary.Status;json_status=$combinedJsonStatus;return_code=$combinedResult.ReturnCode;stats_failed=$combinedResult.Summary.StatsFailed;status_message=$combinedResult.Summary.StatusMessage;warnings_codes=$combinedResult.Summary.WarningsCodes;failed_log_rows=$combinedErrorCount;successor_row_preserved=$combinedRowPreserved;row=$combinedRow}|ConvertTo-Json -Compress)
+    } catch {
+        Add-Result $combinedName 'FAIL' $_.Exception.Message.Replace($Password,'***')
+    } finally {
+        if($combinedLogTriggerCreated){$r=Invoke-Sql -Db $maintenanceName -Query "DROP TRIGGER IF EXISTS $combinedLogTrigger;";if($r.ExitCode){throw 'Could not remove the combined failed-log claim mutation trigger.'}}
+        if($combinedDatabaseTriggerCreated){$r=Invoke-Sql -Db $databaseName -Query "DROP TRIGGER [$combinedDatabaseTrigger] ON DATABASE;";if($r.ExitCode){throw 'Could not remove the combined one-stat failure trigger.'}}
+        if($combinedSuccessorConnection){$combinedSuccessorConnection.Dispose()}
+        $maintenanceName=$combinedMaintenanceOriginal
+        if($combinedMaintenanceCreated){Remove-MaintenanceDatabase $combinedMaintenanceName}
+    }
 } catch { $result='FAIL'; $detail=$_.Exception.Message.Replace($Password,'***') }
 finally {
     if($failedLookupConnection){$failedLookupConnection.Dispose()}
@@ -1313,6 +1425,6 @@ if($ResultsPath){
     $isAlive=$alive.ExitCode -eq 0;$build=if($isAlive){[string]$alive.DataSet.Tables[0].Rows[0]['ProductVersion']}else{'unavailable'}
     $checks=@($results|ForEach-Object{$c=[ordered]@{check=$_.Test;result=$_.Result;duration_ms=[long]$_.DurationMs};if($_.Result -ne 'PASS'){$c.reason=[string]$_.Detail};$c})
     Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
-    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 25 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 26 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
 }
 if(@($results|Where-Object Result -ne 'PASS').Count -gt 0){exit 1}
