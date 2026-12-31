@@ -213,7 +213,7 @@ EXEC dbo.sp_StatUpdate
 The priority pass applies your configured thresholds and sort order.  If it completes
 with time to spare, the mop-up pass discovers every stat with `modification_counter > 0`
 that wasn't already updated in this run and processes them by modification count descending.
-Requires `@LogToTable = 'Y'` and `@Execute = 'Y'`.  Not compatible with `@StatsInParallel`.
+Requires `@LogToTable = 'Y'` and `@Execute = 'Y'`. Compatible with `@StatsInParallel`; parallel mop-up tables are published atomically. A discovery or publication failure is reported as `ERROR` with `MOPUP_DISCOVERY_FAILED` or `MOPUP_QUEUE_FAILED`.
 
 ### Absolute Stop Time
 
@@ -351,13 +351,15 @@ EXEC dbo.sp_StatUpdate
 
 ### StopReason Values
 
-`COMPLETED`, `TIME_LIMIT`, `BATCH_LIMIT`, `FAIL_FAST`, `CONSECUTIVE_FAILURES`, `AG_REDO_QUEUE`, `TEMPDB_PRESSURE`, `NO_QUALIFYING_STATS`, `KILLED`, `QUEUE_LOOKUP_FAILED`
+`COMPLETED`, `TIME_LIMIT`, `BATCH_LIMIT`, `FAIL_FAST`, `CONSECUTIVE_FAILURES`, `AG_REDO_QUEUE`, `TEMPDB_PRESSURE`, `NO_QUALIFYING_STATS`, `KILLED`, `QUEUE_LOOKUP_FAILED`, `MOPUP_DISCOVERY_FAILED`, `MOPUP_QUEUE_FAILED`
 
 `QUEUE_LOOKUP_FAILED` means a parallel worker could not discover statistics for a table it claimed. The worker reports `ERROR`, returns the claim to the queue only if it still owns that claim, and counts no statistics attempt for the failed lookup.
 
+`MOPUP_DISCOVERY_FAILED` means one or more databases could not be scanned during mop-up. The run reports `ERROR` and names the first failed database. `MOPUP_QUEUE_FAILED` means parallel mop-up rows could not be published; the publication rolls back as a unit, preserves completed rows, and reports how many statistics remain unqueued.
+
 ### Warning Values
 
-`LOW_UPTIME`, `BACKUP_RUNNING`, `AZURE_SQL`, `AZURE_MI`, `RESOURCE_GOVERNOR`, `AG_REDO_ELEVATED`, `TEMPDB_LOW`, `RLS_DETECTED`, `COLUMNSTORE_CONTEXT`, `QS_FORCED_PLANS`, `LOG_SPACE_HIGH`, `WIDE_STATS`, `FILTER_MISMATCH`, `QUEUE_LOOKUP_FAILED`, `QUEUE_CLAIM_LOST`, `QUEUE_COMPLETED_BY_PEER`
+`LOW_UPTIME`, `BACKUP_RUNNING`, `AZURE_SQL`, `AZURE_MI`, `RESOURCE_GOVERNOR`, `AG_REDO_ELEVATED`, `TEMPDB_LOW`, `RLS_DETECTED`, `COLUMNSTORE_CONTEXT`, `QS_FORCED_PLANS`, `LOG_SPACE_HIGH`, `WIDE_STATS`, `FILTER_MISMATCH`, `QUEUE_LOOKUP_FAILED`, `QUEUE_CLAIM_LOST`, `QUEUE_COMPLETED_BY_PEER`, `MOPUP_DISCOVERY_FAILED`, `MOPUP_QUEUE_FAILED`
 
 `QUEUE_CLAIM_LOST` means a worker no longer owns a table claim; it leaves the changed queue row untouched and continues with other work. If peer workers finish a queue with failed or skipped statistics, an idle worker reports `WARNING` with `QUEUE_COMPLETED_BY_PEER` and the affected count instead of clean success.
 
@@ -931,11 +933,13 @@ EXEC dbo.sp_StatUpdate
 
 ## Version History 📜
 
-**Current version:** `3.12.9.2026.12.31` (proc) &nbsp;·&nbsp; `2026.11.12.2` (diag)
+**Current version:** `3.12.10.2026.12.31` (proc) &nbsp;·&nbsp; `2026.12.31.1` (diag)
 
 <details>
 <summary><strong>📜 Show full changelog (60+ releases)</strong></summary>
 
+- **3.12.10.2026.12.31** - Mop-up discovery and parallel queue publication failures now return an error instead of appearing successful. Queue publication is atomic, so a failed insert preserves previously completed rows and leaves no partial mop-up rows. Diagnostic warning analysis recognizes the new failure codes and queue-claim errors.
+- **Diag 2026.12.31.1** - Added `QUEUE_LOOKUP_FAILED`, `QUEUE_CLAIM_LOST`, `MOPUP_DISCOVERY_FAILED`, and `MOPUP_QUEUE_FAILED` to recurring runtime warning classification.
 - **3.12.9.2026.12.31** - Parallel queue writes now verify the claim identity before a heartbeat or completion update; a lost claim leaves the successor's row unchanged and is reported as `QUEUE_CLAIM_LOST`. When peers finish a queue with failed or skipped statistics, an idle worker reports `WARNING` and the count with `QUEUE_COMPLETED_BY_PEER` instead of clean success. Clean peer completion is unchanged.
 - **3.12.8.2026.12.31** - Preview runs ignore `@StatsInParallel`: they use their own discovery results and do not create, join, or change the shared queue. Claim identity values are cleared with each claim reset, and lookup-failure messages remain intact if a claimed name is NULL.
 - **3.12.7.2026.12.30** - A parallel worker now reports a lazy table-lookup failure as `ERROR` with `QUEUE_LOOKUP_FAILED`, returns its claim only when the claim still matches the worker's original identity, and leaves the statistics attempt counters unchanged. The queue remains available for a later worker to retry.

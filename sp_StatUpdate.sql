@@ -36,11 +36,14 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    3.12.9.2026.12.31 (Major.Minor.Patch.YYYY.MM.DD)
+Version:    3.12.10.2026.12.31 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
 
-History:    3.12.9.2026.12.31 - Parallel workers now verify claim identity
+History:    3.12.10.2026.12.31 - Mop-up discovery and parallel queue
+                            publication failures now return ERROR instead of
+                            appearing successful; queue publication is atomic.
+            3.12.9.2026.12.31 - Parallel workers now verify claim identity
                             before queue writes. Lost claims are reported and
                             left untouched; failed peer updates are no longer
                             credited as clean queue completion.
@@ -1170,7 +1173,7 @@ BEGIN
     SET CONCAT_NULL_YIELDS_NULL ON;
 
     DECLARE
-        @procedure_version varchar(20) = '3.12.9.2026.12.31',
+        @procedure_version varchar(20) = '3.12.10.2026.12.31',
         @procedure_version_date datetime = '20261231',
         @procedure_name sysname = OBJECT_NAME(@@PROCID),
         @procedure_schema sysname = OBJECT_SCHEMA_NAME(@@PROCID);
@@ -1306,8 +1309,8 @@ BEGIN
             (N'PRESETS',       N'Packaged configs: DEFAULT=balanced, NIGHTLY=1h+QS+mop-up+adaptive-sampling(10min), WEEKLY_FULL=4h+FULLSCAN+adaptive-sampling(30min), OLTP_LIGHT=30m+high-thresh, WAREHOUSE=unlimited+FULLSCAN.  Bounded overrides when using a preset: @TimeLimit, @ModificationThreshold, @SortOrder, @StatisticsSample, @MopUpPass, @QueryStore, @LockTimeout -- these are wired to override preset internals.  All other params (e.g. @Databases, @Tables, @LogToTable) are independent of presets.'),
             (N'CONTEXT_INFO',  N'@JobName=NMyJobName sets CONTEXT_INFO on entry, restored on exit.  Visible in XE sessions, dm_exec_requests, and any session-level monitoring.'),
             (N'COLUMNSTORE',   N'@SkipTablesWithNCCI=Y (default) skips tables with nonclustered columnstore (plan stability).  @SkipTablesWithCCI=N (default) updates CCI tables.'),
-            (N'WARNINGS',      N'@WarningsCodesOut returns pipe-delimited codes for programmatic parsing.  @WarningsOut is human-readable.  Same codes appear in END row Summary/WarningsCodes element.  Policy: codes may be added in any release, never renamed/removed without a major version bump.  Current tokens: AG_SECONDARY_SERVER|ELASTIC_POOL|RCSI_VERSION_STORE|DEAD_WORKER_TIMEOUT_NULL_COERCED|EMPTY_STRING_PARAM|AZURE_SQL_DB|AZURE_SQL_MI|AZURE_SQL_EDGE|CASE_SENSITIVE_COLLATION|LOW_UPTIME|BACKUP_RUNNING|PEAK_HOURS|UNMATCHED_NAMES|CONTAINER_MEMORY|DB_SKIPPED|RLS_DETECTED|RLS_CHECK_FAILED|WIDESTAT_CHECK_FAILED|FILTER_MISMATCH|FILTER_CHECK_FAILED|COLUMNSTORE_TABLES|COLUMNSTORE_CHECK_FAILED|COMPRESSED_CHECK_FAILED|COMPUTEDCOL_CHECK_FAILED|CDC_TABLES|REPLICATION_MAJORITY|PARALLEL_ORPHAN_BACKLOG|STALE_QUEUE_SWEEP|BACKUP_STARTED_MID_RUN|LOG_SPACE_HIGH|PERSIST_SAMPLE_INADEQUATE|IO_CORRUPTION|STOPBYTIME_OVERSHOOT|QS_FORCED_PLANS|TOCTOU_SKIPS|CONSECUTIVE_FAILURES_ELEVATED|SILENT_NOOP|QUEUE_ALREADY_SATISFIED|QUEUE_COMPLETED_BY_PEER|QUEUE_HELD_BY_PEERS|QUEUE_LOOKUP_FAILED|QUEUE_CLAIM_LOST'),
-            (N'PARALLEL',      N'@StatsInParallel=Y. Requires dbo.Queue + dbo.QueueStatistic (auto-created). Run same EXEC from multiple Agent steps. @Execute=N ignores parallel mode and previews from this run''s discovery without touching the queue. AG-secondary guard and orphan-row sweep run at startup. A lazy table-lookup error returns this worker''s still-owned claim to the queue, stops this worker with ERROR/QUEUE_LOOKUP_FAILED, and does not count a statistics attempt. If a claim changes, QUEUE_CLAIM_LOST reports that the worker left the changed row untouched and continued with other work. If peers completed rows with failed or skipped statistics, the idle worker reports WARNING/QUEUE_COMPLETED_BY_PEER and the count; clean peer completion remains SUCCESS.'),
+            (N'WARNINGS',      N'@WarningsCodesOut returns pipe-delimited codes for programmatic parsing.  @WarningsOut is human-readable.  Same codes appear in END row Summary/WarningsCodes element.  Policy: codes may be added in any release, never renamed/removed without a major version bump.  Current tokens: AG_SECONDARY_SERVER|ELASTIC_POOL|RCSI_VERSION_STORE|DEAD_WORKER_TIMEOUT_NULL_COERCED|EMPTY_STRING_PARAM|AZURE_SQL_DB|AZURE_SQL_MI|AZURE_SQL_EDGE|CASE_SENSITIVE_COLLATION|LOW_UPTIME|BACKUP_RUNNING|PEAK_HOURS|UNMATCHED_NAMES|CONTAINER_MEMORY|DB_SKIPPED|RLS_DETECTED|RLS_CHECK_FAILED|WIDESTAT_CHECK_FAILED|FILTER_MISMATCH|FILTER_CHECK_FAILED|COLUMNSTORE_TABLES|COLUMNSTORE_CHECK_FAILED|COMPRESSED_CHECK_FAILED|COMPUTEDCOL_CHECK_FAILED|CDC_TABLES|REPLICATION_MAJORITY|PARALLEL_ORPHAN_BACKLOG|STALE_QUEUE_SWEEP|BACKUP_STARTED_MID_RUN|LOG_SPACE_HIGH|PERSIST_SAMPLE_INADEQUATE|IO_CORRUPTION|STOPBYTIME_OVERSHOOT|QS_FORCED_PLANS|TOCTOU_SKIPS|CONSECUTIVE_FAILURES_ELEVATED|SILENT_NOOP|QUEUE_ALREADY_SATISFIED|QUEUE_COMPLETED_BY_PEER|QUEUE_HELD_BY_PEERS|QUEUE_LOOKUP_FAILED|QUEUE_CLAIM_LOST|MOPUP_DISCOVERY_FAILED|MOPUP_QUEUE_FAILED'),
+            (N'PARALLEL',      N'@StatsInParallel=Y. Requires dbo.Queue + dbo.QueueStatistic (auto-created). Run same EXEC from multiple Agent steps. @Execute=N ignores parallel mode and previews from this run''s discovery without touching the queue. AG-secondary guard and orphan-row sweep run at startup. A lazy table-lookup error returns this worker''s still-owned claim to the queue, stops this worker with ERROR/QUEUE_LOOKUP_FAILED, and does not count a statistics attempt. If a claim changes, QUEUE_CLAIM_LOST reports that the worker left the changed row untouched and continued with other work. Parallel mop-up publication is atomic; a publication failure rolls back queue changes and reports ERROR/MOPUP_QUEUE_FAILED with unqueued tables. A mop-up discovery failure reports ERROR/MOPUP_DISCOVERY_FAILED. If peers completed rows with failed or skipped statistics, the idle worker reports WARNING/QUEUE_COMPLETED_BY_PEER and the count; clean peer completion remains SUCCESS.'),
             (N'PARALLEL COUNTS', N'In parallel mode, StatsFound is this worker''s qualifying-candidate count at discovery; workers can see the same stats, so it is not a group total. StatsProcessed, StatsSucceeded, and StatsFailed count this worker''s attempts. At run end, a discovering worker counts its own unprocessed stats on unfinished tables not held by an exact active peer request. A queue joiner counts the StatsCount sum for unfinished tables not held by an exact active peer request. Unclaimed and abandoned work remains; peer-held work does not. StatsRemaining can differ from StatsFound minus StatsProcessed because of peer-held work, and these counters are not additive across workers.'),
             (N'QUERY STORE',   N'@QueryStore=CPU/DURATION/READS/etc. to prioritize stats on high-workload tables.  WAITS filters to Buffer Latch, Buffer IO, Memory, Other Disk IO -- wait classes statistics quality can influence.  WAIT_CPU: CPU-scheduler waits (SOS_SCHEDULER_YIELD) -- wait-bound queries the runtime metrics miss.  OFF to disable.  NOTE: these metrics PRESELECT which stats to update BEFORE the run; they are not proof of a spill in the UPDATE STATISTICS statement itself -- see SPILL PROOF.'),
             (N'SPILL PROOF',   N'Query Store TEMPDB_SPILLS/WAITS/WAIT_CPU rank candidates BEFORE the run; they are NOT evidence about the generated UPDATE STATISTICS statements.  For truthful proof of a sort spill in the stats-update command, run sp_StatUpdate_XE_Session.sql: its sort_warning event is the proof surface (hash_warning is secondary context), correlatable to the CommandLog UPDATE_STATISTICS row by time + statement (gh-552).'),
@@ -1972,6 +1975,9 @@ BEGIN
         @mop_up_discovery_error_number integer = NULL,
         @mop_up_discovery_error_message nvarchar(2048) = NULL,
         @mop_up_discovery_error_database sysname = NULL,
+        @mop_up_queue_error_number integer = NULL,
+        @mop_up_queue_error_message nvarchar(2048) = NULL,
+        @mop_up_stats_unqueued integer = 0,
         @queue_claim_lost_after_stat bit = 0,
         @queue_claim_write_rows integer = 0;
 
@@ -11656,10 +11662,10 @@ OPTION (RECOMPILE);';
 
                 IF @mop_up_found > 0
                 BEGIN
-                    /* #436: Wrap DELETE+INSERT in TRY/CATCH to release mop_lock_resource on error.
-                       Without this, an unhandled exception orphans the session-scoped applock. */
+                    /* Publish the mop-up replacement atomically; rollback preserves completed rows. */
                     DECLARE @mop_tables_queued int = 0;
                     BEGIN TRY
+                        BEGIN TRANSACTION;
                         /* Populate QueueStatistic with mop-up tables */
 
                         /* v2.27 (#357): Remove completed QueueStatistic entries for tables that
@@ -11723,13 +11729,17 @@ OPTION (RECOMPILE);';
                         OPTION (RECOMPILE); /* filtered index: compile after the SET options above apply */
 
                         SET @mop_tables_queued = ROWCOUNT_BIG();
+                        COMMIT TRANSACTION;
                     END TRY
                     BEGIN CATCH
-                        /* Release lock before propagating error */
+                        SELECT
+                            @mop_up_queue_error_number = ERROR_NUMBER(),
+                            @mop_up_queue_error_message = ERROR_MESSAGE(),
+                            @mop_up_stats_unqueued = (SELECT COUNT(*) FROM #stats_to_process WHERE from_mop_up = 1 AND processed = 0);
+                        IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
                         EXEC sp_releaseapplock @Resource = @mop_lock_resource, @LockOwner = N'Session';
-                        DECLARE @mop_queue_err nvarchar(4000) = ERROR_MESSAGE();
-                        RAISERROR(N'Mop-up QueueStatistic error: %s', 10, 1, @mop_queue_err) WITH NOWAIT;
-                        /* Fall through -- mop-up skipped but priority pass results preserved */
+                        RAISERROR(N'ERROR: Mop-up QueueStatistic publication failed (error %d); %d statistic(s) remain unqueued.', 10, 1,
+                            @mop_up_queue_error_number, @mop_up_stats_unqueued) WITH NOWAIT;
                         SET @mop_up_found = 0;
                     END CATCH;
 
@@ -11825,7 +11835,7 @@ OPTION (RECOMPILE);';
                 END
                 ELSE
                 BEGIN
-                    RAISERROR(N'Mop-up: leader found no additional stats.', 10, 1) WITH NOWAIT;
+                    RAISERROR(N'Mop-up: no mop-up tables were queued.', 10, 1) WITH NOWAIT;
                 END;
             END;
         END
@@ -13012,6 +13022,17 @@ OPTION (RECOMPILE);';
             SET @stop_reason = N'MOPUP_DISCOVERY_FAILED';
     END;
 
+    IF @mop_up_queue_error_number IS NOT NULL
+    BEGIN
+        SET @warnings = ISNULL(@warnings, N'') + N'MOPUP_QUEUE_FAILED: '
+            + CONVERT(nvarchar(10), @mop_up_stats_unqueued) + N' statistic(s) remain unqueued (error '
+            + CONVERT(nvarchar(10), @mop_up_queue_error_number) + N'): '
+            + ISNULL(@mop_up_queue_error_message, N'unknown error') + N'; ';
+        SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'MOPUP_QUEUE_FAILED';
+        IF @stop_reason IN (N'COMPLETED', N'NATURAL_END', N'PARALLEL_COMPLETE')
+            SET @stop_reason = N'MOPUP_QUEUE_FAILED';
+    END;
+
     /* #mvgb/r2d0: TOCTOU_SKIPS must be appended before @summary_xml is built
        so the code appears in the WarningsCodes element.  (Previously placed
        after the INSERT -- that caused the code to be absent from CommandLog.) */
@@ -13058,6 +13079,7 @@ OPTION (RECOMPILE);';
             CASE
                 /* tracking issue: keep the CommandLog footer consistent with the Status column */
                 WHEN @lazy_lookup_error_number IS NOT NULL THEN N'ERROR'
+                WHEN @mop_up_queue_error_number IS NOT NULL THEN N'ERROR'
                 WHEN @mop_up_discovery_error_count > 0 THEN N'ERROR'
                 WHEN @silent_noop = 1 THEN N'ERROR'
                 WHEN @stats_failed > 0 THEN N'ERROR'
@@ -13189,6 +13211,7 @@ OPTION (RECOMPILE);';
         */
         Status = CASE
             WHEN @lazy_lookup_error_number IS NOT NULL THEN N'ERROR'
+            WHEN @mop_up_queue_error_number IS NOT NULL THEN N'ERROR'
             WHEN @mop_up_discovery_error_count > 0 THEN N'ERROR'
             /* tracking issue: discovered work but processed none -- never a success */
             WHEN @silent_noop = 1 THEN N'ERROR'
@@ -13206,6 +13229,10 @@ OPTION (RECOMPILE);';
                     + CASE WHEN @lazy_lookup_release_rows = 1 THEN N'; claim returned to queue'
                            WHEN @lazy_lookup_release_rows = 0 THEN N'; claim ownership was lost, queue row left unchanged'
                            ELSE N'; claim release failed or its result is unknown: ' + ISNULL(@lazy_lookup_release_error, N'unknown error') END
+            WHEN @mop_up_queue_error_number IS NOT NULL
+                THEN N'Mop-up queue publication failed; ' + CONVERT(nvarchar(10), @mop_up_stats_unqueued)
+                    + N' statistic(s) remain unqueued (error ' + CONVERT(nvarchar(10), @mop_up_queue_error_number)
+                    + N'): ' + ISNULL(@mop_up_queue_error_message, N'unknown error')
             WHEN @mop_up_discovery_error_count > 0
                 THEN N'Mop-up discovery failed for ' + CONVERT(nvarchar(10), @mop_up_discovery_error_count)
                     + N' database(s); first ' + QUOTENAME(ISNULL(@mop_up_discovery_error_database, N'<unknown>'))
@@ -13283,6 +13310,11 @@ OPTION (RECOMPILE);';
     IF @mop_up_discovery_error_count > 0 AND @return_code = 0
     BEGIN
         SET @return_code = CASE WHEN @mop_up_discovery_error_number > 0 THEN @mop_up_discovery_error_number ELSE 1 END;
+    END;
+
+    IF @mop_up_queue_error_number IS NOT NULL AND @return_code = 0
+    BEGIN
+        SET @return_code = CASE WHEN @mop_up_queue_error_number > 0 THEN @mop_up_queue_error_number ELSE 1 END;
     END;
 
     /*

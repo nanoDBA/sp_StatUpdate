@@ -1026,6 +1026,30 @@
       "note": "Stop-reason behavior needs an explicit result check."
     },
     {
+      "id": "stop_reason:MOPUP_DISCOVERY_FAILED",
+      "kind": "stop_reason",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "MopUpFailures",
+          "check": "C1 serial failure warning and stop reason are set"
+        }
+      ],
+      "note": "Stop-reason behavior needs an explicit result check."
+    },
+    {
+      "id": "stop_reason:MOPUP_QUEUE_FAILED",
+      "kind": "stop_reason",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "MopUpFailures",
+          "check": "D queue failure warning and stop reason are set"
+        }
+      ],
+      "note": "Stop-reason behavior needs an explicit result check."
+    },
+    {
       "id": "stop_reason:NATURAL_END",
       "kind": "stop_reason",
       "tier": "behaviour",
@@ -1081,6 +1105,18 @@
         {
           "suite": "StopReasonsCoverage",
           "check": "StopReason=QUEUE_INIT_ERROR:*"
+        }
+      ],
+      "note": "Stop-reason behavior needs an explicit result check."
+    },
+    {
+      "id": "stop_reason:QUEUE_LOOKUP_FAILED",
+      "kind": "stop_reason",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "LateParallelWorker",
+          "check": "Failed lazy table lookup reports an error and leaves work recoverable"
         }
       ],
       "note": "Stop-reason behavior needs an explicit result check."
@@ -4875,6 +4911,174 @@
       "note": "Existing scenario check; release-gate result integration is tracked separately."
     },
     {
+      "id": "check:MopUpFailures/C1 counts the primary database update once",
+      "kind": "proving_check",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "MopUpFailures",
+          "check": "C1 counts the primary database update once"
+        }
+      ],
+      "note": "Existing scenario check; release-gate result integration is tracked separately."
+    },
+    {
+      "id": "check:MopUpFailures/C1 leaves the unscanned mop-up statistic stale",
+      "kind": "proving_check",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "MopUpFailures",
+          "check": "C1 leaves the unscanned mop-up statistic stale"
+        }
+      ],
+      "note": "Existing scenario check; release-gate result integration is tracked separately."
+    },
+    {
+      "id": "check:MopUpFailures/C1 names the failed database and avoids the all-current claim",
+      "kind": "proving_check",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "MopUpFailures",
+          "check": "C1 names the failed database and avoids the all-current claim"
+        }
+      ],
+      "note": "Existing scenario check; release-gate result integration is tracked separately."
+    },
+    {
+      "id": "check:MopUpFailures/C1 serial discovery error is surfaced",
+      "kind": "proving_check",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "MopUpFailures",
+          "check": "C1 serial discovery error is surfaced"
+        }
+      ],
+      "note": "Existing scenario check; release-gate result integration is tracked separately."
+    },
+    {
+      "id": "check:MopUpFailures/C1 serial failure warning and stop reason are set",
+      "kind": "proving_check",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "MopUpFailures",
+          "check": "C1 serial failure warning and stop reason are set"
+        }
+      ],
+      "note": "Existing scenario check; release-gate result integration is tracked separately."
+    },
+    {
+      "id": "check:MopUpFailures/C2 continues mop-up work in the third database",
+      "kind": "proving_check",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "MopUpFailures",
+          "check": "C2 continues mop-up work in the third database"
+        }
+      ],
+      "note": "Existing scenario check; release-gate result integration is tracked separately."
+    },
+    {
+      "id": "check:MopUpFailures/C2 reports the discovery failure while scanning later databases",
+      "kind": "proving_check",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "MopUpFailures",
+          "check": "C2 reports the discovery failure while scanning later databases"
+        }
+      ],
+      "note": "Existing scenario check; release-gate result integration is tracked separately."
+    },
+    {
+      "id": "check:MopUpFailures/C3 parallel leader records the warning and failed database",
+      "kind": "proving_check",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "MopUpFailures",
+          "check": "C3 parallel leader records the warning and failed database"
+        }
+      ],
+      "note": "Existing scenario check; release-gate result integration is tracked separately."
+    },
+    {
+      "id": "check:MopUpFailures/C3 parallel leader reports discovery failure",
+      "kind": "proving_check",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "MopUpFailures",
+          "check": "C3 parallel leader reports discovery failure"
+        }
+      ],
+      "note": "Existing scenario check; release-gate result integration is tracked separately."
+    },
+    {
+      "id": "check:MopUpFailures/D failed publication leaves no partial mop-up row and releases its lock",
+      "kind": "proving_check",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "MopUpFailures",
+          "check": "D failed publication leaves no partial mop-up row and releases its lock"
+        }
+      ],
+      "note": "Existing scenario check; release-gate result integration is tracked separately."
+    },
+    {
+      "id": "check:MopUpFailures/D failed publication preserves the ended primary row",
+      "kind": "proving_check",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "MopUpFailures",
+          "check": "D failed publication preserves the ended primary row"
+        }
+      ],
+      "note": "Existing scenario check; release-gate result integration is tracked separately."
+    },
+    {
+      "id": "check:MopUpFailures/D queue failure warning and stop reason are set",
+      "kind": "proving_check",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "MopUpFailures",
+          "check": "D queue failure warning and stop reason are set"
+        }
+      ],
+      "note": "Existing scenario check; release-gate result integration is tracked separately."
+    },
+    {
+      "id": "check:MopUpFailures/D queue publication failure is surfaced",
+      "kind": "proving_check",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "MopUpFailures",
+          "check": "D queue publication failure is surfaced"
+        }
+      ],
+      "note": "Existing scenario check; release-gate result integration is tracked separately."
+    },
+    {
+      "id": "check:MopUpFailures/D recovery updates the statistics left stale by the failed publication",
+      "kind": "proving_check",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "MopUpFailures",
+          "check": "D recovery updates the statistics left stale by the failed publication"
+        }
+      ],
+      "note": "Existing scenario check; release-gate result integration is tracked separately."
+    },
+    {
       "id": "check:V3QAGaps/Q01a: ALREADY_RUNNING detected",
       "kind": "proving_check",
       "tier": "behaviour",
@@ -5686,6 +5890,42 @@
         {
           "suite": "WarningsContract",
           "check": "T_WC5: Early-return END row carries WarningsCodes element"
+        }
+      ],
+      "note": "Existing scenario check; release-gate result integration is tracked separately."
+    },
+    {
+      "id": "check:WarningsContract/T_WC6: @Help WARNINGS topic contains QUEUE_COMPLETED_BY_PEER",
+      "kind": "proving_check",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "WarningsContract",
+          "check": "T_WC6: @Help WARNINGS topic contains QUEUE_COMPLETED_BY_PEER"
+        }
+      ],
+      "note": "Existing scenario check; release-gate result integration is tracked separately."
+    },
+    {
+      "id": "check:WarningsContract/T_WC7: @Help WARNINGS topic contains QUEUE_HELD_BY_PEERS",
+      "kind": "proving_check",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "WarningsContract",
+          "check": "T_WC7: @Help WARNINGS topic contains QUEUE_HELD_BY_PEERS"
+        }
+      ],
+      "note": "Existing scenario check; release-gate result integration is tracked separately."
+    },
+    {
+      "id": "check:WarningsContract/T_WC8: @Help WARNINGS topic contains QUEUE_CLAIM_LOST",
+      "kind": "proving_check",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "WarningsContract",
+          "check": "T_WC8: @Help WARNINGS topic contains QUEUE_CLAIM_LOST"
         }
       ],
       "note": "Existing scenario check; release-gate result integration is tracked separately."

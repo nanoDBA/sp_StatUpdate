@@ -110,10 +110,16 @@ def main() -> None:
         "COMPLETED_WITH_SKIPPED_DBS": "SC08", "NATURAL_END": "SC09",
         "PARAMETER_ERROR": "SC10", "ALREADY_RUNNING": "SC11",
     }
+    stop_proofs = {
+        "QUEUE_LOOKUP_FAILED": ("LateParallelWorker", "Failed lazy table lookup reports an error and leaves work recoverable"),
+        "MOPUP_DISCOVERY_FAILED": ("MopUpFailures", "C1 serial failure warning and stop reason are set"),
+        "MOPUP_QUEUE_FAILED": ("MopUpFailures", "D queue failure warning and stop reason are set"),
+    }
     for value in sorted(stop_reasons):
         check_id = stop_check_numbers.get(value, f"StopReason={value}")
+        proof = stop_proofs.get(value, ("StopReasonsCoverage", f"{check_id}:*"))
         rows.append(row("stop_reason:" + value, "stop_reason", "behaviour",
-                        [("StopReasonsCoverage", f"{check_id}:*")], "Stop-reason behavior needs an explicit result check."))
+                        [proof], "Stop-reason behavior needs an explicit result check."))
 
     for parameter in sorted(output_params):
         proof = output_proofs.get(parameter, ("OutputParamCoverage", "* -- count params non-NULL"))
@@ -204,7 +210,7 @@ def main() -> None:
                        "EarlyEndRows", "QSCacheKey", "PartitionedIncremental", "ConcurrentParallel",
                        "V3Coverage", "V3Fixes",
                        "StopReasonsCoverage", "OutputParamCoverage", "PresetStopByTime",
-                       "LockTimeout", "MopUpPassE2E", "V3QAGaps", "V3QAGaps2",
+                       "LockTimeout", "MopUpPassE2E", "MopUpFailures", "V3QAGaps", "V3QAGaps2",
                        "QueryStoreStates", "SortOrderCoverage", "QSForcedBaselineAndWaitCpu",
                        "AbortOnIntegrityError", "FreshStatQualification", "WarningsContract",
                        "HelpContent", "ParamSweep", "QSEnrichmentSafety", "V3Bugs",
@@ -218,6 +224,8 @@ def main() -> None:
             script = ROOT / "tests" / f"Test-{suite}.ps1"
         source = script.read_text(encoding="utf-8-sig")
         labels = set(re.findall(r'Add-Result\s+"([^"\r\n]+)"', source, re.IGNORECASE))
+        if suite == "MopUpFailures":
+            labels = set(re.findall(r"\bRecord\s+'([^'\r\n]+)'", source))
         if suite in ("StatUpdateDiag", "HelpContent"):
             labels.update(re.findall(r'Write-TestResult\s+-Name\s+"([^"\r\n]+)"', source, re.IGNORECASE))
         if suite == "HelpContent":

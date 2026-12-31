@@ -36,7 +36,10 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    2026.11.12.2 (CalVer: YYYY.MM.DD; same-day patches append .1, .2, etc.)
+Version:    2026.12.31.1 (CalVer: YYYY.MM.DD; same-day patches append .1, .2, etc.)
+            2026.12.31.1 - Recognize queue lookup and mop-up discovery and
+                           publication failures in recurring warning analysis.
+
             2026.11.12.2 - Accept the full documented integer range for grade
                            weights; generate valid SingleResultSet Efficacy
                            Detail JSON; detect changed cache watermark payloads
@@ -953,8 +956,8 @@ BEGIN
     ============================================================================
     */
     DECLARE
-        @procedure_version varchar(20) = '2026.11.12.2',   /* orchestrator bumps this */
-        @procedure_version_date datetime = '20261112';     /* orchestrator bumps this */
+        @procedure_version varchar(20) = '2026.12.31.1',   /* orchestrator bumps this */
+        @procedure_version_date datetime = '20261231';     /* orchestrator bumps this */
 
     SET @Version = @procedure_version;
     SET @VersionDate = @procedure_version_date;
@@ -7058,7 +7061,9 @@ BEGIN
             N'CONTAINER_MEMORY', N'RCSI_VERSION_STORE', N'ELASTIC_POOL',
             N'PEAK_HOURS', N'IO_CORRUPTION', N'STOPBYTIME_OVERSHOOT',
             N'CONSECUTIVE_FAILURES_ELEVATED', N'PERSIST_SAMPLE_INADEQUATE',
-            N'PARALLEL_ORPHAN_BACKLOG', N'STALE_QUEUE_SWEEP', N'DB_SKIPPED'
+            N'PARALLEL_ORPHAN_BACKLOG', N'STALE_QUEUE_SWEEP', N'DB_SKIPPED',
+            N'QUEUE_LOOKUP_FAILED', N'QUEUE_CLAIM_LOST',
+            N'MOPUP_DISCOVERY_FAILED', N'MOPUP_QUEUE_FAILED'
         );
 
         DECLARE @w15_fires integer = @@ROWCOUNT;
@@ -7114,7 +7119,9 @@ BEGIN
             N'CONTAINER_MEMORY', N'RCSI_VERSION_STORE', N'ELASTIC_POOL',
             N'PEAK_HOURS', N'IO_CORRUPTION', N'STOPBYTIME_OVERSHOOT',
             N'CONSECUTIVE_FAILURES_ELEVATED', N'PERSIST_SAMPLE_INADEQUATE',
-            N'PARALLEL_ORPHAN_BACKLOG', N'STALE_QUEUE_SWEEP', N'DB_SKIPPED'
+            N'PARALLEL_ORPHAN_BACKLOG', N'STALE_QUEUE_SWEEP', N'DB_SKIPPED',
+            N'QUEUE_LOOKUP_FAILED', N'QUEUE_CLAIM_LOST',
+            N'MOPUP_DISCOVERY_FAILED', N'MOPUP_QUEUE_FAILED'
         );
 
         DECLARE @i16_fires integer = @@ROWCOUNT;
