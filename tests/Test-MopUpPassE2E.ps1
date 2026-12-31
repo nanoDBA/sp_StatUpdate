@@ -9,8 +9,12 @@
     mop-up pass and asserting on CommandLog evidence.
 
     Tests:
-    - E01: Mop-up-enabled run completes with a documented StopReason.
-           Positive MopUpFound evidence is asserted by EarlyEndRows K04.
+    - E01: Mop-up-enabled run completes with a documented StopReason, and the
+           mop-up sweep finds the seeded work (MopUpFound > 0 in the END Summary).
+           The seed creates column statistics first: the base tables carry only
+           primary-key statistics, and an in-place update of a non-key column
+           moves no primary-key modification counter, so without them there is
+           nothing for mop-up to find.
     - E02: @MopUpPass=Y with 0 qualifying stats on priority pass -> NATURAL_END
            (priority pass finds nothing; mop-up also finds nothing because nothing
            has modification_counter > 0 after a full COMPLETED run)
@@ -234,15 +238,34 @@ foreach ($ver in $activeVersions) {
     Write-Host "  $label (:$port)" -ForegroundColor Cyan
 
     # ------------------------------------------------------------------
-    # PRE-TEST: Make ten in-place changes on each table, matching EarlyEndRows K04.
-    # These changes are below the priority-pass thresholds but visible to mop-up.
+    # PRE-TEST: Create statistics on the two columns the seed touches, then make
+    # ten in-place changes on each table.  A modification counter belongs to a
+    # statistic's leading column: the base tables have only primary-key
+    # statistics, so without these two statistics the updates below are
+    # invisible to every statistic and mop-up correctly finds nothing.
+    # Ten changes are below the priority-pass thresholds but visible to mop-up.
     # ------------------------------------------------------------------
-    Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Query @"
+    $seed = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Query @"
 DELETE FROM dbo.CommandLog;
 USE $db;
+IF NOT EXISTS (SELECT 1 FROM sys.stats WHERE object_id = OBJECT_ID(N'dbo.Orders') AND name = N'ST_MopUpSeed_Orders_Amount')
+    CREATE STATISTICS ST_MopUpSeed_Orders_Amount ON dbo.Orders (Amount);
+IF NOT EXISTS (SELECT 1 FROM sys.stats WHERE object_id = OBJECT_ID(N'dbo.Products') AND name = N'ST_MopUpSeed_Products_Price')
+    CREATE STATISTICS ST_MopUpSeed_Products_Price ON dbo.Products (Price);
 UPDATE TOP (10) dbo.Orders SET Amount = Amount;
 UPDATE TOP (10) dbo.Products SET Price = Price;
-"@ | Out-Null
+SELECT SeededStats = COUNT(*)
+FROM sys.stats AS s
+CROSS APPLY sys.dm_db_stats_properties(s.object_id, s.stats_id) AS sp
+WHERE s.name IN (N'ST_MopUpSeed_Orders_Amount', N'ST_MopUpSeed_Products_Price')
+AND   sp.modification_counter > 0;
+"@
+    $seededStats = -1
+    if ($seed.ExitCode -eq 0 -and $seed.DataSet) {
+        foreach ($t in $seed.DataSet.Tables) {
+            if ($t.Columns.Contains("SeededStats") -and $t.Rows.Count -gt 0) { $seededStats = [int]$t.Rows[0]["SeededStats"] }
+        }
+    }
 
     # ------------------------------------------------------------------
     # E01: Mop-up-enabled run completes with a documented StopReason.
@@ -253,6 +276,7 @@ UPDATE TOP (10) dbo.Products SET Price = Price;
         "EXEC master.dbo.sp_StatUpdate @Databases = N'$db', @MopUpPass = N'Y', @TimeLimit = 300;"
     if ($r.ExitCode -ne 0) {
         Add-Result "E01 [$label]: StopReason non-empty (proc completed)"  "FAIL" "Exec error"
+        Add-Result "E01 [$label]: mop-up finds seeded work" "FAIL" "Exec error"
     } else {
         # Read StopReason from the END summary.
         $sroFromSummary = $null
@@ -268,6 +292,29 @@ UPDATE TOP (10) dbo.Products SET Price = Price;
             Add-Result "E01 [$label]: StopReason non-empty (proc completed)" "PASS" "StopReason=$sro"
         } else {
             Add-Result "E01 [$label]: StopReason non-empty (proc completed)" "FAIL" "StopReason=$sro (expected COMPLETED, NATURAL_END, or NO_QUALIFYING_STATS)"
+        }
+
+        # Positive discovery: the END Summary must show mop-up found and processed
+        # the two seeded statistics.  A query error or a missing END row fails.
+        $rEnd = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Query @"
+SELECT TOP (1)
+    MopFound = ExtendedInfo.value(N'(Summary/MopUpFound)[1]', N'int'),
+    MopProcessed = ExtendedInfo.value(N'(Summary/MopUpProcessed)[1]', N'int')
+FROM dbo.CommandLog
+WHERE CommandType = N'SP_STATUPDATE_END'
+ORDER BY ID DESC;
+"@
+        $mopFound = -1
+        $mopProcessed = -1
+        if ($rEnd.ExitCode -eq 0 -and $rEnd.DataSet -and $rEnd.DataSet.Tables.Count -gt 0 -and $rEnd.DataSet.Tables[0].Rows.Count -gt 0) {
+            $endRow = $rEnd.DataSet.Tables[0].Rows[0]
+            if ($endRow["MopFound"] -isnot [System.DBNull]) { $mopFound = [int]$endRow["MopFound"] }
+            if ($endRow["MopProcessed"] -isnot [System.DBNull]) { $mopProcessed = [int]$endRow["MopProcessed"] }
+        }
+        if ($seededStats -eq 2 -and $mopFound -ge 2 -and $mopProcessed -ge 2) {
+            Add-Result "E01 [$label]: mop-up finds seeded work" "PASS" "seeded=$seededStats MopUpFound=$mopFound MopUpProcessed=$mopProcessed"
+        } else {
+            Add-Result "E01 [$label]: mop-up finds seeded work" "FAIL" "seeded=$seededStats MopUpFound=$mopFound MopUpProcessed=$mopProcessed (expected 2 seeded statistics, found and processed by mop-up)"
         }
     }
 
@@ -410,7 +457,7 @@ if ($ResultsPath) {
     $commit = (& git -C $RepoRoot rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-fA-F]{40}$') { throw 'Could not resolve the tested source commit.' }
     Write-StructuredLegacyResults -Path $ResultsPath -Commit $commit -SqlVersion $ver -SqlBuild $sqlStatus.Build `
-        -ServerAliveAtEnd $sqlStatus.Alive -Suite 'MopUpPassE2E' -ExpectedCount 5 `
+        -ServerAliveAtEnd $sqlStatus.Alive -Suite 'MopUpPassE2E' -ExpectedCount 6 `
         -Results $gateResults -StartedAt $startedAt -EndedAt (Get-Date)
 }
 
