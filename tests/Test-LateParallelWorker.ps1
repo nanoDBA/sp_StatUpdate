@@ -368,11 +368,15 @@ IF @@ROWCOUNT<>$TableCount THROW 51000,'Holder claimed an unexpected number of u
         $deadline=(Get-Date).AddSeconds(10);$state=$null
         do {
             $r=Invoke-Sql -Db $MaintenanceDatabase -Query @"
-SELECT current_database=DB_NAME(),claimed=COUNT(*),exact_active=COUNT(exact_request.session_id),active_request=COUNT(any_request.session_id)
+SELECT current_database=DB_NAME(),rows_for_queue=COUNT(*),target_rows=SUM(CASE WHEN ObjectName=N'$TargetObjectName' OR N'$TargetObjectName'=N'' THEN 1 ELSE 0 END),
+    target_unfinished=SUM(CASE WHEN (ObjectName=N'$TargetObjectName' OR N'$TargetObjectName'=N'') AND TableEndTime IS NULL THEN 1 ELSE 0 END),
+    claimed=SUM(CASE WHEN TableEndTime IS NULL AND SessionID=$spid THEN 1 ELSE 0 END),
+    exact_active=COUNT(CASE WHEN TableEndTime IS NULL AND SessionID=$spid THEN exact_request.session_id END),
+    active_request=COUNT(CASE WHEN TableEndTime IS NULL AND SessionID=$spid THEN any_request.session_id END)
 FROM dbo.QueueStatistic AS qs
 OUTER APPLY (SELECT TOP(1) r.session_id FROM sys.dm_exec_requests AS r WHERE r.session_id=qs.SessionID AND r.request_id=qs.RequestID AND r.start_time=qs.RequestStartTime AND r.start_time<=qs.TableStartTime) AS exact_request
 OUTER APPLY (SELECT TOP(1) r.session_id FROM sys.dm_exec_requests AS r WHERE r.session_id=qs.SessionID) AS any_request
-WHERE qs.QueueID=$QueueId AND qs.TableEndTime IS NULL AND qs.SessionID=$spid;
+WHERE qs.QueueID=$QueueId;
 "@
             if($r.ExitCode){throw "Could not verify holder claims: $($r.Error)"}
             $state=$r.DataSet.Tables[0].Rows[0]
@@ -393,7 +397,7 @@ WHERE qs.QueueID=$QueueId AND qs.TableEndTime IS NULL AND qs.SessionID=$spid;
             $holder=$null
             continue
         }
-        if([int]$state.claimed -ne $TableCount){throw "Holder did not claim all requested tables (mode=$Mode, database=$MaintenanceDatabase, queue=$QueueId, target=$TargetObjectName, observed=$($state|ConvertTo-Json -Compress))."}
+        if([int]$state.claimed -ne $TableCount){$observed=[ordered]@{database=$state.current_database;rows_for_queue=$state.rows_for_queue;target_rows=$state.target_rows;target_unfinished=$state.target_unfinished;claimed=$state.claimed;exact_active=$state.exact_active;active_request=$state.active_request};throw "Holder did not claim all requested tables (mode=$Mode, queue=$QueueId, target=$TargetObjectName, observed=$($observed|ConvertTo-Json -Compress))."}
         if($Mode -eq 'Running' -and [int]$state.exact_active -ne $TableCount){
             $lastAmbiguousRequest="attempt $attempt claimed $($state.claimed)/$TableCount tables, but only $($state.exact_active) exact requests were active ($($state.active_request) active requests total)"
             Stop-QueueHolder $holder
