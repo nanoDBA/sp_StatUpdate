@@ -481,7 +481,7 @@ function Invoke-ExactTableClaimCase {
         $lockCommand.CommandText="ALTER TABLE dbo.$UpdatingTable ADD claim_hold_col int NULL;"
         $null=$lockCommand.ExecuteNonQuery();$lockCommand.Dispose()
         $statName="ix_${UpdatingTable}_a"
-        $runningSql="UPDATE STATISTICS [$Database].[dbo].[$UpdatingTable] ([$statName]) WITH FULLSCAN;"
+        $runningSql="EXEC sys.sp_executesql N'UPDATE STATISTICS [$Database].[dbo].[$UpdatingTable] ([$statName]) WITH FULLSCAN;';"
         $holder=Start-QueueHolder -QueueId $queueId -Mode Running -TableCount 1 -TargetObjectName 'Orders' -RunningTail $runningSql -MaintenanceDatabase $caseMaintenanceName
         $holderSessionId=$holder.SessionId
         $holderStatement=$null;$statementDeadline=(Get-Date).AddSeconds(15)
