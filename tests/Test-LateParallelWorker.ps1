@@ -441,28 +441,36 @@ function Start-OrdersOnlyQueue {
 function Get-ActiveStatement {
     param([int]$SessionId)
     $r=Invoke-Sql -Db $maintenanceName -Query @"
-SELECT TOP(1) command=r.command,
-    statement_text=SUBSTRING(t.text,(r.statement_start_offset/2)+1,
-        ((CASE WHEN r.statement_end_offset=-1 THEN DATALENGTH(t.text) ELSE r.statement_end_offset END-r.statement_start_offset)/2)+1)
+SELECT TOP(1) command=r.command,wait_type=r.wait_type,blocking_session_id=r.blocking_session_id,
+    statement_text=CASE WHEN r.statement_start_offset<0 THEN t.text ELSE
+        SUBSTRING(t.text,(r.statement_start_offset/2)+1,
+        ((CASE WHEN r.statement_end_offset=-1 THEN DATALENGTH(t.text) ELSE r.statement_end_offset END-r.statement_start_offset)/2)+1) END
 FROM sys.dm_exec_requests AS r
-CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) AS t
+OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) AS t
 WHERE r.session_id=$SessionId;
 "@
-    if($r.ExitCode -or $r.DataSet.Tables[0].Rows.Count -ne 1){return $null}
+    if($r.ExitCode){return @{query_error=$r.Error}}
+    if($r.DataSet.Tables[0].Rows.Count -ne 1){return @{query_error='request row not visible'}}
     return $r.DataSet.Tables[0].Rows[0]
 }
 function Invoke-ExactTableClaimCase {
     param([string]$Database,[string]$UpdatingTable,[bool]$ExpectPreserved)
-    $queueId=Start-OrdersOnlyQueue $Database
-    Reset-QueueClaims -QueueId $queueId -ExpectedRows 1
-    Set-StatsStale $Database
+    $originalMaintenanceName=$maintenanceName
+    $caseMaintenanceName='LiveClaimHarness_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+    $maintenanceName=$caseMaintenanceName
+    $caseMaintenanceCreated=$false
     $blocker=$null;$transaction=$null;$holder=$null;$worker=$null;$workerResult=$null
-    $holderSessionId=$null
+    $holderSessionId=$null;$queueId=$null
     try {
+        New-MaintenanceDatabase -Name $caseMaintenanceName
+        $caseMaintenanceCreated=$true
+        $queueId=Start-OrdersOnlyQueue $Database
+        Reset-QueueClaims -QueueId $queueId -ExpectedRows 1
+        Set-StatsStale $Database
         $blocker=[System.Data.SqlClient.SqlConnection]::new("Server=$Server,$Port;Database=$Database;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30")
         $blocker.Open();$transaction=$blocker.BeginTransaction()
         $lockCommand=$blocker.CreateCommand();$lockCommand.Transaction=$transaction
-        $lockCommand.CommandText="UPDATE dbo.$UpdatingTable WITH (TABLOCKX) SET a=a WHERE id=1;"
+        $lockCommand.CommandText="ALTER TABLE dbo.$UpdatingTable ADD claim_hold_col int NULL;"
         $null=$lockCommand.ExecuteNonQuery();$lockCommand.Dispose()
         $statName="ix_${UpdatingTable}_a"
         $runningSql="UPDATE STATISTICS [$Database].[dbo].[$UpdatingTable] ([$statName]) WITH FULLSCAN;"
@@ -474,8 +482,8 @@ function Invoke-ExactTableClaimCase {
             if($holderStatement -and [string]$holderStatement.command -eq 'UPDATE STATISTICS' -and ([string]$holderStatement.statement_text).TrimStart().StartsWith("UPDATE STATISTICS [$Database].[dbo].[$UpdatingTable] ([$statName])",[StringComparison]::OrdinalIgnoreCase)){break}
             Start-Sleep -Milliseconds 100
         } while((Get-Date) -lt $statementDeadline)
-        if(-not $holderStatement -or [string]$holderStatement.command -ne 'UPDATE STATISTICS'){throw 'SETUP_FAILURE: holder did not enter its statistics update.'}
-        if(-not ([string]$holderStatement.statement_text).TrimStart().StartsWith("UPDATE STATISTICS [$Database].[dbo].[$UpdatingTable] ([$statName])",[StringComparison]::OrdinalIgnoreCase)){throw 'SETUP_FAILURE: the active statement text did not identify the intended table and statistic.'}
+        if(-not $holderStatement -or [string]$holderStatement.command -ne 'UPDATE STATISTICS'){throw "SETUP_FAILURE: holder did not enter its statistics update; observation=$($holderStatement|ConvertTo-Json -Compress)"}
+        if(-not ([string]$holderStatement.statement_text).TrimStart().StartsWith("UPDATE STATISTICS [$Database].[dbo].[$UpdatingTable] ([$statName])",[StringComparison]::OrdinalIgnoreCase)){throw "SETUP_FAILURE: active statement text did not identify the intended table and statistic; observation=$($holderStatement|ConvertTo-Json -Compress)"}
         $edit=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET LastStatCompletedAt=DATEADD(MINUTE,-60,SYSDATETIME()) WHERE QueueID=$queueId AND ObjectName=N'Orders' AND SessionID=$($holder.SessionId) AND TableEndTime IS NULL; SELECT changed=@@ROWCOUNT;"
         if($edit.ExitCode -or [int]$edit.DataSet.Tables[$edit.DataSet.Tables.Count-1].Rows[0]['changed'] -ne 1){throw 'Could not age the Orders claim heartbeat.'}
         $mark=Get-Mark
@@ -496,7 +504,7 @@ function Invoke-ExactTableClaimCase {
             $transaction.Rollback();$transaction=$null
             $completionDeadline=(Get-Date).AddSeconds(30)
             while(-not $worker.Async.IsCompleted -and (Get-Date) -lt $completionDeadline){Start-Sleep -Milliseconds 100}
-            if(-not $worker.Async.IsCompleted){throw 'SETUP_FAILURE: the second worker remained blocked after releasing the table lock.'}
+            if(-not $worker.Async.IsCompleted){throw 'SETUP_FAILURE: the second worker remained blocked after releasing the schema lock.'}
         }
         $workerResult=Complete-WorkerAsync $worker;$worker=$null
         $counts=Get-Counts $Database $mark
@@ -514,6 +522,8 @@ function Invoke-ExactTableClaimCase {
         if($holder){Stop-QueueHolder $holder}
         if($transaction){try{$transaction.Rollback()}catch{}}
         if($blocker){$blocker.Dispose()}
+        try { if($caseMaintenanceCreated){Remove-MaintenanceDatabase $caseMaintenanceName} }
+        finally { $maintenanceName=$originalMaintenanceName }
     }
 }
 function Add-Result {
