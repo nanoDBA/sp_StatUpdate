@@ -1302,7 +1302,7 @@ BEGIN
             (N'PRESETS',       N'Packaged configs: DEFAULT=balanced, NIGHTLY=1h+QS+mop-up+adaptive-sampling(10min), WEEKLY_FULL=4h+FULLSCAN+adaptive-sampling(30min), OLTP_LIGHT=30m+high-thresh, WAREHOUSE=unlimited+FULLSCAN.  Bounded overrides when using a preset: @TimeLimit, @ModificationThreshold, @SortOrder, @StatisticsSample, @MopUpPass, @QueryStore, @LockTimeout -- these are wired to override preset internals.  All other params (e.g. @Databases, @Tables, @LogToTable) are independent of presets.'),
             (N'CONTEXT_INFO',  N'@JobName=NMyJobName sets CONTEXT_INFO on entry, restored on exit.  Visible in XE sessions, dm_exec_requests, and any session-level monitoring.'),
             (N'COLUMNSTORE',   N'@SkipTablesWithNCCI=Y (default) skips tables with nonclustered columnstore (plan stability).  @SkipTablesWithCCI=N (default) updates CCI tables.'),
-            (N'WARNINGS',      N'@WarningsCodesOut returns pipe-delimited codes for programmatic parsing.  @WarningsOut is human-readable.  Same codes appear in END row Summary/WarningsCodes element.  Policy: codes may be added in any release, never renamed/removed without a major version bump.  Current tokens: AG_SECONDARY_SERVER|ELASTIC_POOL|RCSI_VERSION_STORE|DEAD_WORKER_TIMEOUT_NULL_COERCED|EMPTY_STRING_PARAM|AZURE_SQL_DB|AZURE_SQL_MI|AZURE_SQL_EDGE|CASE_SENSITIVE_COLLATION|LOW_UPTIME|BACKUP_RUNNING|PEAK_HOURS|UNMATCHED_NAMES|CONTAINER_MEMORY|DB_SKIPPED|RLS_DETECTED|RLS_CHECK_FAILED|WIDESTAT_CHECK_FAILED|FILTER_MISMATCH|FILTER_CHECK_FAILED|COLUMNSTORE_TABLES|COLUMNSTORE_CHECK_FAILED|COMPRESSED_CHECK_FAILED|COMPUTEDCOL_CHECK_FAILED|CDC_TABLES|REPLICATION_MAJORITY|PARALLEL_ORPHAN_BACKLOG|STALE_QUEUE_SWEEP|BACKUP_STARTED_MID_RUN|LOG_SPACE_HIGH|PERSIST_SAMPLE_INADEQUATE|IO_CORRUPTION|STOPBYTIME_OVERSHOOT|QS_FORCED_PLANS|TOCTOU_SKIPS|CONSECUTIVE_FAILURES_ELEVATED|SILENT_NOOP|QUEUE_ALREADY_SATISFIED|QUEUE_COMPLETED_BY_PEER|QUEUE_HELD_BY_PEERS|QUEUE_LOOKUP_FAILED'),
+            (N'WARNINGS',      N'@WarningsCodesOut returns pipe-delimited codes for programmatic parsing.  @WarningsOut is human-readable.  Same codes appear in END row Summary/WarningsCodes element.  Policy: codes may be added in any release, never renamed/removed without a major version bump.  Current tokens: AG_SECONDARY_SERVER|ELASTIC_POOL|RCSI_VERSION_STORE|DEAD_WORKER_TIMEOUT_NULL_COERCED|EMPTY_STRING_PARAM|AZURE_SQL_DB|AZURE_SQL_MI|AZURE_SQL_EDGE|CASE_SENSITIVE_COLLATION|LOW_UPTIME|BACKUP_RUNNING|PEAK_HOURS|UNMATCHED_NAMES|CONTAINER_MEMORY|DB_SKIPPED|RLS_DETECTED|RLS_CHECK_FAILED|WIDESTAT_CHECK_FAILED|FILTER_MISMATCH|FILTER_CHECK_FAILED|COLUMNSTORE_TABLES|COLUMNSTORE_CHECK_FAILED|COMPRESSED_CHECK_FAILED|COMPUTEDCOL_CHECK_FAILED|CDC_TABLES|REPLICATION_MAJORITY|PARALLEL_ORPHAN_BACKLOG|STALE_QUEUE_SWEEP|BACKUP_STARTED_MID_RUN|LOG_SPACE_HIGH|PERSIST_SAMPLE_INADEQUATE|IO_CORRUPTION|STOPBYTIME_OVERSHOOT|QS_FORCED_PLANS|TOCTOU_SKIPS|CONSECUTIVE_FAILURES_ELEVATED|SILENT_NOOP|QUEUE_ALREADY_SATISFIED|QUEUE_COMPLETED_BY_PEER|QUEUE_HELD_BY_PEERS|QUEUE_LOOKUP_FAILED|QUEUE_CLAIM_LOST'),
             (N'PARALLEL',      N'@StatsInParallel=Y. Requires dbo.Queue + dbo.QueueStatistic (auto-created). Run same EXEC from multiple Agent steps. @Execute=N ignores parallel mode and previews from this run''s discovery without touching the queue. AG-secondary guard and orphan-row sweep run at startup. A lazy table-lookup error returns this worker''s still-owned claim to the queue, stops this worker with ERROR/QUEUE_LOOKUP_FAILED, and does not count a statistics attempt.'),
             (N'PARALLEL COUNTS', N'In parallel mode, StatsFound is this worker''s qualifying-candidate count at discovery; workers can see the same stats, so it is not a group total. StatsProcessed, StatsSucceeded, and StatsFailed count this worker''s attempts. At run end, a discovering worker counts its own unprocessed stats on unfinished tables not held by an exact active peer request. A queue joiner counts the StatsCount sum for unfinished tables not held by an exact active peer request. Unclaimed and abandoned work remains; peer-held work does not. StatsRemaining can differ from StatsFound minus StatsProcessed because of peer-held work, and these counters are not additive across workers.'),
             (N'QUERY STORE',   N'@QueryStore=CPU/DURATION/READS/etc. to prioritize stats on high-workload tables.  WAITS filters to Buffer Latch, Buffer IO, Memory, Other Disk IO -- wait classes statistics quality can influence.  WAIT_CPU: CPU-scheduler waits (SOS_SCHEDULER_YIELD) -- wait-bound queries the runtime metrics miss.  OFF to disable.  NOTE: these metrics PRESELECT which stats to update BEFORE the run; they are not proof of a spill in the UPDATE STATISTICS statement itself -- see SPILL PROOF.'),
@@ -1915,6 +1915,7 @@ BEGIN
         @max_consecutive_failures_seen integer = 0, /* #ibyc: peak value for CONSECUTIVE_FAILURES_ELEVATED warning */
         @total_pages_processed bigint = 0, /* v2.24: accumulated page count for volume reporting */
         @warnings nvarchar(max) = N'', /* Collected warnings for @WarningsOut OUTPUT */
+        @queue_claim_lost bit = 0,
         /* zks1 / gh-533: forced-plan force_failure_count delta total across all target DBs.
            Populated by the post-run forced-plan check when it runs; hoisted here so the
            Summary XML builder can reference it unconditionally (NULLIF omits when zero). */
@@ -1962,7 +1963,9 @@ BEGIN
         @lazy_lookup_error_number integer = NULL,
         @lazy_lookup_error_message nvarchar(2048) = NULL,
         @lazy_lookup_release_rows integer = NULL,
-        @lazy_lookup_release_error nvarchar(2048) = NULL;
+        @lazy_lookup_release_error nvarchar(2048) = NULL,
+        @queue_claim_lost_after_stat bit = 0,
+        @queue_claim_write_rows integer = 0;
 
     /*
     Availability Group variables
@@ -8771,12 +8774,14 @@ OPTION (RECOMPILE);';
                 FROM dbo.QueueStatistic AS qs WITH (ROWLOCK, READPAST)
                 WHERE qs.QueueID = @qid
                 AND   qs.TableStartTime IS NULL
+                AND   qs.TableEndTime IS NULL
                 AND   qs.TablePriority =
                       (
                           SELECT MIN(qs2.TablePriority)
                           FROM dbo.QueueStatistic AS qs2 WITH (ROWLOCK, READPAST)
                           WHERE qs2.QueueID = @qid
                           AND   qs2.TableStartTime IS NULL
+                          AND   qs2.TableEndTime IS NULL
                       );';
 
                 INSERT INTO @claimed_tables (DatabaseName, SchemaName, ObjectName, ObjectID, TableStartTime, SessionID, RequestID, RequestStartTime)
@@ -8822,6 +8827,7 @@ OPTION (RECOMPILE);';
                         SELECT 1 FROM #stats_to_process AS stp
                         WHERE stp.database_name = @claimed_table_database
                         AND   stp.object_id = @claimed_table_object_id
+                        AND   stp.processed = 0
                     )
                     BEGIN
                         DECLARE @lazy_mop_sql nvarchar(max);
@@ -9101,7 +9107,26 @@ OPTION (RECOMPILE);';
                                 AND   qs.DatabaseName = @claimed_table_database
                                 AND   qs.SchemaName = @claimed_table_schema
                                 AND   qs.ObjectName = @claimed_table_name
+                                AND   qs.ObjectID = @claimed_table_object_id
+                                AND   qs.TableEndTime IS NULL
+                                AND   qs.TableStartTime = @claimed_table_start_time
+                                AND   qs.SessionID = @claimed_table_session_id
+                                AND   ((qs.RequestID = @claimed_table_request_id) OR (qs.RequestID IS NULL AND @claimed_table_request_id IS NULL))
+                                AND   ((qs.RequestStartTime = @claimed_table_request_start_time) OR (qs.RequestStartTime IS NULL AND @claimed_table_request_start_time IS NULL))
                                 OPTION (RECOMPILE); /* filtered index: compile after the SET options above apply */
+
+                                SET @queue_claim_write_rows = @@ROWCOUNT;
+
+                                IF @queue_claim_write_rows = 0
+                                BEGIN
+                                    SET @queue_claim_lost = 1;
+                                    SET @warnings = ISNULL(@warnings, N'') + N'QUEUE_CLAIM_LOST: ownership lost for '
+                                        + QUOTENAME(@claimed_table_database) + N'.' + QUOTENAME(@claimed_table_schema) + N'.' + QUOTENAME(@claimed_table_name) + N'; ';
+                                    IF CHARINDEX(N'QUEUE_CLAIM_LOST', ISNULL(@WarningsCodesOut, N'')) = 0
+                                        SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'QUEUE_CLAIM_LOST';
+                                    RAISERROR(N'Queue claim ownership was lost for %s.%s.%s; queue row left unchanged.', 10, 1,
+                                        @claimed_table_database, @claimed_table_schema, @claimed_table_name) WITH NOWAIT;
+                                END;
 
                                 /* tracking issue: emit BEFORE nulling the claim variables -- the
                                    previous ordering always rendered NULL.NULL. */
@@ -9141,6 +9166,7 @@ OPTION (RECOMPILE);';
                         FROM dbo.QueueStatistic AS qs3
                         WHERE qs3.QueueID = @queue_id
                         AND   qs3.TableStartTime IS NULL
+                        AND   qs3.TableEndTime IS NULL
                     )
                     BEGIN
                         IF @Debug = 1
@@ -10385,14 +10411,35 @@ OPTION (RECOMPILE);';
                 AND OBJECT_ID(N'dbo.QueueStatistic', N'U') IS NOT NULL
                 AND @has_heartbeat_col = 1
                 BEGIN
+                    SET @queue_claim_lost_after_stat = 0;
                     BEGIN TRY
                         EXEC sp_executesql
-                            N'UPDATE dbo.QueueStatistic SET LastStatCompletedAt = SYSDATETIME() WHERE QueueID = @qid AND DatabaseName = @db AND SchemaName = @sch AND ObjectName = @obj;',
-                            N'@qid int, @db sysname, @sch sysname, @obj sysname',
+                            N'UPDATE dbo.QueueStatistic
+                              SET LastStatCompletedAt = SYSDATETIME()
+                              WHERE QueueID = @qid
+                              AND DatabaseName = @db
+                              AND SchemaName = @sch
+                              AND ObjectName = @obj
+                              AND ObjectID = @object_id
+                              AND TableEndTime IS NULL
+                              AND TableStartTime = @claim_start
+                              AND SessionID = @claim_session
+                              AND ((RequestID = @claim_request_id) OR (RequestID IS NULL AND @claim_request_id IS NULL))
+                              AND ((RequestStartTime = @claim_request_start) OR (RequestStartTime IS NULL AND @claim_request_start IS NULL));
+                              SET @rows_out = @@ROWCOUNT;',
+                            N'@qid int, @db sysname, @sch sysname, @obj sysname, @object_id int, @claim_start datetime2(7), @claim_session smallint, @claim_request_id int, @claim_request_start datetime, @rows_out int OUTPUT',
                             @qid = @queue_id,
                             @db = @claimed_table_database,
                             @sch = @claimed_table_schema,
-                            @obj = @claimed_table_name;
+                            @obj = @claimed_table_name,
+                            @object_id = @claimed_table_object_id,
+                            @claim_start = @claimed_table_start_time,
+                            @claim_session = @claimed_table_session_id,
+                            @claim_request_id = @claimed_table_request_id,
+                            @claim_request_start = @claimed_table_request_start_time,
+                            @rows_out = @queue_claim_write_rows OUTPUT;
+                        IF @queue_claim_write_rows = 0
+                            SET @queue_claim_lost_after_stat = 1;
                     END TRY
                     BEGIN CATCH
                         /* Heartbeat failure is non-fatal -- the stat update succeeded. Log warning only. */
@@ -10578,6 +10625,27 @@ OPTION (RECOMPILE);';
                     SET @log_error_msg = LEFT(ERROR_MESSAGE(), 3900);
                     RAISERROR(N'  WARNING: Failed to update CommandLog (%s). Stat update succeeded.', 10, 1, @log_error_msg) WITH NOWAIT;
                 END CATCH;
+
+                IF @queue_claim_lost_after_stat = 1
+                BEGIN
+                    SET @queue_claim_lost = 1;
+                    SET @warnings = ISNULL(@warnings, N'') + N'QUEUE_CLAIM_LOST: ownership lost for '
+                        + QUOTENAME(@claimed_table_database) + N'.' + QUOTENAME(@claimed_table_schema) + N'.' + QUOTENAME(@claimed_table_name) + N'; ';
+                    IF CHARINDEX(N'QUEUE_CLAIM_LOST', ISNULL(@WarningsCodesOut, N'')) = 0
+                        SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'QUEUE_CLAIM_LOST';
+                    RAISERROR(N'Queue claim ownership was lost for %s.%s.%s; queue row left unchanged.', 10, 1,
+                        @claimed_table_database, @claimed_table_schema, @claimed_table_name) WITH NOWAIT;
+                    SELECT
+                        @claimed_table_database = NULL,
+                        @claimed_table_schema = NULL,
+                        @claimed_table_name = NULL,
+                        @claimed_table_object_id = NULL,
+                        @claimed_table_start_time = NULL,
+                        @claimed_table_session_id = NULL,
+                        @claimed_table_request_id = NULL,
+                        @claimed_table_request_start_time = NULL;
+                    CONTINUE;
+                END;
 
                 /*
                 #168 (P2): After stat update, warn if this table has ANY forced plans in Query Store.
@@ -10995,7 +11063,36 @@ OPTION (RECOMPILE);';
                 AND   qs.DatabaseName = @claimed_table_database
                 AND   qs.SchemaName = @claimed_table_schema
                 AND   qs.ObjectName = @claimed_table_name
+                AND   qs.ObjectID = @claimed_table_object_id
+                AND   qs.TableEndTime IS NULL
+                AND   qs.TableStartTime = @claimed_table_start_time
+                AND   qs.SessionID = @claimed_table_session_id
+                AND   ((qs.RequestID = @claimed_table_request_id) OR (qs.RequestID IS NULL AND @claimed_table_request_id IS NULL))
+                AND   ((qs.RequestStartTime = @claimed_table_request_start_time) OR (qs.RequestStartTime IS NULL AND @claimed_table_request_start_time IS NULL))
                 OPTION (RECOMPILE); /* filtered index: compile after the SET options above apply */
+
+                SET @queue_claim_write_rows = @@ROWCOUNT;
+
+                IF @queue_claim_write_rows = 0
+                BEGIN
+                    SET @queue_claim_lost = 1;
+                    SET @warnings = ISNULL(@warnings, N'') + N'QUEUE_CLAIM_LOST: ownership lost for '
+                        + QUOTENAME(@claimed_table_database) + N'.' + QUOTENAME(@claimed_table_schema) + N'.' + QUOTENAME(@claimed_table_name) + N'; ';
+                    IF CHARINDEX(N'QUEUE_CLAIM_LOST', ISNULL(@WarningsCodesOut, N'')) = 0
+                        SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'QUEUE_CLAIM_LOST';
+                    RAISERROR(N'Queue claim ownership was lost for %s.%s.%s; queue row left unchanged.', 10, 1,
+                        @claimed_table_database, @claimed_table_schema, @claimed_table_name) WITH NOWAIT;
+                    SELECT
+                        @claimed_table_database = NULL,
+                        @claimed_table_schema = NULL,
+                        @claimed_table_name = NULL,
+                        @claimed_table_object_id = NULL,
+                        @claimed_table_start_time = NULL,
+                        @claimed_table_session_id = NULL,
+                        @claimed_table_request_id = NULL,
+                        @claimed_table_request_start_time = NULL;
+                    CONTINUE;
+                END;
 
                 IF @Debug = 1
                 BEGIN
@@ -13016,6 +13113,7 @@ OPTION (RECOMPILE);';
             /* tracking issue: discovered work but processed none -- never a success */
             WHEN @silent_noop = 1 THEN N'ERROR'
             WHEN @stats_failed > 0 THEN N'ERROR'
+            WHEN @queue_claim_lost = 1 THEN N'WARNING'
             WHEN @remaining_stats > 0 THEN N'WARNING'
             WHEN @stats_skipped > 0 AND @Execute = N'Y' THEN N'WARNING'
             ELSE N'SUCCESS'
@@ -13036,6 +13134,8 @@ OPTION (RECOMPILE);';
             WHEN @silent_noop = 1
                 THEN N'SILENT NO-OP: ' + CONVERT(nvarchar(10), @total_stats)
                     + N' stat(s) discovered, 0 processed (' + ISNULL(@stop_reason, N'unknown') + N')'
+            WHEN @queue_claim_lost = 1
+                THEN N'Queue claim ownership was lost for one or more tables; see warnings.'
             WHEN @peer_queue_completed = 1
                 THEN N'Another parallel worker completed the queue; no statistics needed updating'
             WHEN @stats_failed > 0 AND @remaining_stats > 0

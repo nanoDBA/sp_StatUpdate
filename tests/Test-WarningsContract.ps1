@@ -184,7 +184,7 @@ if (-not $SkipSetup) {
 # =====================================================================
 # STEP 3: RUN TESTS
 # =====================================================================
-Write-Host "[3/4] Running 5 tests..." -ForegroundColor Yellow
+Write-Host "[3/4] Running 6 tests..." -ForegroundColor Yellow
 Write-Host ""
 
 $results = [System.Collections.ArrayList]::new()
@@ -320,7 +320,7 @@ Add-Result "T_WC2: @WarningsCodesOut OUTPUT contains EMPTY_STRING_PARAM" $(if ($
 # T_WC3: @Help WARNINGS topic contains CONSECUTIVE_FAILURES_ELEVATED
 # T_WC4: @Help WARNINGS topic contains TOCTOU_SKIPS
 # ================================================================
-Write-Host "  Running T_WC3/T_WC4/T_WC6/T_WC7..." -NoNewline
+Write-Host "  Running T_WC3/T_WC4/T_WC6/T_WC7/T_WC8..." -NoNewline
 
 $rHelp = Invoke-Sql -ServerAddr $Server -SrvPort $Port -Pwd $Password -Timeout 60 `
     -Query "EXEC dbo.sp_StatUpdate @Help = N'1';"
@@ -329,6 +329,7 @@ $t3Ok = $false; $t3Detail = "WARNINGS topic not found in @Help output"
 $t4Ok = $false; $t4Detail = "WARNINGS topic not found in @Help output"
 $t6Ok = $false; $t6Detail = "WARNINGS topic not found in @Help output"
 $t7Ok = $false; $t7Detail = "WARNINGS topic not found in @Help output"
+$t8Ok = $false; $t8Detail = "WARNINGS topic not found in @Help output"
 
 if ($rHelp.ExitCode -eq 0 -and $rHelp.DataSet -and $rHelp.DataSet.Tables.Count -gt 0) {
     foreach ($tbl in $rHelp.DataSet.Tables) {
@@ -364,6 +365,13 @@ if ($rHelp.ExitCode -eq 0 -and $rHelp.DataSet -and $rHelp.DataSet.Tables.Count -
                     } else {
                         $t7Detail = "WARNINGS topic found but QUEUE_HELD_BY_PEERS absent"
                     }
+
+                    if ($detail -like "*QUEUE_CLAIM_LOST*") {
+                        $t8Ok     = $true
+                        $t8Detail = "WARNINGS topic detail contains QUEUE_CLAIM_LOST"
+                    } else {
+                        $t8Detail = "WARNINGS topic found but QUEUE_CLAIM_LOST absent"
+                    }
                     break
                 }
             }
@@ -375,12 +383,14 @@ if ($rHelp.ExitCode -eq 0 -and $rHelp.DataSet -and $rHelp.DataSet.Tables.Count -
     $t4Detail = $t3Detail
     $t6Detail = $t3Detail
     $t7Detail = $t3Detail
+    $t8Detail = $t3Detail
 }
 Write-Host " done"
 Add-Result "T_WC3: @Help WARNINGS topic contains CONSECUTIVE_FAILURES_ELEVATED" $(if ($t3Ok) { "PASS" } else { "FAIL" }) $t3Detail
 Add-Result "T_WC4: @Help WARNINGS topic contains TOCTOU_SKIPS" $(if ($t4Ok) { "PASS" } else { "FAIL" }) $t4Detail
 Add-Result "T_WC6: @Help WARNINGS topic contains QUEUE_COMPLETED_BY_PEER" $(if ($t6Ok) { "PASS" } else { "FAIL" }) $t6Detail
 Add-Result "T_WC7: @Help WARNINGS topic contains QUEUE_HELD_BY_PEERS" $(if ($t7Ok) { "PASS" } else { "FAIL" }) $t7Detail
+Add-Result "T_WC8: @Help WARNINGS topic contains QUEUE_CLAIM_LOST" $(if ($t8Ok) { "PASS" } else { "FAIL" }) $t8Detail
 
 # ================================================================
 # T_WC5: Early-return (NO_QUALIFYING_STATS) END row carries WarningsCodes
@@ -522,7 +532,7 @@ if ($ResultsPath) {
     $commit = (& git -C $RepoRoot rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-fA-F]{40}$') { throw 'Could not resolve the tested source commit.' }
     Write-StructuredLegacyResults -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $sqlStatus.Build `
-        -ServerAliveAtEnd $sqlStatus.Alive -Suite 'WarningsContract' -ExpectedCount 7 `
+        -ServerAliveAtEnd $sqlStatus.Alive -Suite 'WarningsContract' -ExpectedCount 8 `
         -Results @($results) -StartedAt $startedAt -EndedAt (Get-Date)
 }
 

@@ -94,12 +94,12 @@ $requiredCounts = @{
     AbortOnIntegrityError = 5
     FreshStatQualification = 8
     BugHuntRegressions = 4
-    WarningsContract = 7
+    WarningsContract = 8
     RlsDebugWarnings = 2
     StatUpdateDiag = 293
     DiagChecksCoverage = 12
     DiagTargetChecks = 7
-    LateParallelWorker = 22
+    LateParallelWorker = 24
     SqlAgentParallelJobs = 9
 }
 

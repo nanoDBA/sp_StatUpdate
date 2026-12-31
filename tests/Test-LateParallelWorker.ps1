@@ -1096,6 +1096,94 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
         if($barrierConnection){$barrierConnection.Dispose()}
         Remove-Item -LiteralPath $instrumentedPath -Force -ErrorAction SilentlyContinue
     }
+
+    foreach($claimMode in @('successor','released')) {
+        $claimLossName=if($claimMode -eq 'successor'){'Late worker cannot overwrite a successor queue claim'}else{'Late worker continues after its queue claim is released'}
+        $claimTrigger='dbo.trg_LateParallelWorkerClaimLoss'
+        $claimResource='sp_StatUpdate_claim_loss_'+[guid]::NewGuid().ToString('N')
+        $claimBarrierConnection=$null;$claimBarrierCommand=$null;$claimBarrierHeld=$false;$claimWorker=$null
+        try {
+            $null=Ensure-CompletedQueue $databaseName $queueId
+            Reset-QueueClaims $queueId
+            Set-StatsStale $databaseName
+            $r=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET DatabaseName=N'$databaseName',TablePriority=CASE ObjectName WHEN N'Orders' THEN 1 WHEN N'Customers' THEN 2 ELSE 3 END WHERE QueueID=$queueId; SELECT changed=@@ROWCOUNT;"
+            if($r.ExitCode -or [int]$r.DataSet.Tables[$r.DataSet.Tables.Count-1].Rows[0]['changed'] -ne 3){throw 'Could not restore all table identities in the claim-loss fixture.'}
+            $null=Set-DeadQueueOwner $queueId
+            $connectionString="Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
+            $claimBarrierConnection=[System.Data.SqlClient.SqlConnection]::new($connectionString);$claimBarrierConnection.Open()
+            $claimBarrierCommand=$claimBarrierConnection.CreateCommand()
+            $claimBarrierCommand.CommandText='SELECT successor_session=@@SPID,successor_login=CONVERT(varchar(23),login_time,121) FROM sys.dm_exec_sessions WHERE session_id=@@SPID;'
+            $successorIdentity=$claimBarrierCommand.ExecuteReader()
+            try { if(-not $successorIdentity.Read()){throw 'Could not read the live successor session identity.'};$successorSession=[int]$successorIdentity['successor_session'];$successorLogin=[string]$successorIdentity['successor_login'] } finally { $successorIdentity.Dispose() }
+            $sentinelStart='2098-01-02T03:04:05.1234567'
+            $sentinelCompleted='2098-01-02T03:04:08'
+            $claimMutation=if($claimMode -eq 'successor') {
+                "UPDATE dbo.QueueStatistic SET TableStartTime=CONVERT(datetime2(7),'$sentinelStart'),SessionID=$successorSession,RequestID=NULL,RequestStartTime=NULL,ClaimLoginTime=CONVERT(datetime,'$successorLogin',121),LastStatCompletedAt=CONVERT(datetime2(7),'$sentinelCompleted'),TableEndTime=NULL,StatsUpdated=7,StatsFailed=8,StatsSkipped=9 WHERE QueueID=$queueId AND ObjectName=N'Orders';"
+            } else {
+                "UPDATE dbo.QueueStatistic SET TableStartTime=NULL,SessionID=NULL,RequestID=NULL,RequestStartTime=NULL,ClaimLoginTime=NULL,LastStatCompletedAt=NULL,TableEndTime=NULL,StatsUpdated=0,StatsFailed=0,StatsSkipped=0 WHERE QueueID=$queueId AND ObjectName=N'Orders';"
+            }
+            $triggerSql=@"
+CREATE TRIGGER $claimTrigger ON dbo.CommandLog AFTER UPDATE AS
+BEGIN
+    SET NOCOUNT ON;
+    IF EXISTS (SELECT 1 FROM inserted WHERE CommandType=N'UPDATE_STATISTICS' AND EndTime IS NOT NULL AND DatabaseName=N'$databaseName' AND ObjectName=N'Orders' AND StatisticsName=N'st_Orders_e')
+    BEGIN
+        $claimMutation
+        DECLARE @test_lock_result int;
+        EXEC @test_lock_result=sys.sp_getapplock @Resource=N'$claimResource',@LockMode=N'Shared',@LockOwner=N'Session',@LockTimeout=30000;
+        IF @test_lock_result<0 THROW 51010,'Queue claim fixture barrier failed.',1;
+        EXEC sys.sp_releaseapplock @Resource=N'$claimResource',@LockOwner=N'Session';
+    END;
+END;
+"@
+            $r=Invoke-Sql -Db $maintenanceName -Query $triggerSql
+            if($r.ExitCode){throw "Could not create the $claimMode queue-claim fixture: $($r.Error)"}
+            $claimBarrierCommand.CommandText="DECLARE @lock_result int; EXEC @lock_result=sys.sp_getapplock @Resource=N'$claimResource',@LockMode=N'Exclusive',@LockOwner=N'Session',@LockTimeout=0; SELECT @lock_result;"
+            if([int]$claimBarrierCommand.ExecuteScalar() -lt 0){throw 'Could not take the queue-claim fixture barrier.'}
+            $claimBarrierHeld=$true
+            $claimMark=Get-Mark
+            $claimWorker=Start-WorkerAsync $databaseName
+            $deadline=(Get-Date).AddSeconds(45);$triggerWaiting=$false
+            do {
+                $waitState=Invoke-Sql -Db $maintenanceName -Query "SELECT waiting=COUNT(*) FROM sys.dm_tran_locks WHERE request_session_id=$($claimWorker.SessionId) AND resource_type=N'APPLICATION' AND request_status=N'WAIT';"
+                if(-not $waitState.ExitCode -and [int]$waitState.DataSet.Tables[0].Rows[0]['waiting'] -gt 0){$triggerWaiting=$true;break}
+                Start-Sleep -Milliseconds 100
+            } while((Get-Date) -lt $deadline)
+            if(-not $triggerWaiting){throw "The $claimMode queue-claim fixture did not reach its barrier after updating the first table."}
+            $stagedClaimResult=Invoke-Sql -Db $maintenanceName -Query "SELECT TableStartTime,SessionID,RequestID,RequestStartTime,ClaimLoginTime,LastStatCompletedAt,TableEndTime,StatsUpdated,StatsFailed,StatsSkipped FROM dbo.QueueStatistic WITH (NOLOCK) WHERE QueueID=$queueId AND ObjectName=N'Orders';"
+            if($stagedClaimResult.ExitCode -or $stagedClaimResult.DataSet.Tables[0].Rows.Count -ne 1){throw "Could not verify the $claimMode claim mutation while its fixture barrier was held."}
+            $stagedClaim=Get-QueueClaimSnapshot $stagedClaimResult.DataSet.Tables[0].Rows[0]
+            $claimBarrierCommand.CommandText="EXEC sys.sp_releaseapplock @Resource=N'$claimResource',@LockOwner=N'Session';"
+            $null=$claimBarrierCommand.ExecuteNonQuery();$claimBarrierHeld=$false
+            $deadline=(Get-Date).AddSeconds(60)
+            while(-not $claimWorker.Async.IsCompleted -and (Get-Date) -lt $deadline){Start-Sleep -Milliseconds 100}
+            if(-not $claimWorker.Async.IsCompleted){throw "The $claimMode queue-claim worker did not finish after releasing the barrier."}
+            $claimResult=Complete-WorkerAsync $claimWorker;$claimWorker=$null
+            $claimCounts=Get-Counts $databaseName $claimMark
+            $claimUpdates=[int](($claimCounts|Measure-Object -Property update_count -Sum).Sum)
+            $claimRowResult=Invoke-Sql -Db $maintenanceName -Query "SELECT TableStartTime,SessionID,RequestID,RequestStartTime,ClaimLoginTime,LastStatCompletedAt,TableEndTime,StatsUpdated,StatsFailed,StatsSkipped FROM dbo.QueueStatistic WHERE QueueID=$queueId AND ObjectName=N'Orders';"
+            if($claimRowResult.ExitCode -or $claimRowResult.DataSet.Tables[0].Rows.Count -ne 1){throw "Could not read the $claimMode queue row after the worker finished."}
+            $claimRow=Get-QueueClaimSnapshot $claimRowResult.DataSet.Tables[0].Rows[0]
+            if($claimMode -eq 'successor') {
+                $claimRowPreserved=$claimRow.TableStartTime -eq ([datetime]::Parse($sentinelStart).ToString('O')) -and $claimRow.SessionID -eq [string]$successorSession -and $claimRow.RequestID -eq '<NULL>' -and $claimRow.RequestStartTime -eq '<NULL>' -and $claimRow.ClaimLoginTime -eq ([datetime]::Parse($successorLogin).ToString('O')) -and $claimRow.LastStatCompletedAt -eq ([datetime]::Parse($sentinelCompleted).ToString('O')) -and $claimRow.TableEndTime -eq '<NULL>' -and $claimRow.StatsUpdated -eq '7' -and $claimRow.StatsFailed -eq '8' -and $claimRow.StatsSkipped -eq '9'
+                $claimOk=$claimRowPreserved -and [string]$claimResult.Summary.Status -eq 'WARNING' -and $claimResult.ReturnCode -eq 0 -and [string]$claimResult.Summary.WarningsCodes -match '(^|\|)QUEUE_CLAIM_LOST($|\|)' -and $claimUpdates -eq 12 -and @($claimCounts|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0
+            } else {
+                $claimOk=[string]$claimResult.Summary.Status -eq 'WARNING' -and $claimResult.ReturnCode -eq 0 -and [string]$claimResult.Summary.WarningsCodes -match '(^|\|)QUEUE_CLAIM_LOST($|\|)' -and $claimUpdates -eq 12 -and @($claimCounts|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0 -and [int]$claimResult.Summary.StatsRemaining -eq 0 -and [string]$claimResult.Summary.Warnings -notmatch 'SILENT_NOOP'
+                $claimRowPreserved=$null
+            }
+            Add-Result $claimLossName $(if($claimOk){'PASS'}else{'FAIL'}) (@{mode=$claimMode;status=$claimResult.Summary.Status;return_code=$claimResult.ReturnCode;warnings_codes=$claimResult.Summary.WarningsCodes;stats_processed=$claimResult.Summary.StatsProcessed;stats_succeeded=$claimResult.Summary.StatsSucceeded;stats_remaining=$claimResult.Summary.StatsRemaining;updates=$claimUpdates;all_updates_once=@($claimCounts|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0;staged_row=$stagedClaim;row_preserved=$claimRowPreserved;row=$claimRow}|ConvertTo-Json -Compress)
+        } catch {
+            Add-Result $claimLossName 'FAIL' $_.Exception.Message.Replace($Password,'***')
+        } finally {
+            if($claimBarrierHeld -and $claimBarrierCommand){try{$claimBarrierCommand.CommandText="EXEC sys.sp_releaseapplock @Resource=N'$claimResource',@LockOwner=N'Session';";$null=$claimBarrierCommand.ExecuteNonQuery()}catch{}}
+            if($claimWorker){try{$claimWorker.Command.Cancel()}catch{};try{$claimWorker.Command.Dispose()}catch{};try{$claimWorker.Connection.Dispose()}catch{}}
+            if($claimBarrierCommand){$claimBarrierCommand.Dispose()}
+            if($claimBarrierConnection){$claimBarrierConnection.Dispose()}
+            $r=Invoke-Sql -Db $maintenanceName -Query "DROP TRIGGER IF EXISTS $claimTrigger;"
+            if($r.ExitCode){throw "Could not remove the $claimMode queue-claim fixture trigger."}
+        }
+    }
+
 } catch { $result='FAIL'; $detail=$_.Exception.Message.Replace($Password,'***') }
 finally {
     if($failedLookupConnection){$failedLookupConnection.Dispose()}
@@ -1225,6 +1313,6 @@ if($ResultsPath){
     $isAlive=$alive.ExitCode -eq 0;$build=if($isAlive){[string]$alive.DataSet.Tables[0].Rows[0]['ProductVersion']}else{'unavailable'}
     $checks=@($results|ForEach-Object{$c=[ordered]@{check=$_.Test;result=$_.Result;duration_ms=[long]$_.DurationMs};if($_.Result -ne 'PASS'){$c.reason=[string]$_.Detail};$c})
     Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
-    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 22 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 25 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
 }
 if(@($results|Where-Object Result -ne 'PASS').Count -gt 0){exit 1}
