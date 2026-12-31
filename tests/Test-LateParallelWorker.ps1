@@ -42,8 +42,26 @@ function Install-Procedure {
         }
     } finally { $connection.Dispose() }
 }
+function New-MaintenanceDatabase {
+    param([string]$Name)
+    $r=Invoke-Sql -Query "CREATE DATABASE [$Name];"
+    if($r.ExitCode){throw "Could not create isolated maintenance database: $($r.Error)"}
+    $schema=@"
+CREATE TABLE dbo.CommandLog(ID int IDENTITY(1,1) NOT NULL PRIMARY KEY,DatabaseName nvarchar(128) NULL,SchemaName nvarchar(128) NULL,ObjectName nvarchar(128) NULL,ObjectType nvarchar(50) NULL,IndexName nvarchar(128) NULL,IndexType tinyint NULL,StatisticsName nvarchar(128) NULL,PartitionNumber int NULL,ExtendedInfo xml NULL,Command nvarchar(max) NULL,CommandType nvarchar(60) NULL,StartTime datetime2 NULL,EndTime datetime2 NULL,ErrorNumber int NULL,ErrorMessage nvarchar(max) NULL);
+CREATE INDEX IX_CommandLog_CommandType ON dbo.CommandLog(CommandType) INCLUDE (StartTime,EndTime);
+CREATE TABLE dbo.Queue(QueueID int NOT NULL IDENTITY(1,1) PRIMARY KEY,QueueType nvarchar(50) NOT NULL DEFAULT N'sp_StatUpdate',SchemaName sysname NOT NULL DEFAULT N'dbo',ObjectName sysname NOT NULL DEFAULT N'sp_StatUpdate',Parameters nvarchar(max) NULL,ParameterFingerprint int NULL,QueueStartTime datetime2(3) NULL,SessionID smallint NULL,RequestID int NULL,RequestStartTime datetime NULL);
+"@
+    $r=Invoke-Sql -Db $Name -Query $schema
+    if($r.ExitCode){throw "Could not initialize isolated maintenance database: $($r.Error)"}
+    Install-Procedure -Path (Join-Path $repoRoot 'sp_StatUpdate.sql') -Database $Name
+}
+function Remove-MaintenanceDatabase {
+    param([string]$Name)
+    $r=Invoke-Sql -Query "IF DB_ID(N'$Name') IS NOT NULL BEGIN ALTER DATABASE [$Name] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$Name]; END;"
+    if($r.ExitCode){throw "Could not remove isolated maintenance database: $($r.Error)"}
+}
 function Invoke-Worker {
-    param([string]$Database, [int]$TimeLimit = -1, [int]$BatchLimit = 0, [string]$Preset = 'DEFAULT', [string]$Tables = '')
+    param([string]$Database, [int]$TimeLimit = -1, [int]$BatchLimit = 0, [string]$Preset = 'DEFAULT', [string]$Tables = '', [switch]$KeepConnection, [ValidateSet('Y','N')][string]$Parallel = 'Y', [ValidateSet('Y','N')][string]$FailFast = 'N', [string]$MopUpPass = '')
     $cs = "Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
     $connection = [System.Data.SqlClient.SqlConnection]::new($cs); $command = $null; $reader = $null
     $messages=[System.Collections.Generic.List[string]]::new()
@@ -54,14 +72,16 @@ function Invoke-Worker {
         $timeArgument = if ($TimeLimit -lt 0) { 'NULL' } else { [string]$TimeLimit }
         $batchArgument = if ($BatchLimit -gt 0) { [string]$BatchLimit } else { 'NULL' }
         $tablesArgument = if ($Tables) { "N'$Tables'" } else { 'NULL' }
+        $failFastArgument = if ($FailFast -eq 'Y') { '1' } else { '0' }
+        $mopUpArgument = if ($MopUpPass) { ", @MopUpPass = N'$MopUpPass'" } else { '' }
         $command.CommandText = @"
 DECLARE @procedure_return_code int;
 DECLARE @warnings_codes nvarchar(max);
 EXEC @procedure_return_code = dbo.sp_StatUpdate
     @Preset = N'$Preset', @Databases = N'$Database', @Tables = $tablesArgument,
-    @StatsInParallel = N'Y', @SortOrder = N'QUERY_STORE',
+    @StatsInParallel = N'$Parallel', @FailFast = $failFastArgument, @SortOrder = N'QUERY_STORE',
     @QueryStore = N'OFF', @ModificationThreshold = 1, @StatisticsSample = 1,
-    @TimeLimit = $timeArgument, @BatchLimit = $batchArgument,
+    @TimeLimit = $timeArgument, @BatchLimit = $batchArgument$mopUpArgument,
     @WarningsCodesOut = @warnings_codes OUTPUT;
 SELECT ProcedureReturnCode = @procedure_return_code, WarningsCodes = @warnings_codes;
 "@
@@ -82,12 +102,69 @@ SELECT ProcedureReturnCode = @procedure_return_code, WarningsCodes = @warnings_c
         if (-not $row) { throw 'The procedure did not return its summary row.' }
         if ($null -eq $returnCode) { throw 'The procedure return code was not captured.' }
         $summary = [ordered]@{}
-        foreach ($name in @('Status','StatusMessage','StopReason','StatsFound','StatsProcessed','StatsRemaining','WarningsCodes')) {
+        foreach ($name in @('Status','StatusMessage','StopReason','StatsFound','StatsProcessed','StatsSucceeded','StatsFailed','StatsRemaining','WarningsCodes')) {
             if ($row.Table.Columns.Contains($name)) { $value=$row[$name]; $summary[$name]=if ($value -eq [DBNull]::Value) { $null } else { $value } }
         }
         $summary['WarningsCodes'] = $warningsCodes
-        return [PSCustomObject]@{ Summary=$summary; ReturnCode=$returnCode; Messages=@($messages.ToArray()) }
-    } finally { if ($reader) { $reader.Dispose() }; if ($command) { $command.Dispose() }; $connection.Dispose() }
+        return [PSCustomObject]@{ Summary=$summary; ReturnCode=$returnCode; Messages=@($messages.ToArray()); Connection=if($KeepConnection){$connection}else{$null} }
+    } finally { if ($reader) { $reader.Dispose() }; if ($command) { $command.Dispose() }; if (-not $KeepConnection) { $connection.Dispose() } }
+}
+function Start-WorkerAsync {
+    param([string]$Database,[string]$Tables='')
+    $cs = "Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
+    $connection=[System.Data.SqlClient.SqlConnection]::new($cs)
+    $command=$null
+    try {
+        $connection.Open()
+        $spidCommand=$connection.CreateCommand();$spidCommand.CommandText='SELECT @@SPID;';$sessionId=[int]$spidCommand.ExecuteScalar();$spidCommand.Dispose()
+        $command=$connection.CreateCommand();$command.CommandTimeout=300
+        $tablesArgument=if($Tables){"@Tables = N'$Tables',"}else{''}
+        $command.CommandText=@"
+DECLARE @procedure_return_code int;
+DECLARE @warnings_codes nvarchar(max);
+EXEC @procedure_return_code = dbo.sp_StatUpdate
+    @Preset = N'DEFAULT', @Databases = N'$Database', $tablesArgument@StatsInParallel = N'Y', @SortOrder = N'QUERY_STORE',
+    @QueryStore = N'OFF', @ModificationThreshold = 1, @StatisticsSample = 1, @WarningsCodesOut = @warnings_codes OUTPUT;
+SELECT ProcedureReturnCode = @procedure_return_code, WarningsCodes = @warnings_codes;
+"@
+        $async=$command.BeginExecuteReader()
+        return [PSCustomObject]@{Connection=$connection;Command=$command;Async=$async;SessionId=$sessionId}
+    } catch {
+        if($command){$command.Dispose()};$connection.Dispose()
+        throw $_.Exception.Message.Replace($Password,'***')
+    }
+}
+function Complete-WorkerAsync {
+    param($Worker)
+    $reader=$null
+    try {
+        $reader=$Worker.Command.EndExecuteReader($Worker.Async)
+        $data=[System.Data.DataSet]::new()
+        do{$table=[System.Data.DataTable]::new();$table.Load($reader);$null=$data.Tables.Add($table)}while(-not $reader.IsClosed)
+        $summaryRow=$null;$returnCode=$null;$warningsCodes=$null
+        foreach($table in $data.Tables){
+            if($table.Columns.Contains('Status') -and $table.Rows.Count){$summaryRow=$table.Rows[0]}
+            if($table.Columns.Contains('ProcedureReturnCode') -and $table.Rows.Count){$returnCode=[int]$table.Rows[0]['ProcedureReturnCode'];if($table.Columns.Contains('WarningsCodes') -and $table.Rows[0]['WarningsCodes'] -ne [DBNull]::Value){$warningsCodes=[string]$table.Rows[0]['WarningsCodes']}}
+        }
+        if(-not $summaryRow -or $null -eq $returnCode){throw 'Async lookup worker did not return its summary and return code.'}
+        $summary=[ordered]@{}
+        foreach($name in @('Status','StatusMessage','StopReason','StatsProcessed','StatsSucceeded','StatsFailed','StatsRemaining')){if($summaryRow.Table.Columns.Contains($name)){$value=$summaryRow[$name];$summary[$name]=if($value -eq [DBNull]::Value){$null}else{$value}}}
+        $summary['WarningsCodes']=$warningsCodes
+        return [PSCustomObject]@{Summary=$summary;ReturnCode=$returnCode}
+    } finally {
+        if($reader){$reader.Dispose()}
+        if($Worker.Command){$Worker.Command.Dispose()}
+        if($Worker.Connection){$Worker.Connection.Dispose()}
+    }
+}
+function Get-QueueClaimSnapshot {
+    param($Row)
+    $state=[ordered]@{}
+    foreach($name in @('TableStartTime','SessionID','RequestID','RequestStartTime','ClaimLoginTime','LastStatCompletedAt','TableEndTime','StatsUpdated','StatsFailed','StatsSkipped')){
+        $value=$Row[$name]
+        $state[$name]=if($value -eq [DBNull]::Value){'<NULL>'}elseif($value -is [datetime]){$value.ToString('O')}else{[string]$value}
+    }
+    return $state
 }
 function Set-StatsStale {
     param([string]$Database)
@@ -337,7 +414,7 @@ function Add-Result {
 $checkName='Late parallel worker reports peer-completed queue without duplicate updates'
 $result='FAIL'; $detail=''; $databaseName='ParallelWorkerState_'+[guid]::NewGuid().ToString('N').Substring(0,8)
 $maintenanceName='ParallelWorkerStateHarness_'+[guid]::NewGuid().ToString('N').Substring(0,8)
-$databaseCreated=$false; $maintenanceCreated=$false
+$databaseCreated=$false; $maintenanceCreated=$false; $failedLookupConnection=$null;$successorMaintenanceCreated=$false;$successorMaintenanceOriginal=$null;$successorMaintenanceName=$null
 $evidence=[ordered]@{scenario='queue-state';version=$Version;initial=$null;peer=$null;control=$null;unfinished=$null;running_holder=$null;idle_holder=$null;busy_holder=$null}
 try {
     $r=Invoke-Sql -Query "CREATE DATABASE [$maintenanceName];"
@@ -625,9 +702,257 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
     } catch {
         Add-Result 'Time limit mid-table keeps the remaining-stat log exact' 'FAIL' $_.Exception.Message.Replace($Password,'***')
     }
-} catch { $detail=$_.Exception.Message.Replace($Password,'***') }
+    Set-StatsStale $databaseName
+    $null=Set-DeadQueueOwner $queueId
+    $r=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET TablePriority=CASE ObjectName WHEN N'Orders' THEN 1 WHEN N'Customers' THEN 2 ELSE 3 END,DatabaseName=N'$databaseName' WHERE QueueID=$queueId;"
+    if($r.ExitCode){throw 'Could not prepare the fresh-last-table control.'}
+    $r=Invoke-Sql -Db $databaseName -Query 'UPDATE STATISTICS dbo.OrderArchive WITH FULLSCAN;'
+    if($r.ExitCode){throw 'Could not make the last table fresh for the empty-lookup control.'}
+    $freshMark=Get-Mark
+    $freshLast=Invoke-Worker $databaseName
+    $freshCounts=Get-Counts $databaseName $freshMark
+    $freshQueue=Invoke-Sql -Db $maintenanceName -Query "SELECT TableEndTime,StatsUpdated,StatsFailed,StatsSkipped FROM dbo.QueueStatistic WHERE QueueID=$queueId AND ObjectName=N'OrderArchive';"
+    if($freshQueue.ExitCode -or $freshQueue.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not read fresh-last-table evidence.'}
+    $freshRow=$freshQueue.DataSet.Tables[0].Rows[0]
+    $freshUpdated=@($freshCounts|Where-Object{[int]$_.update_count -gt 0})
+    $freshChecks=[ordered]@{status=[string]$freshLast.Summary.Status -eq 'SUCCESS';return_code=$freshLast.ReturnCode -eq 0;stop_reason=[string]$freshLast.Summary.StopReason -eq 'PARALLEL_COMPLETE';no_lookup_code=[string]$freshLast.Summary.WarningsCodes -notmatch 'QUEUE_LOOKUP_FAILED';processed=[int]$freshLast.Summary.StatsProcessed -eq 9;update_count=[int](($freshCounts|Measure-Object -Property update_count -Sum).Sum) -eq 9;each_updated_once=$freshUpdated.Count -eq 9 -and @($freshUpdated|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0;archive_ended=$freshRow['TableEndTime'] -ne [DBNull]::Value;archive_updated=[int]$freshRow['StatsUpdated'] -eq 0;archive_failed=[int]$freshRow['StatsFailed'] -eq 0}
+    $freshOk=@($freshChecks.Values|Where-Object{$_ -eq $false}).Count -eq 0
+    Add-Result 'Fresh last table completes without a lookup error' $(if($freshOk){'PASS'}else{'FAIL'}) (@{checks=$freshChecks;status=$freshLast.Summary.Status;return_code=$freshLast.ReturnCode;stop_reason=$freshLast.Summary.StopReason;processed=$freshLast.Summary.StatsProcessed;updates=[int](($freshCounts|Measure-Object -Property update_count -Sum).Sum);archive_end=$freshRow['TableEndTime'];archive_updated=$freshRow['StatsUpdated'];codes=$freshLast.Summary.WarningsCodes}|ConvertTo-Json -Compress)
+
+    $lookupCheck='Failed lazy table lookup reports an error and leaves work recoverable'
+    Set-StatsStale $databaseName
+    $null=Set-DeadQueueOwner $queueId
+    $missingDatabase='LookupFailureMissing_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+    $r=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET TablePriority=CASE ObjectName WHEN N'Orders' THEN 1 WHEN N'Customers' THEN 2 ELSE 3 END,DatabaseName=N'$missingDatabase' WHERE QueueID=$queueId AND ObjectName=N'OrderArchive';"
+    if($r.ExitCode){throw 'Could not inject the missing-database lookup fault.'}
+    $lookupMark=Get-Mark
+    $failedLookup=Invoke-Worker $databaseName -KeepConnection
+    $failedLookupConnection=$failedLookup.Connection
+    $failedCounts=Get-Counts $databaseName $lookupMark
+    $failedQueue=Invoke-Sql -Db $maintenanceName -Query "SELECT DatabaseName,ObjectName,TablePriority,TableStartTime,TableEndTime,StatsUpdated,StatsFailed,StatsSkipped FROM dbo.QueueStatistic WHERE QueueID=$queueId ORDER BY TablePriority;"
+    $staleArchive=Invoke-Sql -Db $databaseName -Query "SELECT stale=COUNT(*) FROM sys.stats AS s CROSS APPLY sys.dm_db_stats_properties(s.object_id,s.stats_id) AS p WHERE OBJECT_NAME(s.object_id)=N'OrderArchive' AND s.name IN(N'ix_OrderArchive_a',N'st_OrderArchive_b',N'st_OrderArchive_c') AND p.modification_counter>0;"
+    if($failedQueue.ExitCode -or $staleArchive.ExitCode){throw 'Could not read failed-lookup evidence.'}
+    $failedRow=@($failedQueue.DataSet.Tables[0].Rows|Where-Object{[string]$_['ObjectName'] -eq 'OrderArchive'})[0]
+    $priorCounts=@($failedCounts|Where-Object{[string]$_.ObjectName -in @('Orders','Customers')})
+    $failedState=[ordered]@{status=$failedLookup.Summary.Status;status_message=$failedLookup.Summary.StatusMessage;stop_reason=$failedLookup.Summary.StopReason;return_code=$failedLookup.ReturnCode;processed=$failedLookup.Summary.StatsProcessed;succeeded=$failedLookup.Summary.StatsSucceeded;failed=$failedLookup.Summary.StatsFailed;remaining=$failedLookup.Summary.StatsRemaining;codes=$failedLookup.Summary.WarningsCodes;update_rows=[int](($failedCounts|Measure-Object -Property update_count -Sum).Sum);prior_rows_once=($priorCounts.Count -eq 9 -and @($priorCounts|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0);queue_rows=$failedQueue.DataSet.Tables[0].Rows.Count;fault_row_end=$failedRow['TableEndTime'];fault_row_updated=$failedRow['StatsUpdated'];fault_row_failed=$failedRow['StatsFailed'];fault_row_skipped=$failedRow['StatsSkipped'];stale_archive_stats=[int]$staleArchive.DataSet.Tables[0].Rows[0]['stale']}
+    $lookupOk=[string]$failedLookup.Summary.Status -eq 'ERROR' -and $failedLookup.ReturnCode -ne 0 -and
+        [string]$failedLookup.Summary.StopReason -eq 'QUEUE_LOOKUP_FAILED' -and [string]$failedLookup.Summary.WarningsCodes -match '(^|\|)QUEUE_LOOKUP_FAILED($|\|)' -and
+        [int]$failedLookup.Summary.StatsProcessed -eq 9 -and [int]$failedLookup.Summary.StatsSucceeded -eq 9 -and
+        [int]$failedLookup.Summary.StatsFailed -eq 0 -and [int]$failedLookup.Summary.StatsRemaining -eq 3 -and
+        $failedState.update_rows -eq 9 -and $failedState.prior_rows_once -and $failedState.queue_rows -eq 3 -and
+        [DBNull]::Value.Equals($failedRow['TableEndTime']) -and [int]$failedRow['StatsUpdated'] -eq 0 -and
+        [int]$failedRow['StatsFailed'] -eq 0 -and [int]$failedState.stale_archive_stats -eq 3
+    Add-Result $lookupCheck $(if($lookupOk){'PASS'}else{'FAIL'}) ($failedState|ConvertTo-Json -Compress)
+    $r=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET DatabaseName=N'$databaseName' WHERE QueueID=$queueId AND ObjectName=N'OrderArchive';"
+    if($r.ExitCode){throw 'Could not restore the injected database name.'}
+    $failureConnectionStayedOpen=$failedLookupConnection -and $failedLookupConnection.State -eq [System.Data.ConnectionState]::Open
+    $recoveryMark=Get-Mark
+    $recovery=Invoke-Worker $databaseName
+    $recoveryCounts=Get-Counts $databaseName $recoveryMark
+    $archiveCounts=@($recoveryCounts|Where-Object{[string]$_.ObjectName -eq 'OrderArchive'})
+    $recovered=[int](($archiveCounts|Measure-Object -Property update_count -Sum).Sum)
+    $recoveryOk=$failureConnectionStayedOpen -and [string]$recovery.Summary.Status -eq 'SUCCESS' -and $recovery.ReturnCode -eq 0 -and $recovered -eq 3 -and
+        $archiveCounts.Count -eq 3 -and @($archiveCounts|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0
+    Add-Result 'Cleared lazy lookup fault allows queue recovery' $(if($recoveryOk){'PASS'}else{'FAIL'}) (@{status=$recovery.Summary.Status;return_code=$recovery.ReturnCode;updates=$recovered;failed_connection_open=$failureConnectionStayedOpen}|ConvertTo-Json -Compress)
+    $failedLookupConnection.Dispose(); $failedLookupConnection=$null
+
+    $originalMaintenanceName=$maintenanceName;$originalQueueId=$queueId
+    $isolatedMaintenanceName='ParallelWorkerFailFast_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+    try {
+        New-MaintenanceDatabase $isolatedMaintenanceName
+        $maintenanceName=$isolatedMaintenanceName
+        Set-StatsStale $databaseName
+        $seedFailFast=Invoke-Worker $databaseName -FailFast 'Y' -MopUpPass 'Y'
+        if([string]$seedFailFast.Summary.Status -ne 'SUCCESS' -or $seedFailFast.ReturnCode -ne 0){throw 'Could not seed the isolated FailFast/mop-up queue.'}
+        $q=Invoke-Sql -Db $maintenanceName -Query "SELECT TOP(1) QueueID FROM dbo.Queue WHERE Parameters LIKE N'%$databaseName%' ORDER BY QueueID DESC;"
+        if($q.ExitCode -or $q.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not find the isolated FailFast/mop-up queue.'}
+        $queueId=[int]$q.DataSet.Tables[0].Rows[0]['QueueID']
+        Set-StatsStale $databaseName
+        $null=Set-DeadQueueOwner $queueId
+        $missingDatabase='LookupFailureMissing_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+        $r=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET TablePriority=CASE ObjectName WHEN N'Orders' THEN 1 WHEN N'Customers' THEN 2 ELSE 3 END,DatabaseName=N'$missingDatabase' WHERE QueueID=$queueId;"
+        if($r.ExitCode){throw 'Could not inject lookup faults for every queued table.'}
+        $allFaultsMark=Get-Mark
+        $firstFault=Invoke-Worker $databaseName -FailFast 'Y' -MopUpPass 'Y'
+        $retryFault=Invoke-Worker $databaseName -FailFast 'Y' -MopUpPass 'Y'
+        $allFaultCounts=Get-Counts $databaseName $allFaultsMark
+        $allFaultRows=Invoke-Sql -Db $maintenanceName -Query "SELECT TableEndTime,StatsUpdated,StatsFailed,StatsSkipped FROM dbo.QueueStatistic WHERE QueueID=$queueId;"
+        if($allFaultRows.ExitCode){throw 'Could not read all-lookup-fail queue evidence.'}
+        $allFaultState=[ordered]@{first_status=$firstFault.Summary.Status;first_return=$firstFault.ReturnCode;first_reason=$firstFault.Summary.StopReason;first_codes=$firstFault.Summary.WarningsCodes;first_processed=$firstFault.Summary.StatsProcessed;first_failed=$firstFault.Summary.StatsFailed;retry_status=$retryFault.Summary.Status;retry_return=$retryFault.ReturnCode;retry_reason=$retryFault.Summary.StopReason;retry_codes=$retryFault.Summary.WarningsCodes;retry_processed=$retryFault.Summary.StatsProcessed;retry_failed=$retryFault.Summary.StatsFailed;update_rows=[int](($allFaultCounts|Measure-Object -Property update_count -Sum).Sum);queue_rows=$allFaultRows.DataSet.Tables[0].Rows.Count;ended_rows=[int]@($allFaultRows.DataSet.Tables[0].Rows|Where-Object{$_['TableEndTime'] -ne [DBNull]::Value}).Count;updated=[int](($allFaultRows.DataSet.Tables[0].Rows|Measure-Object -Property StatsUpdated -Sum).Sum);failed=[int](($allFaultRows.DataSet.Tables[0].Rows|Measure-Object -Property StatsFailed -Sum).Sum);skipped=[int](($allFaultRows.DataSet.Tables[0].Rows|Measure-Object -Property StatsSkipped -Sum).Sum)}
+        $allFaultOk=@($firstFault,$retryFault|Where-Object{$_.Summary.Status -eq 'ERROR' -and $_.ReturnCode -ne 0 -and $_.Summary.StopReason -eq 'QUEUE_LOOKUP_FAILED' -and [string]$_.Summary.WarningsCodes -match '(^|\|)QUEUE_LOOKUP_FAILED($|\|)' -and [string]$_.Summary.WarningsCodes -notmatch 'QUEUE_ALREADY_SATISFIED' -and [int]$_.Summary.StatsProcessed -eq 0 -and [int]$_.Summary.StatsFailed -eq 0}).Count -eq 2 -and
+            $allFaultState.update_rows -eq 0 -and $allFaultState.queue_rows -eq 3 -and $allFaultState.ended_rows -eq 0 -and $allFaultState.updated -eq 0 -and $allFaultState.failed -eq 0 -and $allFaultState.skipped -eq 0
+        Add-Result 'Repeated lazy lookup failure stops before updates' $(if($allFaultOk){'PASS'}else{'FAIL'}) ($allFaultState|ConvertTo-Json -Compress)
+    } finally {
+        $maintenanceName=$originalMaintenanceName;$queueId=$originalQueueId
+        Remove-MaintenanceDatabase $isolatedMaintenanceName
+    }
+
+    $originalMaintenanceName=$maintenanceName
+    $serialMaintenanceName='ParallelWorkerSerial_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+    try {
+        New-MaintenanceDatabase $serialMaintenanceName
+        $maintenanceName=$serialMaintenanceName
+        Set-StatsStale $databaseName
+        $serialMark=Get-Mark
+        $serial=Invoke-Worker $databaseName -Parallel 'N' -MopUpPass 'Y'
+        $serialCounts=Get-Counts $databaseName $serialMark
+        $serialUpdated=@($serialCounts|Where-Object{[int]$_.update_count -eq 1})
+        $serialOk=[string]$serial.Summary.Status -eq 'SUCCESS' -and $serial.ReturnCode -eq 0 -and [int]$serial.Summary.StatsProcessed -eq 12 -and
+            [int](($serialCounts|Measure-Object -Property update_count -Sum).Sum) -eq 12 -and $serialUpdated.Count -eq 12 -and
+            [string]$serial.Summary.WarningsCodes -notmatch 'QUEUE_LOOKUP_FAILED'
+        Add-Result 'Serial mode remains independent of lazy queue lookup errors' $(if($serialOk){'PASS'}else{'FAIL'}) (@{status=$serial.Summary.Status;return_code=$serial.ReturnCode;processed=$serial.Summary.StatsProcessed;update_count=[int](($serialCounts|Measure-Object -Property update_count -Sum).Sum);updated_once=$serialUpdated.Count;codes=$serial.Summary.WarningsCodes}|ConvertTo-Json -Compress)
+    } finally {
+        $maintenanceName=$originalMaintenanceName
+        Remove-MaintenanceDatabase $serialMaintenanceName
+    }
+
+    $discoveryCheck='Discovering worker recovers a released lookup claim from its own list'
+    $decoyName='ParallelWorkerDecoy_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+    $decoyCreated=$false;$decoyConnection=$null;$discoveringWorker=$null
+    try {
+        $r=Invoke-Sql -Query "CREATE DATABASE [$decoyName];"
+        if($r.ExitCode){throw 'Could not create the decoy database for discovery scheduling.'}
+        $decoyCreated=$true
+        $r=Invoke-Sql -Db $decoyName -Query 'CREATE TABLE dbo.Decoy (id int NOT NULL PRIMARY KEY, value int NULL); INSERT dbo.Decoy VALUES (1,1); UPDATE STATISTICS dbo.Decoy WITH FULLSCAN;'
+        if($r.ExitCode){throw 'Could not create the decoy table for discovery scheduling.'}
+        $databaseList="$databaseName,$decoyName"
+        $tableList='dbo.Orders,dbo.Customers,dbo.OrderArchive,dbo.Decoy'
+        Set-StatsStale $databaseName
+        $seed=Invoke-Worker -Database $databaseList -Tables $tableList
+        if([string]$seed.Summary.Status -ne 'SUCCESS' -or $seed.ReturnCode -ne 0){throw 'Could not seed the shared queue for the discovery recovery case.'}
+        $q=Invoke-Sql -Db $maintenanceName -Query "SELECT TOP(1) QueueID FROM dbo.Queue WHERE Parameters LIKE N'%$databaseList%' ORDER BY QueueID DESC;"
+        if($q.ExitCode -or $q.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not find the shared queue for the discovery recovery case.'}
+        $discoveryQueueId=[int]$q.DataSet.Tables[0].Rows[0]['QueueID']
+        $decoyConnection=[System.Data.SqlClient.SqlConnection]::new("Server=$Server,$Port;Database=$decoyName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30")
+        $decoyConnection.Open()
+        $decoyLock=$decoyConnection.CreateCommand();$decoyLock.CommandText='BEGIN TRANSACTION; ALTER TABLE dbo.Decoy ADD held int NULL;';$null=$decoyLock.ExecuteNonQuery()
+        $decoySessionCommand=$decoyConnection.CreateCommand();$decoySessionCommand.CommandText='SELECT @@SPID;';$decoySession=[int]$decoySessionCommand.ExecuteScalar();$decoySessionCommand.Dispose()
+        Set-StatsStale $databaseName
+        $discoverMark=Get-Mark
+        $discoveringWorker=Start-WorkerAsync $databaseList $tableList
+        $waitDeadline=(Get-Date).AddSeconds(30);$discoveryWaiting=$false
+        do {
+            $waitState=Invoke-Sql -Db $maintenanceName -Query "SELECT waiting=COUNT(*) FROM sys.dm_exec_requests WHERE session_id=$($discoveringWorker.SessionId) AND blocking_session_id=$decoySession AND wait_type LIKE N'LCK_M_SCH_S%';"
+            if(-not $waitState.ExitCode -and [int]$waitState.DataSet.Tables[0].Rows[0]['waiting'] -gt 0){$discoveryWaiting=$true;break}
+            Start-Sleep -Milliseconds 100
+        } while((Get-Date) -lt $waitDeadline)
+        if(-not $discoveryWaiting){throw 'The discovering worker did not wait on the decoy schema lock.'}
+
+        $r=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET TablePriority=CASE ObjectName WHEN N'Orders' THEN 1 WHEN N'Customers' THEN 2 ELSE 3 END,TableStartTime=SYSDATETIME(),TableEndTime=NULL,SessionID=32000,RequestID=NULL,RequestStartTime=NULL,ClaimLoginTime=NULL,LastStatCompletedAt=NULL,StatsUpdated=0,StatsFailed=0,StatsSkipped=0,DatabaseName=CASE WHEN ObjectName=N'OrderArchive' THEN N'$missingDatabase' ELSE N'$databaseName' END WHERE QueueID=$discoveryQueueId; SELECT changed=@@ROWCOUNT;"
+        if($r.ExitCode -or [int]$r.DataSet.Tables[$r.DataSet.Tables.Count-1].Rows[0]['changed'] -ne 3){throw 'Could not stage the three dead-owner queue rows.'}
+        $joiner=Invoke-Worker -Database $databaseList -Tables $tableList -KeepConnection
+        $joinerConnection=$joiner.Connection
+        $joinCounts=Get-Counts $databaseName $discoverMark
+        $faultQueue=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET DatabaseName=N'$databaseName' WHERE QueueID=$discoveryQueueId AND ObjectName=N'OrderArchive'; SELECT changed=@@ROWCOUNT;"
+        if($faultQueue.ExitCode -or [int]$faultQueue.DataSet.Tables[$faultQueue.DataSet.Tables.Count-1].Rows[0]['changed'] -ne 1){throw 'Could not restore the injected lookup database name before recovery.'}
+        $decoyLock.CommandText='ROLLBACK TRANSACTION;';$null=$decoyLock.ExecuteNonQuery()
+        $decoyLock.Dispose();$decoyLock=$null
+        $decoyConnection.Dispose();$decoyConnection=$null
+        $discoverDeadline=(Get-Date).AddSeconds(90)
+        while(-not $discoveringWorker.Async.IsCompleted -and (Get-Date) -lt $discoverDeadline){Start-Sleep -Milliseconds 100}
+        if(-not $discoveringWorker.Async.IsCompleted){throw 'The discovering worker did not finish after the decoy lock was released.'}
+        $discoverer=Complete-WorkerAsync $discoveringWorker;$discoveringWorker=$null
+        $recoveredCounts=Get-Counts $databaseName $discoverMark
+        $provenance=Invoke-Sql -Db $maintenanceName -Query "SELECT ObjectName,FromMopUp=ExtendedInfo.value('(/ExtendedInfo/FromMopUp/text())[1]','bit') FROM dbo.CommandLog WHERE ID>$discoverMark AND CommandType=N'UPDATE_STATISTICS' AND DatabaseName=N'$databaseName' ORDER BY ID;"
+        if($provenance.ExitCode){throw 'Could not read update provenance for the discovery recovery case.'}
+        $joinerUpdates=[int](($joinCounts|Measure-Object -Property update_count -Sum).Sum)
+        $recoveredTotal=[int](($recoveredCounts|Measure-Object -Property update_count -Sum).Sum)
+        $archiveUpdates=@($recoveredCounts|Where-Object{[string]$_.ObjectName -eq 'OrderArchive'})
+        $joinerFailed=[string]$joiner.Summary.Status -eq 'ERROR' -and $joiner.ReturnCode -ne 0 -and [string]$joiner.Summary.StopReason -eq 'QUEUE_LOOKUP_FAILED' -and [int]$joiner.Summary.StatsProcessed -eq 9 -and [int]$joiner.Summary.StatsSucceeded -eq 9
+        $discovererRecovered=[string]$discoverer.Summary.Status -eq 'SUCCESS' -and $discoverer.ReturnCode -eq 0 -and [int]$discoverer.Summary.StatsProcessed -eq 3 -and [string]$discoverer.Summary.WarningsCodes -notmatch 'QUEUE_COMPLETED_BY_PEER|QUEUE_ALREADY_SATISFIED'
+        $provenanceOk=$provenance.DataSet.Tables[0].Rows.Count -eq 12 -and @($provenance.DataSet.Tables[0].Rows|Where-Object{[string]$_['ObjectName'] -eq 'OrderArchive' -and $_['FromMopUp'] -eq [DBNull]::Value}).Count -eq 3 -and @($provenance.DataSet.Tables[0].Rows|Where-Object{[string]$_['ObjectName'] -ne 'OrderArchive' -and [int]$_['FromMopUp'] -eq 1}).Count -eq 9
+        $discoveryOk=$joinerFailed -and $joinerUpdates -eq 9 -and $discovererRecovered -and $recoveredTotal -eq 12 -and $archiveUpdates.Count -eq 3 -and @($archiveUpdates|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0 -and $provenanceOk
+        Add-Result $discoveryCheck $(if($discoveryOk){'PASS'}else{'FAIL'}) (@{joiner_status=$joiner.Summary.Status;joiner_return=$joiner.ReturnCode;joiner_processed=$joiner.Summary.StatsProcessed;joiner_updates=$joinerUpdates;discoverer_status=$discoverer.Summary.Status;discoverer_return=$discoverer.ReturnCode;discoverer_processed=$discoverer.Summary.StatsProcessed;discoverer_codes=$discoverer.Summary.WarningsCodes;all_updates_once=$recoveredTotal -eq 12;archive_updates=$archiveUpdates.Count;provenance_ok=$provenanceOk}|ConvertTo-Json -Compress)
+        $joinerConnection.Dispose()
+    } catch {
+        Add-Result $discoveryCheck 'FAIL' $_.Exception.Message.Replace($Password,'***')
+    } finally {
+        if($discoveringWorker){try{$discoveringWorker.Command.Cancel()}catch{};try{$discoveringWorker.Command.Dispose()}catch{};try{$discoveringWorker.Connection.Dispose()}catch{}}
+        if($decoyConnection){try{$decoyConnection.Dispose()}catch{}}
+        if($decoyCreated){Remove-MaintenanceDatabase $decoyName}
+    }
+
+    $successorMaintenanceOriginal=$maintenanceName
+    $successorMaintenanceName='ParallelWorkerSuccessor_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+    New-MaintenanceDatabase $successorMaintenanceName
+    $successorMaintenanceCreated=$true
+    $maintenanceName=$successorMaintenanceName
+    Set-StatsStale $databaseName
+    $seed=Invoke-Worker -Database $databaseName
+    if([string]$seed.Summary.Status -ne 'SUCCESS' -or $seed.ReturnCode -ne 0){throw 'Could not seed the isolated successor-ownership queue.'}
+    $successorQueue=Invoke-Sql -Db $maintenanceName -Query 'SELECT TOP(1) QueueID FROM dbo.Queue ORDER BY QueueID DESC;'
+    if($successorQueue.ExitCode -or $successorQueue.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not find the isolated successor-ownership queue.'}
+    $queueId=[int]$successorQueue.DataSet.Tables[0].Rows[0]['QueueID']
+    Set-StatsStale $databaseName
+    $null=Set-DeadQueueOwner $queueId
+    $missingDatabase='LookupFailureMissing_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+    $r=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET TablePriority=CASE ObjectName WHEN N'Orders' THEN 1 WHEN N'Customers' THEN 2 ELSE 3 END,DatabaseName=CASE WHEN ObjectName=N'OrderArchive' THEN N'$missingDatabase' ELSE N'$databaseName' END WHERE QueueID=$queueId;"
+    if($r.ExitCode){throw 'Could not prepare the successor-ownership fixture.'}
+    $procedurePath=Join-Path $repoRoot 'sp_StatUpdate.sql'
+    $source=[IO.File]::ReadAllText($procedurePath)
+    $newline=if($source.Contains("`r`n")){"`r`n"}else{"`n"}
+    $anchor=(' '*24)+'IF @lazy_lookup_error_number IS NOT NULL'+$newline+(' '*24)+'BEGIN'+$newline+(' '*28)+'BEGIN TRY'
+    if([regex]::Matches($source,[regex]::Escape($anchor)).Count -ne 1){throw 'Could not place the disposable successor barrier at one exact lookup-error anchor.'}
+    $resource='sp_StatUpdate_lookup_owner_'+[guid]::NewGuid().ToString('N')
+    $barrierCode=(' '*24)+'IF @lazy_lookup_error_number IS NOT NULL'+$newline+(' '*24)+'BEGIN'+$newline+
+        (' '*28)+'DECLARE @test_barrier_result int;'+$newline+
+        (' '*28)+"EXEC @test_barrier_result = sys.sp_getapplock @Resource=N'$resource', @LockMode=N'Shared', @LockOwner=N'Session', @LockTimeout=30000;"+$newline+
+        (' '*28)+"IF @test_barrier_result < 0 THROW 51001, 'Test lookup barrier was not acquired.', 1;"+$newline+
+        (' '*28)+"EXEC sys.sp_releaseapplock @Resource=N'$resource', @LockOwner=N'Session';"+$newline+
+        (' '*28)+'BEGIN TRY'
+    $instrumentedPath=[IO.Path]::Combine([IO.Path]::GetTempPath(), 'stat-update-barrier-'+[guid]::NewGuid().ToString('N')+'.sql')
+    [IO.File]::WriteAllText($instrumentedPath,$source.Replace($anchor,$barrierCode),[Text.UTF8Encoding]::new($false))
+    $barrierConnection=$null;$barrierWorker=$null;$barrierHeld=$false
+    try {
+        Install-Procedure $instrumentedPath $maintenanceName
+        $connectionString="Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
+        $barrierConnection=[System.Data.SqlClient.SqlConnection]::new($connectionString);$barrierConnection.Open()
+        $lockCommand=$barrierConnection.CreateCommand();$lockCommand.CommandText="DECLARE @lock_result int; EXEC @lock_result=sys.sp_getapplock @Resource=N'$resource',@LockMode=N'Exclusive',@LockOwner=N'Session',@LockTimeout=0; SELECT @lock_result;"
+        if([int]$lockCommand.ExecuteScalar() -lt 0){throw 'Could not take the test-only queue ownership barrier.'}
+        $barrierHeld=$true
+        $spidCommand=$barrierConnection.CreateCommand();$spidCommand.CommandText='SELECT @@SPID;';$successorSession=[int]$spidCommand.ExecuteScalar();$spidCommand.Dispose()
+        $barrierMark=Get-Mark
+        $barrierWorker=Start-WorkerAsync $databaseName
+        $deadline=(Get-Date).AddSeconds(20);$waiting=$false
+        do {
+            $waitState=Invoke-Sql -Db $maintenanceName -Query "SELECT waiting=COUNT(*) FROM sys.dm_tran_locks WHERE request_session_id=$($barrierWorker.SessionId) AND resource_type=N'APPLICATION' AND request_status=N'WAIT';"
+            if(-not $waitState.ExitCode -and [int]$waitState.DataSet.Tables[0].Rows[0]['waiting'] -gt 0){$waiting=$true;break}
+            Start-Sleep -Milliseconds 100
+        } while((Get-Date) -lt $deadline)
+        if(-not $waiting){throw 'The instrumented worker did not reach the lookup-release barrier.'}
+
+        $r=Invoke-Sql -Db $maintenanceName -Query "DECLARE @successor_start datetime2(7)=SYSDATETIME(); UPDATE dbo.QueueStatistic SET TableStartTime=@successor_start,SessionID=$successorSession,RequestID=NULL,RequestStartTime=NULL,ClaimLoginTime=SYSDATETIME(),LastStatCompletedAt=NULL WHERE QueueID=$queueId AND ObjectName=N'OrderArchive' AND TableEndTime IS NULL; SELECT changed=@@ROWCOUNT;"
+        if($r.ExitCode -or [int]$r.DataSet.Tables[$r.DataSet.Tables.Count-1].Rows[0]['changed'] -ne 1){throw 'Could not establish a distinct successor claim.'}
+        $beforeResult=Invoke-Sql -Db $maintenanceName -Query "SELECT TableStartTime,SessionID,RequestID,RequestStartTime,ClaimLoginTime,LastStatCompletedAt,TableEndTime,StatsUpdated,StatsFailed,StatsSkipped FROM dbo.QueueStatistic WHERE QueueID=$queueId AND ObjectName=N'OrderArchive';"
+        if($beforeResult.ExitCode -or $beforeResult.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not snapshot the successor claim.'}
+        $successorBefore=Get-QueueClaimSnapshot $beforeResult.DataSet.Tables[0].Rows[0]
+        $lockCommand.CommandText="EXEC sys.sp_releaseapplock @Resource=N'$resource', @LockOwner=N'Session';"
+        $null=$lockCommand.ExecuteNonQuery();$barrierHeld=$false
+        $workerDeadline=(Get-Date).AddSeconds(35)
+        while(-not $barrierWorker.Async.IsCompleted -and (Get-Date) -lt $workerDeadline){Start-Sleep -Milliseconds 100}
+        if(-not $barrierWorker.Async.IsCompleted){throw 'The lookup worker did not finish after releasing the barrier.'}
+        $barrierResult=Complete-WorkerAsync $barrierWorker;$barrierWorker=$null
+        $afterResult=Invoke-Sql -Db $maintenanceName -Query "SELECT TableStartTime,SessionID,RequestID,RequestStartTime,ClaimLoginTime,LastStatCompletedAt,TableEndTime,StatsUpdated,StatsFailed,StatsSkipped FROM dbo.QueueStatistic WHERE QueueID=$queueId AND ObjectName=N'OrderArchive';"
+        $barrierCounts=Get-Counts $databaseName $barrierMark
+        if($afterResult.ExitCode -or $afterResult.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not read the post-release successor claim.'}
+        $successorAfter=Get-QueueClaimSnapshot $afterResult.DataSet.Tables[0].Rows[0]
+        $successorUnchanged=(ConvertTo-Json -InputObject $successorBefore -Compress) -ceq (ConvertTo-Json -InputObject $successorAfter -Compress)
+        $successorOk=[string]$barrierResult.Summary.Status -eq 'ERROR' -and $barrierResult.ReturnCode -ne 0 -and [string]$barrierResult.Summary.StopReason -eq 'QUEUE_LOOKUP_FAILED' -and
+            [string]$barrierResult.Summary.StatusMessage -like '*claim ownership was lost, queue row left unchanged*' -and $successorUnchanged -and
+            [int](($barrierCounts|Measure-Object -Property update_count -Sum).Sum) -eq 9 -and @($barrierCounts|Where-Object{[int]$_.update_count -gt 1}).Count -eq 0
+        Add-Result 'Lookup failure cannot release a successor claim' $(if($successorOk){'PASS'}else{'FAIL'}) (@{status=$barrierResult.Summary.Status;status_message=$barrierResult.Summary.StatusMessage;return_code=$barrierResult.ReturnCode;stop_reason=$barrierResult.Summary.StopReason;processed=$barrierResult.Summary.StatsProcessed;succeeded=$barrierResult.Summary.StatsSucceeded;remaining=$barrierResult.Summary.StatsRemaining;successor_unchanged=$successorUnchanged;before=$successorBefore;after=$successorAfter;updates=[int](($barrierCounts|Measure-Object -Property update_count -Sum).Sum)}|ConvertTo-Json -Compress)
+    } finally {
+        if($barrierHeld -and $barrierConnection){try{$lockCommand.CommandText="EXEC sys.sp_releaseapplock @Resource=N'$resource', @LockOwner=N'Session';";$null=$lockCommand.ExecuteNonQuery()}catch{}}
+        if($barrierWorker){try{$barrierWorker.Command.Cancel()}catch{};try{$barrierWorker.Command.Dispose()}catch{};try{$barrierWorker.Connection.Dispose()}catch{}}
+        if($lockCommand){$lockCommand.Dispose()}
+        if($barrierConnection){$barrierConnection.Dispose()}
+        Remove-Item -LiteralPath $instrumentedPath -Force -ErrorAction SilentlyContinue
+    }
+} catch { $result='FAIL'; $detail=$_.Exception.Message.Replace($Password,'***') }
 finally {
+    if($failedLookupConnection){$failedLookupConnection.Dispose()}
     if($databaseCreated){$r=Invoke-Sql -Query "ALTER DATABASE [$databaseName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$databaseName];";if($r.ExitCode){$result='FAIL';$detail+='; target test database cleanup failed.'}}
+    if($successorMaintenanceCreated){$maintenanceName=$successorMaintenanceOriginal;Remove-MaintenanceDatabase $successorMaintenanceName}
     if($maintenanceCreated){$r=Invoke-Sql -Query "ALTER DATABASE [$maintenanceName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$maintenanceName];";if($r.ExitCode){$result='FAIL';$detail+='; maintenance test database cleanup failed.'}}
 }
 
@@ -640,6 +965,6 @@ if($ResultsPath){
     $isAlive=$alive.ExitCode -eq 0;$build=if($isAlive){[string]$alive.DataSet.Tables[0].Rows[0]['ProductVersion']}else{'unavailable'}
     $checks=@($results|ForEach-Object{$c=[ordered]@{check=$_.Test;result=$_.Result;duration_ms=[long]$_.DurationMs};if($_.Result -ne 'PASS'){$c.reason=[string]$_.Detail};$c})
     Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
-    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 12 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 19 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
 }
 if(@($results|Where-Object Result -ne 'PASS').Count -gt 0){exit 1}

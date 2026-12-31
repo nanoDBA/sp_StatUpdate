@@ -36,11 +36,15 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    3.12.6.2026.12.29 (Major.Minor.Patch.YYYY.MM.DD)
+Version:    3.12.7.2026.12.30 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
 
-History:    3.12.6.2026.12.29 - A worker that joins an unfinished parallel
+History:    3.12.7.2026.12.30 - A parallel worker reports a failed lazy table
+            lookup as ERROR with QUEUE_LOOKUP_FAILED. It returns its claim
+            only if the claim still matches the worker's original identity,
+            and leaves the statistics attempt counters unchanged.
+            3.12.6.2026.12.29 - A worker that joins an unfinished parallel
                             queue no longer claims leadership with an empty
                             discovery list. It preserves and recovers queued
                             work; a verified-complete recovery closes the
@@ -1158,8 +1162,8 @@ BEGIN
     SET CONCAT_NULL_YIELDS_NULL ON;
 
     DECLARE
-        @procedure_version varchar(20) = '3.12.6.2026.12.29',
-        @procedure_version_date datetime = '20261229',
+        @procedure_version varchar(20) = '3.12.7.2026.12.30',
+        @procedure_version_date datetime = '20261230',
         @procedure_name sysname = OBJECT_NAME(@@PROCID),
         @procedure_schema sysname = OBJECT_SCHEMA_NAME(@@PROCID);
 
@@ -1294,8 +1298,8 @@ BEGIN
             (N'PRESETS',       N'Packaged configs: DEFAULT=balanced, NIGHTLY=1h+QS+mop-up+adaptive-sampling(10min), WEEKLY_FULL=4h+FULLSCAN+adaptive-sampling(30min), OLTP_LIGHT=30m+high-thresh, WAREHOUSE=unlimited+FULLSCAN.  Bounded overrides when using a preset: @TimeLimit, @ModificationThreshold, @SortOrder, @StatisticsSample, @MopUpPass, @QueryStore, @LockTimeout -- these are wired to override preset internals.  All other params (e.g. @Databases, @Tables, @LogToTable) are independent of presets.'),
             (N'CONTEXT_INFO',  N'@JobName=NMyJobName sets CONTEXT_INFO on entry, restored on exit.  Visible in XE sessions, dm_exec_requests, and any session-level monitoring.'),
             (N'COLUMNSTORE',   N'@SkipTablesWithNCCI=Y (default) skips tables with nonclustered columnstore (plan stability).  @SkipTablesWithCCI=N (default) updates CCI tables.'),
-            (N'WARNINGS',      N'@WarningsCodesOut returns pipe-delimited codes for programmatic parsing.  @WarningsOut is human-readable.  Same codes appear in END row Summary/WarningsCodes element.  Policy: codes may be added in any release, never renamed/removed without a major version bump.  Current tokens: AG_SECONDARY_SERVER|ELASTIC_POOL|RCSI_VERSION_STORE|DEAD_WORKER_TIMEOUT_NULL_COERCED|EMPTY_STRING_PARAM|AZURE_SQL_DB|AZURE_SQL_MI|AZURE_SQL_EDGE|CASE_SENSITIVE_COLLATION|LOW_UPTIME|BACKUP_RUNNING|PEAK_HOURS|UNMATCHED_NAMES|CONTAINER_MEMORY|DB_SKIPPED|RLS_DETECTED|RLS_CHECK_FAILED|WIDESTAT_CHECK_FAILED|FILTER_MISMATCH|FILTER_CHECK_FAILED|COLUMNSTORE_TABLES|COLUMNSTORE_CHECK_FAILED|COMPRESSED_CHECK_FAILED|COMPUTEDCOL_CHECK_FAILED|CDC_TABLES|REPLICATION_MAJORITY|PARALLEL_ORPHAN_BACKLOG|STALE_QUEUE_SWEEP|BACKUP_STARTED_MID_RUN|LOG_SPACE_HIGH|PERSIST_SAMPLE_INADEQUATE|IO_CORRUPTION|STOPBYTIME_OVERSHOOT|QS_FORCED_PLANS|TOCTOU_SKIPS|CONSECUTIVE_FAILURES_ELEVATED|SILENT_NOOP|QUEUE_ALREADY_SATISFIED|QUEUE_COMPLETED_BY_PEER|QUEUE_HELD_BY_PEERS'),
-            (N'PARALLEL',      N'@StatsInParallel=Y. Requires dbo.Queue + dbo.QueueStatistic (auto-created). Run same EXEC from multiple Agent steps. AG-secondary guard and orphan-row sweep run at startup.'),
+            (N'WARNINGS',      N'@WarningsCodesOut returns pipe-delimited codes for programmatic parsing.  @WarningsOut is human-readable.  Same codes appear in END row Summary/WarningsCodes element.  Policy: codes may be added in any release, never renamed/removed without a major version bump.  Current tokens: AG_SECONDARY_SERVER|ELASTIC_POOL|RCSI_VERSION_STORE|DEAD_WORKER_TIMEOUT_NULL_COERCED|EMPTY_STRING_PARAM|AZURE_SQL_DB|AZURE_SQL_MI|AZURE_SQL_EDGE|CASE_SENSITIVE_COLLATION|LOW_UPTIME|BACKUP_RUNNING|PEAK_HOURS|UNMATCHED_NAMES|CONTAINER_MEMORY|DB_SKIPPED|RLS_DETECTED|RLS_CHECK_FAILED|WIDESTAT_CHECK_FAILED|FILTER_MISMATCH|FILTER_CHECK_FAILED|COLUMNSTORE_TABLES|COLUMNSTORE_CHECK_FAILED|COMPRESSED_CHECK_FAILED|COMPUTEDCOL_CHECK_FAILED|CDC_TABLES|REPLICATION_MAJORITY|PARALLEL_ORPHAN_BACKLOG|STALE_QUEUE_SWEEP|BACKUP_STARTED_MID_RUN|LOG_SPACE_HIGH|PERSIST_SAMPLE_INADEQUATE|IO_CORRUPTION|STOPBYTIME_OVERSHOOT|QS_FORCED_PLANS|TOCTOU_SKIPS|CONSECUTIVE_FAILURES_ELEVATED|SILENT_NOOP|QUEUE_ALREADY_SATISFIED|QUEUE_COMPLETED_BY_PEER|QUEUE_HELD_BY_PEERS|QUEUE_LOOKUP_FAILED'),
+            (N'PARALLEL',      N'@StatsInParallel=Y. Requires dbo.Queue + dbo.QueueStatistic (auto-created). Run same EXEC from multiple Agent steps. AG-secondary guard and orphan-row sweep run at startup. A lazy table-lookup error returns this worker''s still-owned claim to the queue, stops this worker with ERROR/QUEUE_LOOKUP_FAILED, and does not count a statistics attempt.'),
             (N'PARALLEL COUNTS', N'In parallel mode, StatsFound is this worker''s qualifying-candidate count at discovery; workers can see the same stats, so it is not a group total. StatsProcessed, StatsSucceeded, and StatsFailed count this worker''s attempts. At run end, a discovering worker counts its own unprocessed stats on unfinished tables not held by an exact active peer request. A queue joiner counts the StatsCount sum for unfinished tables not held by an exact active peer request. Unclaimed and abandoned work remains; peer-held work does not. StatsRemaining can differ from StatsFound minus StatsProcessed because of peer-held work, and these counters are not additive across workers.'),
             (N'QUERY STORE',   N'@QueryStore=CPU/DURATION/READS/etc. to prioritize stats on high-workload tables.  WAITS filters to Buffer Latch, Buffer IO, Memory, Other Disk IO -- wait classes statistics quality can influence.  WAIT_CPU: CPU-scheduler waits (SOS_SCHEDULER_YIELD) -- wait-bound queries the runtime metrics miss.  OFF to disable.  NOTE: these metrics PRESELECT which stats to update BEFORE the run; they are not proof of a spill in the UPDATE STATISTICS statement itself -- see SPILL PROOF.'),
             (N'SPILL PROOF',   N'Query Store TEMPDB_SPILLS/WAITS/WAIT_CPU rank candidates BEFORE the run; they are NOT evidence about the generated UPDATE STATISTICS statements.  For truthful proof of a sort spill in the stats-update command, run sp_StatUpdate_XE_Session.sql: its sort_warning event is the proof surface (hash_warning is secondary context), correlatable to the CommandLog UPDATE_STATISTICS row by time + statement (gh-552).'),
@@ -1939,9 +1943,17 @@ BEGIN
         @claimed_table_schema sysname = NULL,
         @claimed_table_name sysname = NULL,
         @claimed_table_object_id integer = NULL,
+        @claimed_table_start_time datetime2(7) = NULL,
+        @claimed_table_session_id smallint = NULL,
+        @claimed_table_request_id integer = NULL,
+        @claimed_table_request_start_time datetime = NULL,
         @claimed_table_stats_updated integer = 0,
         @claimed_table_stats_failed integer = 0,
-        @claimed_table_stats_skipped integer = 0;
+        @claimed_table_stats_skipped integer = 0,
+        @lazy_lookup_error_number integer = NULL,
+        @lazy_lookup_error_message nvarchar(2048) = NULL,
+        @lazy_lookup_release_rows integer = NULL,
+        @lazy_lookup_release_error nvarchar(2048) = NULL;
 
     /*
     Availability Group variables
@@ -8685,7 +8697,11 @@ OPTION (RECOMPILE);';
                         DatabaseName sysname,
                         SchemaName sysname,
                         ObjectName sysname,
-                        ObjectID integer
+                        ObjectID integer,
+                        TableStartTime datetime2(7),
+                        SessionID smallint,
+                        RequestID integer,
+                        RequestStartTime datetime
                     );
 
                 /*
@@ -8738,7 +8754,11 @@ OPTION (RECOMPILE);';
                     inserted.DatabaseName,
                     inserted.SchemaName,
                     inserted.ObjectName,
-                    inserted.ObjectID
+                    inserted.ObjectID,
+                    inserted.TableStartTime,
+                    inserted.SessionID,
+                    inserted.RequestID,
+                    inserted.RequestStartTime
                 FROM dbo.QueueStatistic AS qs WITH (ROWLOCK, READPAST)
                 WHERE qs.QueueID = @qid
                 AND   qs.TableStartTime IS NULL
@@ -8750,7 +8770,7 @@ OPTION (RECOMPILE);';
                           AND   qs2.TableStartTime IS NULL
                       );';
 
-                INSERT INTO @claimed_tables (DatabaseName, SchemaName, ObjectName, ObjectID)
+                INSERT INTO @claimed_tables (DatabaseName, SchemaName, ObjectName, ObjectID, TableStartTime, SessionID, RequestID, RequestStartTime)
                 EXEC sys.sp_executesql
                     @claim_sql,
                     N'@qid int, @login_time_in datetime',
@@ -8761,7 +8781,11 @@ OPTION (RECOMPILE);';
                     @claimed_table_database = ct.DatabaseName,
                     @claimed_table_schema = ct.SchemaName,
                     @claimed_table_name = ct.ObjectName,
-                    @claimed_table_object_id = ct.ObjectID
+                    @claimed_table_object_id = ct.ObjectID,
+                    @claimed_table_start_time = ct.TableStartTime,
+                    @claimed_table_session_id = ct.SessionID,
+                    @claimed_table_request_id = ct.RequestID,
+                    @claimed_table_request_start_time = ct.RequestStartTime
                 FROM @claimed_tables AS ct;
 
                 IF @claimed_table_database IS NOT NULL
@@ -8990,6 +9014,59 @@ OPTION (RECOMPILE);';
                                 @CriticalTablesFirst_param = @CriticalTablesFirst;
 
                             SET @lazy_mop_found = ROWCOUNT_BIG();
+                        END TRY
+                        BEGIN CATCH
+                            SELECT
+                                @lazy_lookup_error_number = ERROR_NUMBER(),
+                                @lazy_lookup_error_message = LEFT(ERROR_MESSAGE(), 2048);
+                        END CATCH;
+
+                        IF @lazy_lookup_error_number IS NOT NULL
+                        BEGIN
+                            BEGIN TRY
+                                DECLARE @lazy_release_sql nvarchar(max) = N'
+                                UPDATE qs
+                                SET    qs.TableStartTime = NULL,
+                                       qs.SessionID = NULL,
+                                       qs.RequestID = NULL,
+                                       qs.RequestStartTime = NULL'
+                                    + CASE WHEN @has_heartbeat_col = 1 THEN N',
+                                       qs.LastStatCompletedAt = NULL' ELSE N'' END
+                                    + CASE WHEN @has_login_time_col = 1 THEN N',
+                                       qs.ClaimLoginTime = NULL' ELSE N'' END + N'
+                                FROM dbo.QueueStatistic AS qs
+                                WHERE qs.QueueID = @qid
+                                AND   qs.DatabaseName = @db
+                                AND   qs.SchemaName = @schema
+                                AND   qs.ObjectName = @object
+                                AND   qs.ObjectID = @object_id
+                                AND   qs.TableEndTime IS NULL
+                                AND   qs.TableStartTime = @claim_start
+                                AND   qs.SessionID = @claim_session
+                                AND   ((qs.RequestID = @claim_request_id) OR (qs.RequestID IS NULL AND @claim_request_id IS NULL))
+                                AND   ((qs.RequestStartTime = @claim_request_start) OR (qs.RequestStartTime IS NULL AND @claim_request_start IS NULL));
+                                SET @rows_out = @@ROWCOUNT;';
+                                EXEC sys.sp_executesql
+                                    @lazy_release_sql,
+                                    N'@qid int,@db sysname,@schema sysname,@object sysname,@object_id int,@claim_start datetime2(7),@claim_session smallint,@claim_request_id int,@claim_request_start datetime,@rows_out int OUTPUT',
+                                    @qid = @queue_id,
+                                    @db = @claimed_table_database,
+                                    @schema = @claimed_table_schema,
+                                    @object = @claimed_table_name,
+                                    @object_id = @claimed_table_object_id,
+                                    @claim_start = @claimed_table_start_time,
+                                    @claim_session = @claimed_table_session_id,
+                                    @claim_request_id = @claimed_table_request_id,
+                                    @claim_request_start = @claimed_table_request_start_time,
+                                    @rows_out = @lazy_lookup_release_rows OUTPUT;
+                            END TRY
+                            BEGIN CATCH
+                                SELECT @lazy_lookup_release_error = LEFT(ERROR_MESSAGE(), 2048);
+                            END CATCH;
+
+                            SET @stop_reason = N'QUEUE_LOOKUP_FAILED';
+                            BREAK;
+                        END;
 
                             IF @lazy_mop_found > 0
                             BEGIN
@@ -9036,39 +9113,6 @@ OPTION (RECOMPILE);';
                                    with @stop_reason = COMPLETED leaving all queued work undone. */
                                 CONTINUE;
                             END;
-                        END TRY
-                        BEGIN CATCH
-                            IF @Debug = 1
-                            BEGIN
-                                DECLARE @lazy_err nvarchar(500) = ERROR_MESSAGE();
-                                RAISERROR(N'  Lazy mop-up warning (%s.%s): %s', 10, 1,
-                                    @claimed_table_schema, @claimed_table_name, @lazy_err) WITH NOWAIT;
-                            END;
-
-                            /* Release claim on error */
-                            UPDATE qs
-                            SET    qs.TableEndTime = SYSDATETIME(),
-                                   qs.StatsUpdated = 0,
-                                   qs.StatsFailed = 0,
-                                   qs.StatsSkipped = 0
-                            FROM dbo.QueueStatistic AS qs
-                            WHERE qs.QueueID = @queue_id
-                            AND   qs.DatabaseName = @claimed_table_database
-                            AND   qs.SchemaName = @claimed_table_schema
-                            AND   qs.ObjectName = @claimed_table_name
-                            OPTION (RECOMPILE); /* filtered index: compile after the SET options above apply */
-
-                            SELECT
-                                @claimed_table_database = NULL,
-                                @claimed_table_schema = NULL,
-                                @claimed_table_name = NULL,
-                                @claimed_table_object_id = NULL;
-
-                            /* tracking issue: same fall-through hazard as the zero-rows branch above --
-                               re-enter the loop rather than dropping into the work-claim block
-                               with a NULL claim. */
-                            CONTINUE;
-                        END CATCH;
                     END;
                 END;
                 ELSE
@@ -12124,6 +12168,7 @@ OPTION (RECOMPILE);';
     AND @Execute = N'Y'
     AND @skip_discovery = 0
     AND @queue_id IS NOT NULL
+    AND @lazy_lookup_error_number IS NULL
     AND @total_stats > 0
     AND @stats_processed = 0
     BEGIN
@@ -12298,6 +12343,7 @@ OPTION (RECOMPILE);';
 
     DECLARE @silent_noop bit =
         CASE
+            WHEN @lazy_lookup_error_number IS NOT NULL THEN 0
             WHEN @Execute = N'Y'
              AND @total_stats > 0
              AND @stats_processed = 0
@@ -12315,7 +12361,7 @@ OPTION (RECOMPILE);';
 
         RAISERROR(N'SILENT NO-OP: %d statistic(s) were discovered and none were processed. Statistics maintenance did NOT happen this run.', 10, 1, @total_stats) WITH NOWAIT;
     END
-    ELSE IF @Execute = N'Y' AND @peer_queue_completed = 0 AND @peer_queue_held = 0 AND @total_stats > 0 AND @stats_processed = 0
+    ELSE IF @lazy_lookup_error_number IS NULL AND @Execute = N'Y' AND @peer_queue_completed = 0 AND @peer_queue_held = 0 AND @total_stats > 0 AND @stats_processed = 0
     BEGIN
         /* The exempted recovery case -- still observable, just not an error */
         SET @WarningsOut = ISNULL(@WarningsOut, N'') +
@@ -12752,6 +12798,19 @@ OPTION (RECOMPILE);';
     ============================================================================
     */
 
+    IF @lazy_lookup_error_number IS NOT NULL
+    BEGIN
+        SET @warnings = ISNULL(@warnings, N'') + N'QUEUE_LOOKUP_FAILED: lookup failed for '
+            + QUOTENAME(@claimed_table_database) + N'.' + QUOTENAME(@claimed_table_schema) + N'.' + QUOTENAME(@claimed_table_name)
+            + N' (error ' + CONVERT(nvarchar(10), @lazy_lookup_error_number) + N'): ' + ISNULL(@lazy_lookup_error_message, N'unknown error')
+            + CASE WHEN @lazy_lookup_release_rows = 1 THEN N'; claim returned to queue'
+                   WHEN @lazy_lookup_release_rows = 0 THEN N'; claim ownership was lost, queue row left unchanged'
+                   ELSE N'; claim release failed or its result is unknown: ' + ISNULL(@lazy_lookup_release_error, N'unknown error') END + N'; ';
+        SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'QUEUE_LOOKUP_FAILED';
+        RAISERROR(N'ERROR: Lazy queue lookup failed for %s.%s.%s (error %d).', 10, 1,
+            @claimed_table_database, @claimed_table_schema, @claimed_table_name, @lazy_lookup_error_number) WITH NOWAIT;
+    END;
+
     /* #mvgb/r2d0: TOCTOU_SKIPS must be appended before @summary_xml is built
        so the code appears in the WarningsCodes element.  (Previously placed
        after the INSERT -- that caused the code to be absent from CommandLog.) */
@@ -12797,6 +12856,7 @@ OPTION (RECOMPILE);';
         DECLARE @json_status nvarchar(10) =
             CASE
                 /* tracking issue: keep the CommandLog footer consistent with the Status column */
+                WHEN @lazy_lookup_error_number IS NOT NULL THEN N'ERROR'
                 WHEN @silent_noop = 1 THEN N'ERROR'
                 WHEN @stats_failed > 0 THEN N'ERROR'
                 WHEN @remaining_stats > 0 THEN N'WARNING'
@@ -12924,6 +12984,7 @@ OPTION (RECOMPILE);';
           SUCCESS = All discovered stats updated without issues
         */
         Status = CASE
+            WHEN @lazy_lookup_error_number IS NOT NULL THEN N'ERROR'
             /* tracking issue: discovered work but processed none -- never a success */
             WHEN @silent_noop = 1 THEN N'ERROR'
             WHEN @stats_failed > 0 THEN N'ERROR'
@@ -12932,6 +12993,12 @@ OPTION (RECOMPILE);';
             ELSE N'SUCCESS'
         END,
         StatusMessage = CASE
+            WHEN @lazy_lookup_error_number IS NOT NULL
+                THEN N'Queue table lookup failed for ' + QUOTENAME(@claimed_table_database) + N'.' + QUOTENAME(@claimed_table_schema) + N'.' + QUOTENAME(@claimed_table_name)
+                    + N' (error ' + CONVERT(nvarchar(10), @lazy_lookup_error_number) + N'): ' + ISNULL(@lazy_lookup_error_message, N'unknown error')
+                    + CASE WHEN @lazy_lookup_release_rows = 1 THEN N'; claim returned to queue'
+                           WHEN @lazy_lookup_release_rows = 0 THEN N'; claim ownership was lost, queue row left unchanged'
+                           ELSE N'; claim release failed or its result is unknown: ' + ISNULL(@lazy_lookup_release_error, N'unknown error') END
             WHEN @silent_noop = 1 AND @peer_queue_held = 1
                 THEN N'SILENT NO-OP: ' + CONVERT(nvarchar(10), @total_stats)
                     + N' stat(s) discovered, 0 processed (' + ISNULL(@stop_reason, N'unknown')
@@ -12990,6 +13057,11 @@ OPTION (RECOMPILE);';
     IF @stats_failed > 0 AND @return_code = 0
     BEGIN
         SELECT @return_code = 1; /*Generic failure code for Agent jobs*/
+    END;
+
+    IF @lazy_lookup_error_number IS NOT NULL AND @return_code = 0
+    BEGIN
+        SET @return_code = CASE WHEN @lazy_lookup_error_number > 0 THEN @lazy_lookup_error_number ELSE 1 END;
     END;
 
     /*
