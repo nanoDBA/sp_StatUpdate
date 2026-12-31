@@ -22,6 +22,8 @@ $stopCommand = Get-Command Stop-SpStatUpdateSqlTestEnvironment -ErrorAction Stop
 
 $nestedCommentCheck = Join-Path $repoRoot '.github/scripts/check_sql_nested_comments.py'
 $nestedCommentTests = Join-Path $repoRoot '.github/scripts/test_check_sql_nested_comments.py'
+$tempEnvReadCheck = Join-Path $repoRoot '.github/scripts/check_no_temp_env_reads.py'
+$tempEnvReadTests = Join-Path $repoRoot '.github/scripts/test_check_no_temp_env_reads.py'
 $diagContractCheck = Join-Path $scriptDir 'diag_commandlog_contract.py'
 $diagContractTests = Join-Path $scriptDir 'test_diag_commandlog_contract.py'
 $toolingFingerprint = (& $python (Join-Path $scriptDir 'tooling_fingerprint.py')).Trim()
@@ -118,6 +120,10 @@ $failure = $null
 try {
     Push-Location $repoRoot
     try {
+        & $python $tempEnvReadTests
+        if ($LASTEXITCODE -ne 0) { throw 'TEMP/TMP read-check regression tests failed.' }
+        & $python $tempEnvReadCheck
+        if ($LASTEXITCODE -ne 0) { throw 'A tracked test or CI script reads TEMP/TMP directly; use the platform temporary-directory API.' }
         & $python $nestedCommentTests
         if ($LASTEXITCODE -ne 0) { throw 'Nested-comment regression samples failed.' }
         & $python $nestedCommentCheck
