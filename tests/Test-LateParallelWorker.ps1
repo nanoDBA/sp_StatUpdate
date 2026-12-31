@@ -455,9 +455,9 @@ WHERE r.session_id=$SessionId;
 }
 function Invoke-ExactTableClaimCase {
     param([string]$Database,[string]$UpdatingTable,[bool]$ExpectPreserved)
-    $originalMaintenanceName=$maintenanceName
+    $originalMaintenanceName=$script:maintenanceName
     $caseMaintenanceName='LiveClaimHarness_'+[guid]::NewGuid().ToString('N').Substring(0,8)
-    $maintenanceName=$caseMaintenanceName
+    $script:maintenanceName=$caseMaintenanceName
     $caseMaintenanceCreated=$false
     $blocker=$null;$transaction=$null;$holder=$null;$worker=$null;$workerResult=$null
     $holderSessionId=$null;$queueId=$null
@@ -523,7 +523,7 @@ function Invoke-ExactTableClaimCase {
         if($transaction){try{$transaction.Rollback()}catch{}}
         if($blocker){$blocker.Dispose()}
         try { if($caseMaintenanceCreated){Remove-MaintenanceDatabase $caseMaintenanceName} }
-        finally { $maintenanceName=$originalMaintenanceName }
+        finally { $script:maintenanceName=$originalMaintenanceName }
     }
 }
 function Add-Result {
