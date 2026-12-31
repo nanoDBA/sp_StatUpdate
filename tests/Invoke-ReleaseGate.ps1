@@ -136,6 +136,18 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'CommandLog writer, Diag reader, and synthetic history contracts differ.' }
     } finally { Pop-Location }
 
+    $readinessCommand = Get-Command Test-SpStatUpdateMaintainerReadiness -ErrorAction SilentlyContinue
+    if ($readinessCommand) {
+        try {
+            $maintainerReady = & $readinessCommand
+        } catch {
+            throw 'Maintainer readiness pre-check failed; SQL server was not requested.'
+        }
+        if ($maintainerReady -isnot [bool] -or -not $maintainerReady) {
+            throw 'Maintainer readiness pre-check failed; SQL server was not requested.'
+        }
+    }
+
     $environment = & $startCommand -Version $Version -RunId $runId -ReadyTimeoutSec $ReadyTimeoutSec
     if (-not $environment -or -not $environment.Server -or -not $environment.Port -or -not $environment.Password) {
         throw 'The SQL test provider returned incomplete connection details.'
