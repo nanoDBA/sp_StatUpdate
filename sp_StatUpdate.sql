@@ -41,7 +41,9 @@ Version:    3.12.8.2026.12.31 (Major.Minor.Patch.YYYY.MM.DD)
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
 
 History:    3.12.8.2026.12.31 - Preview runs ignore parallel mode and leave
-                            the shared queue untouched.
+                            the shared queue untouched. Clear the newer claim
+                            identity values at each claim reset, and preserve
+                            lookup-failure text when a claimed name is NULL.
             3.12.7.2026.12.30 - A parallel worker reports a failed lazy table
             lookup as ERROR with QUEUE_LOOKUP_FAILED. It returns its claim
             only if the claim still matches the worker's original identity,
@@ -9111,7 +9113,11 @@ OPTION (RECOMPILE);';
                                     @claimed_table_database = NULL,
                                     @claimed_table_schema = NULL,
                                     @claimed_table_name = NULL,
-                                    @claimed_table_object_id = NULL;
+                                    @claimed_table_object_id = NULL,
+                                    @claimed_table_start_time = NULL,
+                                    @claimed_table_session_id = NULL,
+                                    @claimed_table_request_id = NULL,
+                                    @claimed_table_request_start_time = NULL;
 
                                 /* tracking issue: MUST re-enter the loop to claim a new table.  Without
                                    CONTINUE, control falls through to the work-claim block whose
@@ -11009,7 +11015,11 @@ OPTION (RECOMPILE);';
                     @claimed_table_database = NULL,
                     @claimed_table_schema = NULL,
                     @claimed_table_name = NULL,
-                    @claimed_table_object_id = NULL;
+                    @claimed_table_object_id = NULL,
+                    @claimed_table_start_time = NULL,
+                    @claimed_table_session_id = NULL,
+                    @claimed_table_request_id = NULL,
+                    @claimed_table_request_start_time = NULL;
             END;
         END;
     END;
@@ -11632,7 +11642,11 @@ OPTION (RECOMPILE);';
                             @claimed_table_database = NULL,
                             @claimed_table_schema = NULL,
                             @claimed_table_name = NULL,
-                            @claimed_table_object_id = NULL;
+                            @claimed_table_object_id = NULL,
+                            @claimed_table_start_time = NULL,
+                            @claimed_table_session_id = NULL,
+                            @claimed_table_request_id = NULL,
+                            @claimed_table_request_start_time = NULL;
 
                         GOTO ProcessLoop;
                     END;
@@ -11687,7 +11701,11 @@ OPTION (RECOMPILE);';
                         @claimed_table_database = NULL,
                         @claimed_table_schema = NULL,
                         @claimed_table_name = NULL,
-                        @claimed_table_object_id = NULL;
+                        @claimed_table_object_id = NULL,
+                        @claimed_table_start_time = NULL,
+                        @claimed_table_session_id = NULL,
+                        @claimed_table_request_id = NULL,
+                        @claimed_table_request_start_time = NULL;
 
                     GOTO ProcessLoop;
                 END
@@ -12808,14 +12826,17 @@ OPTION (RECOMPILE);';
     IF @lazy_lookup_error_number IS NOT NULL
     BEGIN
         SET @warnings = ISNULL(@warnings, N'') + N'QUEUE_LOOKUP_FAILED: lookup failed for '
-            + QUOTENAME(@claimed_table_database) + N'.' + QUOTENAME(@claimed_table_schema) + N'.' + QUOTENAME(@claimed_table_name)
+            + ISNULL(QUOTENAME(@claimed_table_database), N'<unknown>') + N'.' + ISNULL(QUOTENAME(@claimed_table_schema), N'<unknown>') + N'.' + ISNULL(QUOTENAME(@claimed_table_name), N'<unknown>')
             + N' (error ' + CONVERT(nvarchar(10), @lazy_lookup_error_number) + N'): ' + ISNULL(@lazy_lookup_error_message, N'unknown error')
             + CASE WHEN @lazy_lookup_release_rows = 1 THEN N'; claim returned to queue'
                    WHEN @lazy_lookup_release_rows = 0 THEN N'; claim ownership was lost, queue row left unchanged'
                    ELSE N'; claim release failed or its result is unknown: ' + ISNULL(@lazy_lookup_release_error, N'unknown error') END + N'; ';
         SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'QUEUE_LOOKUP_FAILED';
+        DECLARE @lazy_lookup_database_for_message nvarchar(128) = ISNULL(@claimed_table_database, N'<unknown>');
+        DECLARE @lazy_lookup_schema_for_message nvarchar(128) = ISNULL(@claimed_table_schema, N'<unknown>');
+        DECLARE @lazy_lookup_name_for_message nvarchar(128) = ISNULL(@claimed_table_name, N'<unknown>');
         RAISERROR(N'ERROR: Lazy queue lookup failed for %s.%s.%s (error %d).', 10, 1,
-            @claimed_table_database, @claimed_table_schema, @claimed_table_name, @lazy_lookup_error_number) WITH NOWAIT;
+            @lazy_lookup_database_for_message, @lazy_lookup_schema_for_message, @lazy_lookup_name_for_message, @lazy_lookup_error_number) WITH NOWAIT;
     END;
 
     /* #mvgb/r2d0: TOCTOU_SKIPS must be appended before @summary_xml is built
@@ -13001,7 +13022,7 @@ OPTION (RECOMPILE);';
         END,
         StatusMessage = CASE
             WHEN @lazy_lookup_error_number IS NOT NULL
-                THEN N'Queue table lookup failed for ' + QUOTENAME(@claimed_table_database) + N'.' + QUOTENAME(@claimed_table_schema) + N'.' + QUOTENAME(@claimed_table_name)
+                THEN N'Queue table lookup failed for ' + ISNULL(QUOTENAME(@claimed_table_database), N'<unknown>') + N'.' + ISNULL(QUOTENAME(@claimed_table_schema), N'<unknown>') + N'.' + ISNULL(QUOTENAME(@claimed_table_name), N'<unknown>')
                     + N' (error ' + CONVERT(nvarchar(10), @lazy_lookup_error_number) + N'): ' + ISNULL(@lazy_lookup_error_message, N'unknown error')
                     + CASE WHEN @lazy_lookup_release_rows = 1 THEN N'; claim returned to queue'
                            WHEN @lazy_lookup_release_rows = 0 THEN N'; claim ownership was lost, queue row left unchanged'
