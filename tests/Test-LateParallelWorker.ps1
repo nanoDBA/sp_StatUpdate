@@ -61,7 +61,7 @@ function Remove-MaintenanceDatabase {
     if($r.ExitCode){throw "Could not remove isolated maintenance database: $($r.Error)"}
 }
 function Invoke-Worker {
-    param([string]$Database, [int]$TimeLimit = -1, [int]$BatchLimit = 0, [string]$Preset = 'DEFAULT', [string]$Tables = '', [switch]$KeepConnection, [ValidateSet('Y','N')][string]$Parallel = 'Y', [ValidateSet('Y','N')][string]$FailFast = 'N', [string]$MopUpPass = '')
+    param([string]$Database, [int]$TimeLimit = -1, [int]$BatchLimit = 0, [string]$Preset = 'DEFAULT', [string]$Tables = '', [switch]$KeepConnection, [ValidateSet('Y','N')][string]$Parallel = 'Y', [ValidateSet('Y','N')][string]$Execute = 'Y', [ValidateSet('Y','N')][string]$FailFast = 'N', [string]$MopUpPass = '')
     $cs = "Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
     $connection = [System.Data.SqlClient.SqlConnection]::new($cs); $command = $null; $reader = $null
     $messages=[System.Collections.Generic.List[string]]::new()
@@ -80,7 +80,7 @@ DECLARE @warnings_codes nvarchar(max);
 DECLARE @warnings_text nvarchar(max);
 EXEC @procedure_return_code = dbo.sp_StatUpdate
     @Preset = N'$Preset', @Databases = N'$Database', @Tables = $tablesArgument,
-    @StatsInParallel = N'$Parallel', @FailFast = $failFastArgument, @SortOrder = N'QUERY_STORE',
+    @StatsInParallel = N'$Parallel', @Execute = N'$Execute', @FailFast = $failFastArgument, @SortOrder = N'QUERY_STORE',
     @QueryStore = N'OFF', @ModificationThreshold = 1, @StatisticsSample = 1,
     @TimeLimit = $timeArgument, @BatchLimit = $batchArgument$mopUpArgument,
     @WarningsOut = @warnings_text OUTPUT, @WarningsCodesOut = @warnings_codes OUTPUT;
@@ -92,8 +92,12 @@ SELECT ProcedureReturnCode = @procedure_return_code, Warnings = @warnings_text, 
         $returnCode = $null
         $warningsCodes = $null
         $warningsText = ''
+        $candidateRows = [System.Collections.Generic.List[string]]::new()
         foreach ($table in $data.Tables) {
             if ($table.Columns.Contains('Status') -and $table.Rows.Count) { $row = $table.Rows[0] }
+            if ($table.Columns.Contains('table_path') -and $table.Columns.Contains('stat_name')) {
+                foreach ($candidate in $table.Rows) { [void]$candidateRows.Add("$($candidate['table_path']).$($candidate['stat_name'])") }
+            }
             if ($table.Columns.Contains('ProcedureReturnCode') -and $table.Rows.Count) {
                 $returnCode = [int]$table.Rows[0]['ProcedureReturnCode']
                 if ($table.Columns.Contains('WarningsCodes') -and $table.Rows[0]['WarningsCodes'] -ne [DBNull]::Value) {
@@ -112,7 +116,7 @@ SELECT ProcedureReturnCode = @procedure_return_code, Warnings = @warnings_text, 
         }
         $summary['Warnings'] = $warningsText
         $summary['WarningsCodes'] = $warningsCodes
-        return [PSCustomObject]@{ Summary=$summary; ReturnCode=$returnCode; Messages=@($messages.ToArray()); SessionId=[int]$connection.ServerProcessId; Connection=if($KeepConnection){$connection}else{$null} }
+        return [PSCustomObject]@{ Summary=$summary; ReturnCode=$returnCode; Messages=@($messages.ToArray()); Candidates=@($candidateRows.ToArray()); SessionId=[int]$connection.ServerProcessId; Connection=if($KeepConnection){$connection}else{$null} }
     } finally { if ($reader) { $reader.Dispose() }; if ($command) { $command.Dispose() }; if (-not $KeepConnection) { $connection.Dispose() } }
 }
 function Start-WorkerAsync {
@@ -1100,6 +1104,118 @@ finally {
     if($maintenanceCreated){$r=Invoke-Sql -Query "ALTER DATABASE [$maintenanceName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$maintenanceName];";if($r.ExitCode){$result='FAIL';$detail+='; maintenance test database cleanup failed.'}}
 }
 
+$previewDatabaseName='ParallelPreview_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+$previewTables='dbo.Orders,dbo.Customers,dbo.OrderArchive'
+$previewDatabaseCreated=$false;$previewMaintenanceOriginal=$maintenanceName;$previewMaintenanceName='ParallelPreviewHarness_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+$previewMaintenanceCreated=$false;$previewQueueHolder=$null;$previewQueueSeedConnection=$null
+try {
+    $r=Invoke-Sql -Query "CREATE DATABASE [$previewDatabaseName]; ALTER DATABASE [$previewDatabaseName] SET AUTO_UPDATE_STATISTICS OFF;"
+    if($r.ExitCode){throw "Could not create preview target database: $($r.Error)"};$previewDatabaseCreated=$true
+    $previewSchema=@"
+CREATE TABLE dbo.Orders(id int NOT NULL PRIMARY KEY,a int NOT NULL,b int NOT NULL,c int NOT NULL,d int NOT NULL,e int NOT NULL);
+CREATE TABLE dbo.Customers(id int NOT NULL PRIMARY KEY,a int NOT NULL,b int NOT NULL,c int NOT NULL,d int NOT NULL);
+CREATE TABLE dbo.OrderArchive(id int NOT NULL PRIMARY KEY,a int NOT NULL,b int NOT NULL,c int NOT NULL);
+;WITH n AS (SELECT TOP (20000) rn=ROW_NUMBER() OVER (ORDER BY (SELECT 1)) FROM sys.all_columns x CROSS JOIN sys.all_columns y)
+INSERT dbo.Orders SELECT rn,rn%1000,rn%500,rn%100,rn%250,rn%750 FROM n;
+INSERT dbo.Customers SELECT id,a,b,c,d FROM dbo.Orders; INSERT dbo.OrderArchive SELECT id,a,b,c FROM dbo.Orders;
+CREATE INDEX ix_Orders_a ON dbo.Orders(a); CREATE INDEX ix_Orders_b ON dbo.Orders(b);
+CREATE STATISTICS st_Orders_c ON dbo.Orders(c); CREATE STATISTICS st_Orders_d ON dbo.Orders(d); CREATE STATISTICS st_Orders_e ON dbo.Orders(e);
+CREATE INDEX ix_Customers_a ON dbo.Customers(a); CREATE INDEX ix_Customers_b ON dbo.Customers(b);
+CREATE STATISTICS st_Customers_c ON dbo.Customers(c); CREATE STATISTICS st_Customers_d ON dbo.Customers(d);
+CREATE INDEX ix_OrderArchive_a ON dbo.OrderArchive(a); CREATE STATISTICS st_OrderArchive_b ON dbo.OrderArchive(b); CREATE STATISTICS st_OrderArchive_c ON dbo.OrderArchive(c);
+UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH FULLSCAN; UPDATE STATISTICS dbo.OrderArchive WITH FULLSCAN;
+"@
+    $r=Invoke-Sql -Db $previewDatabaseName -Query $previewSchema
+    if($r.ExitCode){throw "Could not seed preview target statistics: $($r.Error)"}
+
+    New-MaintenanceDatabase $previewMaintenanceName;$previewMaintenanceCreated=$true;$maintenanceName=$previewMaintenanceName
+    Set-StatsStale $previewDatabaseName;$previewMark=Get-Mark
+    $queueSeed=Invoke-Worker -Database $previewDatabaseName -Tables $previewTables -Parallel 'Y' -KeepConnection
+    if([string]$queueSeed.Summary.Status -ne 'SUCCESS' -or $queueSeed.ReturnCode -ne 0){throw 'Could not seed a real parallel queue for the preview check.'}
+    $previewQueueSeedConnection=$queueSeed.Connection
+    $queueSeedRow=Invoke-Sql -Db $maintenanceName -Query "SELECT TOP(1) QueueID FROM dbo.Queue WHERE Parameters LIKE N'%$previewDatabaseName%' ORDER BY QueueID DESC;"
+    if($queueSeedRow.ExitCode -or $queueSeedRow.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not identify the seeded preview queue.'}
+    $previewQueueId=[int]$queueSeedRow.DataSet.Tables[0].Rows[0]['QueueID']
+    Set-StatsStale $previewDatabaseName;$previewMark=Get-Mark
+    $resetQueue=Invoke-Sql -Db $maintenanceName -Query @"
+UPDATE dbo.QueueStatistic
+SET TablePriority=CASE ObjectName WHEN N'Orders' THEN 1 WHEN N'Customers' THEN 2 ELSE 3 END,
+    TableStartTime=NULL,SessionID=NULL,RequestID=NULL,RequestStartTime=NULL,
+    ClaimLoginTime=NULL,LastStatCompletedAt=NULL,TableEndTime=NULL,
+    StatsUpdated=0,StatsFailed=0,StatsSkipped=0
+WHERE QueueID=$previewQueueId;
+SELECT changed=@@ROWCOUNT;
+"@
+    if($resetQueue.ExitCode -or [int]$resetQueue.DataSet.Tables[$resetQueue.DataSet.Tables.Count-1].Rows[0]['changed'] -ne 3){throw 'Could not stage the seeded queue rows.'}
+    $previewQueueHolder=Start-QueueHolder -QueueId $previewQueueId -Mode Idle -TableCount 1
+    $stagedQueue=Invoke-Sql -Db $maintenanceName -Query "SELECT claimed=SUM(CASE WHEN SessionID=$($previewQueueHolder.SessionId) AND TableStartTime IS NOT NULL AND TableEndTime IS NULL THEN 1 ELSE 0 END),unclaimed=SUM(CASE WHEN TableStartTime IS NULL AND TableEndTime IS NULL THEN 1 ELSE 0 END) FROM dbo.QueueStatistic WHERE QueueID=$previewQueueId;"
+    if($stagedQueue.ExitCode -or [int]$stagedQueue.DataSet.Tables[0].Rows[0]['claimed'] -ne 1 -or [int]$stagedQueue.DataSet.Tables[0].Rows[0]['unclaimed'] -ne 2){throw 'Could not stage one live idle claim and two unclaimed queue rows.'}
+
+    $beforeQueue=Invoke-Sql -Db $maintenanceName -Query "SELECT HeaderJson=COALESCE((SELECT q.* FROM dbo.Queue AS q WHERE q.QueueID=$previewQueueId FOR JSON PATH,INCLUDE_NULL_VALUES),'[]'),StatisticJson=COALESCE((SELECT qs.* FROM dbo.QueueStatistic AS qs WHERE qs.QueueID=$previewQueueId ORDER BY qs.TablePriority,qs.DatabaseName,qs.SchemaName,qs.ObjectName FOR JSON PATH,INCLUDE_NULL_VALUES),'[]');"
+    if($beforeQueue.ExitCode -or $beforeQueue.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not snapshot all live queue columns before preview.'}
+    $previewCall=Invoke-Worker -Database $previewDatabaseName -Tables $previewTables -Parallel 'Y' -Execute 'N'
+    $afterQueue=Invoke-Sql -Db $maintenanceName -Query "SELECT HeaderJson=COALESCE((SELECT q.* FROM dbo.Queue AS q WHERE q.QueueID=$previewQueueId FOR JSON PATH,INCLUDE_NULL_VALUES),'[]'),StatisticJson=COALESCE((SELECT qs.* FROM dbo.QueueStatistic AS qs WHERE qs.QueueID=$previewQueueId ORDER BY qs.TablePriority,qs.DatabaseName,qs.SchemaName,qs.ObjectName FOR JSON PATH,INCLUDE_NULL_VALUES),'[]');"
+    $previewRows=Invoke-Sql -Db $maintenanceName -Query "SELECT rows_for_preview=COUNT(*),ended=COALESCE(SUM(CASE WHEN TableEndTime IS NOT NULL THEN 1 ELSE 0 END),0),zero_counts=COALESCE(SUM(CASE WHEN StatsUpdated=0 AND StatsFailed=0 AND StatsSkipped=0 THEN 1 ELSE 0 END),0) FROM dbo.QueueStatistic WHERE QueueID=$previewQueueId AND SessionID=$($previewCall.SessionId);"
+    $countsDuringPreview=Get-Counts $previewDatabaseName $previewMark
+    $staleDuringPreview=Invoke-Sql -Db $previewDatabaseName -Query @"
+SELECT stale=COUNT(*) FROM sys.stats AS s CROSS APPLY sys.dm_db_stats_properties(s.object_id,s.stats_id) AS p
+WHERE p.modification_counter >= 500 AND ((OBJECT_NAME(s.object_id)=N'Orders' AND s.name IN (N'ix_Orders_a',N'ix_Orders_b',N'st_Orders_c',N'st_Orders_d',N'st_Orders_e')) OR (OBJECT_NAME(s.object_id)=N'Customers' AND s.name IN (N'ix_Customers_a',N'ix_Customers_b',N'st_Customers_c',N'st_Customers_d')) OR (OBJECT_NAME(s.object_id)=N'OrderArchive' AND s.name IN (N'ix_OrderArchive_a',N'st_OrderArchive_b',N'st_OrderArchive_c')));
+"@
+    if($afterQueue.ExitCode -or $previewRows.ExitCode -or $staleDuringPreview.ExitCode){throw 'Could not capture all post-preview queue and stale-stat evidence.'}
+    $queueUnchanged=[string]$beforeQueue.DataSet.Tables[0].Rows[0]['HeaderJson'] -ceq [string]$afterQueue.DataSet.Tables[0].Rows[0]['HeaderJson'] -and [string]$beforeQueue.DataSet.Tables[0].Rows[0]['StatisticJson'] -ceq [string]$afterQueue.DataSet.Tables[0].Rows[0]['StatisticJson']
+    $previewUpdateCount=[int](($countsDuringPreview|Measure-Object -Property update_count -Sum).Sum)
+    $previewCandidateText=$previewCall.Messages -join "`n"
+    $previewListedCandidates=@($previewCall.Candidates).Count -eq [int]$previewCall.Summary.StatsFound -and @($previewCall.Candidates|Where-Object{$_ -match 'dbo\.(Orders|Customers|OrderArchive)\.'}).Count -ge 12
+    $previewIgnoredLine=$previewCandidateText -match 'Parallel mode is ignored in preview'
+
+    Stop-QueueHolder $previewQueueHolder;$previewQueueHolder=$null
+    if($previewQueueSeedConnection){$previewQueueSeedConnection.Dispose();$previewQueueSeedConnection=$null}
+    $realWorkerResult=Invoke-Worker -Database $previewDatabaseName -Tables $previewTables -Parallel 'Y' -Execute 'Y'
+    $finalCounts=Get-Counts $previewDatabaseName $previewMark
+    $finalUpdateCount=[int](($finalCounts|Measure-Object -Property update_count -Sum).Sum)
+    $finalUpdatedOnce=@($finalCounts|Where-Object{[int]$_.update_count -eq 1}).Count
+    $previewRowsForWorker=@($previewRows.DataSet.Tables[0].Rows|Select-Object -First 1)
+    $previewRowCount=[int]$previewRowsForWorker[0]['rows_for_preview'];$previewEndedCount=[int]$previewRowsForWorker[0]['ended'];$previewZeroCount=[int]$previewRowsForWorker[0]['zero_counts']
+    $previewCheckOk=$queueUnchanged -and [int]$previewCall.ReturnCode -eq 0 -and $previewListedCandidates -and $previewIgnoredLine -and $previewUpdateCount -eq 0 -and [int]$staleDuringPreview.DataSet.Tables[0].Rows[0]['stale'] -eq 12 -and $previewRowCount -eq 0 -and
+        [string]$realWorkerResult.Summary.Status -eq 'SUCCESS' -and $realWorkerResult.ReturnCode -eq 0 -and $finalUpdateCount -eq 12 -and $finalUpdatedOnce -eq 12 -and @($finalCounts|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0
+    Add-Result 'Parallel preview leaves a live queue unchanged for its real worker' $(if($previewCheckOk){'PASS'}else{'FAIL'}) (@{queue_unchanged=$queueUnchanged;live_idle_claim_staged=$true;preview_return=$previewCall.ReturnCode;preview_found=$previewCall.Summary.StatsFound;candidate_count=$previewCall.Candidates.Count;preview_listed_candidates=$previewListedCandidates;parallel_ignored_line=$previewIgnoredLine;preview_rows=$previewRowCount;preview_ended_rows=$previewEndedCount;preview_zero_count_rows=$previewZeroCount;updates_during_preview=$previewUpdateCount;stale_during_preview=[int]$staleDuringPreview.DataSet.Tables[0].Rows[0]['stale'];real_worker_status=$realWorkerResult.Summary.Status;real_worker_return=$realWorkerResult.ReturnCode;final_updates=$finalUpdateCount;final_stats_updated_once=$finalUpdatedOnce;before_header=$beforeQueue.DataSet.Tables[0].Rows[0]['HeaderJson'];after_header=$afterQueue.DataSet.Tables[0].Rows[0]['HeaderJson'];before_stat_rows=$beforeQueue.DataSet.Tables[0].Rows[0]['StatisticJson'];after_stat_rows=$afterQueue.DataSet.Tables[0].Rows[0]['StatisticJson']}|ConvertTo-Json -Compress)
+} catch {
+    Add-Result 'Parallel preview leaves a live queue unchanged for its real worker' 'FAIL' $_.Exception.Message.Replace($Password,'***')
+} finally {
+    if($previewQueueHolder){Stop-QueueHolder $previewQueueHolder}
+    $maintenanceName=$previewMaintenanceOriginal
+    if($previewQueueSeedConnection){$previewQueueSeedConnection.Dispose()}
+    if($previewMaintenanceCreated){Remove-MaintenanceDatabase $previewMaintenanceName}
+}
+
+$emptyPreviewMaintenanceOriginal=$maintenanceName;$emptyPreviewMaintenanceName='ParallelPreviewEmptyHarness_'+[guid]::NewGuid().ToString('N').Substring(0,8);$emptyPreviewMaintenanceCreated=$false
+try {
+    New-MaintenanceDatabase $emptyPreviewMaintenanceName;$emptyPreviewMaintenanceCreated=$true;$maintenanceName=$emptyPreviewMaintenanceName
+    $dropQueue=Invoke-Sql -Db $maintenanceName -Query 'DROP TABLE dbo.Queue;'
+    if($dropQueue.ExitCode){throw 'Could not stage a maintenance database without a queue table.'}
+    Set-StatsStale $previewDatabaseName
+    $emptyPreview=Invoke-Worker -Database $previewDatabaseName -Tables $previewTables -Parallel 'Y' -Execute 'N'
+    $emptyState=Invoke-Sql -Db $maintenanceName -Query @"
+DECLARE @queue_table_exists bit=CASE WHEN OBJECT_ID(N'dbo.Queue',N'U') IS NULL THEN 0 ELSE 1 END;
+DECLARE @per_table_exists bit=CASE WHEN OBJECT_ID(N'dbo.QueueStatistic',N'U') IS NULL THEN 0 ELSE 1 END;
+DECLARE @queue_rows bigint=0,@per_table_rows bigint=0;
+IF @queue_table_exists=1 EXEC sys.sp_executesql N'SELECT @n=COUNT_BIG(*) FROM dbo.Queue;',N'@n bigint OUTPUT',@n=@queue_rows OUTPUT;
+IF @per_table_exists=1 EXEC sys.sp_executesql N'SELECT @n=COUNT_BIG(*) FROM dbo.QueueStatistic;',N'@n bigint OUTPUT',@n=@per_table_rows OUTPUT;
+SELECT queue_table_exists=@queue_table_exists,queue_rows=@queue_rows,per_table_queue_exists=@per_table_exists,per_table_queue_rows=@per_table_rows;
+"@
+    if($emptyState.ExitCode -or $emptyState.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not inspect the empty queue after preview.'}
+    $emptyRow=$emptyState.DataSet.Tables[0].Rows[0];$emptyMessages=$emptyPreview.Messages -join "`n"
+    $emptyCandidates=@($emptyPreview.Candidates|Where-Object{$_ -match 'Orders\.|Customers\.|OrderArchive\.'}).Count -eq 12
+    $emptyCheckOk=[int]$emptyPreview.ReturnCode -eq 0 -and [int]$emptyPreview.Summary.StatsFound -eq 12 -and $emptyCandidates -and $emptyMessages -match 'Parallel mode is ignored in preview' -and [int64]$emptyRow['queue_rows'] -eq 0 -and [int]$emptyRow['queue_table_exists'] -eq 0 -and [int]$emptyRow['per_table_queue_exists'] -eq 0 -and [int64]$emptyRow['per_table_queue_rows'] -eq 0
+    Add-Result 'Parallel preview without an existing queue leaves no queue rows' $(if($emptyCheckOk){'PASS'}else{'FAIL'}) (@{return_code=$emptyPreview.ReturnCode;stats_found=$emptyPreview.Summary.StatsFound;candidate_count=$emptyPreview.Candidates.Count;parallel_ignored_line=$emptyMessages -match 'Parallel mode is ignored in preview';queue_table_exists=[int]$emptyRow['queue_table_exists'];queue_rows=[int64]$emptyRow['queue_rows'];per_table_queue_exists=[int]$emptyRow['per_table_queue_exists'];per_table_queue_rows=[int64]$emptyRow['per_table_queue_rows']}|ConvertTo-Json -Compress)
+} catch {
+    Add-Result 'Parallel preview without an existing queue leaves no queue rows' 'FAIL' $_.Exception.Message.Replace($Password,'***')
+} finally {
+    $maintenanceName=$emptyPreviewMaintenanceOriginal
+    if($emptyPreviewMaintenanceCreated){Remove-MaintenanceDatabase $emptyPreviewMaintenanceName}
+    if($previewDatabaseCreated){$r=Invoke-Sql -Query "ALTER DATABASE [$previewDatabaseName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$previewDatabaseName];";if($r.ExitCode){throw 'Preview target database cleanup failed.'}}
+}
+
 if($ResultsPath){$evidence|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path (Split-Path -Parent $ResultsPath) 'late-worker-state-evidence.json') -Encoding utf8}
 $endedAt=Get-Date;$duration=[Math]::Max(1,[long](($endedAt-$script:RunStartedAt).TotalMilliseconds))
 $null=$results.Add([PSCustomObject]@{Test=$checkName;Result=$result;Detail=$detail;DurationMs=$duration})
@@ -1109,6 +1225,6 @@ if($ResultsPath){
     $isAlive=$alive.ExitCode -eq 0;$build=if($isAlive){[string]$alive.DataSet.Tables[0].Rows[0]['ProductVersion']}else{'unavailable'}
     $checks=@($results|ForEach-Object{$c=[ordered]@{check=$_.Test;result=$_.Result;duration_ms=[long]$_.DurationMs};if($_.Result -ne 'PASS'){$c.reason=[string]$_.Detail};$c})
     Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
-    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 20 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 22 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
 }
 if(@($results|Where-Object Result -ne 'PASS').Count -gt 0){exit 1}

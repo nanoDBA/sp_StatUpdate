@@ -36,11 +36,13 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    3.12.7.2026.12.30 (Major.Minor.Patch.YYYY.MM.DD)
+Version:    3.12.8.2026.12.31 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
 
-History:    3.12.7.2026.12.30 - A parallel worker reports a failed lazy table
+History:    3.12.8.2026.12.31 - Preview runs ignore parallel mode and leave
+                            the shared queue untouched.
+            3.12.7.2026.12.30 - A parallel worker reports a failed lazy table
             lookup as ERROR with QUEUE_LOOKUP_FAILED. It returns its claim
             only if the claim still matches the worker's original identity,
             and leaves the statistics attempt counters unchanged.
@@ -1162,8 +1164,8 @@ BEGIN
     SET CONCAT_NULL_YIELDS_NULL ON;
 
     DECLARE
-        @procedure_version varchar(20) = '3.12.7.2026.12.30',
-        @procedure_version_date datetime = '20261230',
+        @procedure_version varchar(20) = '3.12.8.2026.12.31',
+        @procedure_version_date datetime = '20261231',
         @procedure_name sysname = OBJECT_NAME(@@PROCID),
         @procedure_schema sysname = OBJECT_SCHEMA_NAME(@@PROCID);
 
@@ -1285,7 +1287,7 @@ BEGIN
             (N'@Ansi',                  N'nvarchar(1)',    N'N',   N'Y = colorize console (RAISERROR) output with ANSI escape codes; N (default) = plain text.  Console-only -- never touches CommandLog, OUTPUT params, or result sets.  SSMS ignores the codes; use a color-aware terminal.'),
             (N'@SkipTablesWithNCCI', N'nchar(1)',       N'Y',      N'Y skips tables with nonclustered columnstore indexes; N includes them'),
             (N'@SkipTablesWithCCI',  N'nchar(1)',       N'N',      N'Y skips tables with clustered columnstore indexes; N includes them'),
-            (N'@StatsInParallel',       N'nvarchar(1)',    N'N',   N'Queue-based parallel processing'),
+            (N'@StatsInParallel',       N'nvarchar(1)',    N'N',   N'Queue-based parallel processing; ignored when @Execute=N'),
             (N'@Help',                  N'nvarchar(50)',   N'0',   N'1 = show this help')
         ) AS r(parameter, data_type, default_value, description);
 
@@ -1299,7 +1301,7 @@ BEGIN
             (N'CONTEXT_INFO',  N'@JobName=NMyJobName sets CONTEXT_INFO on entry, restored on exit.  Visible in XE sessions, dm_exec_requests, and any session-level monitoring.'),
             (N'COLUMNSTORE',   N'@SkipTablesWithNCCI=Y (default) skips tables with nonclustered columnstore (plan stability).  @SkipTablesWithCCI=N (default) updates CCI tables.'),
             (N'WARNINGS',      N'@WarningsCodesOut returns pipe-delimited codes for programmatic parsing.  @WarningsOut is human-readable.  Same codes appear in END row Summary/WarningsCodes element.  Policy: codes may be added in any release, never renamed/removed without a major version bump.  Current tokens: AG_SECONDARY_SERVER|ELASTIC_POOL|RCSI_VERSION_STORE|DEAD_WORKER_TIMEOUT_NULL_COERCED|EMPTY_STRING_PARAM|AZURE_SQL_DB|AZURE_SQL_MI|AZURE_SQL_EDGE|CASE_SENSITIVE_COLLATION|LOW_UPTIME|BACKUP_RUNNING|PEAK_HOURS|UNMATCHED_NAMES|CONTAINER_MEMORY|DB_SKIPPED|RLS_DETECTED|RLS_CHECK_FAILED|WIDESTAT_CHECK_FAILED|FILTER_MISMATCH|FILTER_CHECK_FAILED|COLUMNSTORE_TABLES|COLUMNSTORE_CHECK_FAILED|COMPRESSED_CHECK_FAILED|COMPUTEDCOL_CHECK_FAILED|CDC_TABLES|REPLICATION_MAJORITY|PARALLEL_ORPHAN_BACKLOG|STALE_QUEUE_SWEEP|BACKUP_STARTED_MID_RUN|LOG_SPACE_HIGH|PERSIST_SAMPLE_INADEQUATE|IO_CORRUPTION|STOPBYTIME_OVERSHOOT|QS_FORCED_PLANS|TOCTOU_SKIPS|CONSECUTIVE_FAILURES_ELEVATED|SILENT_NOOP|QUEUE_ALREADY_SATISFIED|QUEUE_COMPLETED_BY_PEER|QUEUE_HELD_BY_PEERS|QUEUE_LOOKUP_FAILED'),
-            (N'PARALLEL',      N'@StatsInParallel=Y. Requires dbo.Queue + dbo.QueueStatistic (auto-created). Run same EXEC from multiple Agent steps. AG-secondary guard and orphan-row sweep run at startup. A lazy table-lookup error returns this worker''s still-owned claim to the queue, stops this worker with ERROR/QUEUE_LOOKUP_FAILED, and does not count a statistics attempt.'),
+            (N'PARALLEL',      N'@StatsInParallel=Y. Requires dbo.Queue + dbo.QueueStatistic (auto-created). Run same EXEC from multiple Agent steps. @Execute=N ignores parallel mode and previews from this run''s discovery without touching the queue. AG-secondary guard and orphan-row sweep run at startup. A lazy table-lookup error returns this worker''s still-owned claim to the queue, stops this worker with ERROR/QUEUE_LOOKUP_FAILED, and does not count a statistics attempt.'),
             (N'PARALLEL COUNTS', N'In parallel mode, StatsFound is this worker''s qualifying-candidate count at discovery; workers can see the same stats, so it is not a group total. StatsProcessed, StatsSucceeded, and StatsFailed count this worker''s attempts. At run end, a discovering worker counts its own unprocessed stats on unfinished tables not held by an exact active peer request. A queue joiner counts the StatsCount sum for unfinished tables not held by an exact active peer request. Unclaimed and abandoned work remains; peer-held work does not. StatsRemaining can differ from StatsFound minus StatsProcessed because of peer-held work, and these counters are not additive across workers.'),
             (N'QUERY STORE',   N'@QueryStore=CPU/DURATION/READS/etc. to prioritize stats on high-workload tables.  WAITS filters to Buffer Latch, Buffer IO, Memory, Other Disk IO -- wait classes statistics quality can influence.  WAIT_CPU: CPU-scheduler waits (SOS_SCHEDULER_YIELD) -- wait-bound queries the runtime metrics miss.  OFF to disable.  NOTE: these metrics PRESELECT which stats to update BEFORE the run; they are not proof of a spill in the UPDATE STATISTICS statement itself -- see SPILL PROOF.'),
             (N'SPILL PROOF',   N'Query Store TEMPDB_SPILLS/WAITS/WAIT_CPU rank candidates BEFORE the run; they are NOT evidence about the generated UPDATE STATISTICS statements.  For truthful proof of a sort spill in the stats-update command, run sp_StatUpdate_XE_Session.sql: its sort_warning event is the proof surface (hash_warning is secondary context), correlatable to the CommandLog UPDATE_STATISTICS row by time + statement (gh-552).'),
@@ -1319,6 +1321,11 @@ BEGIN
         RETURN;
     END;
     /*#endregion 02-HELP */
+    IF @Execute = N'N' AND @StatsInParallel = N'Y'
+    BEGIN
+        RAISERROR(N'Parallel mode is ignored in preview; proceeding as a serial preview.', 10, 1) WITH NOWAIT;
+        SET @StatsInParallel = N'N';
+    END;
     /*#region 03-SETUP: Re-entrancy, variables, guards, presets, validation */
     /*#region 03A-TRANCOUNT: Transaction guard + StatUpdateLock re-entrancy */
     /*

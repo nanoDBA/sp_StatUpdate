@@ -12,8 +12,8 @@
           the same stat within the same run.
     - P3: All discovered stats are eventually processed (queue drains).
     - P4: MAX_WORKERS stop reason fires when @MaxWorkers is exceeded.
-    - P5: Dead worker release -- QueueStatistic unclaimed when session ends.
-    - P6: Parallel mode accepted in dry run (@Execute=N, no real stat updates).
+    - P5: Dead worker release -- a real parallel run clears the stale claim.
+    - P6: Parallel preview ignores queue mode and leaves queue state unchanged.
 
     Design notes:
     - P1/P2/P3 use Start-Job to run two workers concurrently.  Each job
@@ -99,6 +99,23 @@ function Invoke-Sql {
     }
 }
 
+function Install-Procedure {
+    param([string]$Path, [string]$TargetDatabase)
+    $sql = [IO.File]::ReadAllText($Path)
+    $batches = [regex]::Split($sql, '(?mi)^\s*GO\s*$') | Where-Object { $_.Trim().Length -gt 0 }
+    $connectionString = "Server=$Server,$Port;Database=$TargetDatabase;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
+    $connection = [System.Data.SqlClient.SqlConnection]::new($connectionString)
+    try {
+        $connection.Open()
+        foreach ($batch in $batches) {
+            $command = $connection.CreateCommand()
+            $command.CommandText = $batch
+            $command.CommandTimeout = 300
+            try { $command.ExecuteNonQuery() | Out-Null } finally { $command.Dispose() }
+        }
+    } finally { $connection.Dispose() }
+}
+
 # Helper: wait for applock release after KILL (up to $MaxWaitSec seconds)
 function Wait-ApplockRelease {
     param([int]$MaxWaitSec = 15)
@@ -157,6 +174,34 @@ if ($vr.ExitCode -ne 0) {
 $serverMajor = [int]$vr.DataSet.Tables[0].Rows[0]["MajorVer"]
 Write-Host "  Connected (SQL $serverMajor)" -ForegroundColor Green
 Write-Host ""
+
+# This suite's queue and CommandLog live in master; install the candidate there.
+Install-Procedure -Path (Join-Path $repoRoot 'sp_StatUpdate.sql') -TargetDatabase 'master'
+$commandLogSetup = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Timeout 30 -Query @"
+IF OBJECT_ID(N'dbo.CommandLog', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.CommandLog (
+        ID int IDENTITY(1,1) NOT NULL PRIMARY KEY,
+        DatabaseName nvarchar(128) NULL,
+        SchemaName nvarchar(128) NULL,
+        ObjectName nvarchar(128) NULL,
+        ObjectType nvarchar(50) NULL,
+        IndexName nvarchar(128) NULL,
+        IndexType tinyint NULL,
+        StatisticsName nvarchar(128) NULL,
+        PartitionNumber int NULL,
+        ExtendedInfo xml NULL,
+        Command nvarchar(max) NULL,
+        CommandType nvarchar(60) NULL,
+        StartTime datetime2 NULL,
+        EndTime datetime2 NULL,
+        ErrorNumber int NULL,
+        ErrorMessage nvarchar(max) NULL
+    );
+    CREATE INDEX IX_CommandLog_CommandType ON dbo.CommandLog(CommandType) INCLUDE (StartTime, EndTime);
+END;
+"@
+if ($commandLogSetup.ExitCode -ne 0) { throw 'Could not initialize the isolated master CommandLog table.' }
 
 # =====================================================================
 # SETUP: Generate fresh modifications so both workers have work to do
@@ -263,11 +308,20 @@ else {
 Write-Host ""
 
 # =====================================================================
-# P6: Parallel mode accepted in dry run (quick, no concurrency needed)
+# P6: Parallel preview ignores queue mode and leaves queue state unchanged
 # =====================================================================
 Write-Host "[Tests] Running parallel checks..." -ForegroundColor Yellow
 Write-Host ""
 
+$queueSnapshotQuery = @"
+DECLARE @queue_exists bit=CASE WHEN OBJECT_ID(N'dbo.Queue',N'U') IS NULL THEN 0 ELSE 1 END;
+DECLARE @queue_statistic_exists bit=CASE WHEN OBJECT_ID(N'dbo.QueueStatistic',N'U') IS NULL THEN 0 ELSE 1 END;
+DECLARE @queue_json nvarchar(max)=N'[]',@queue_statistic_json nvarchar(max)=N'[]';
+IF @queue_exists=1 EXEC sys.sp_executesql N'SELECT @v=COALESCE((SELECT * FROM dbo.Queue ORDER BY QueueID FOR JSON PATH,INCLUDE_NULL_VALUES),N''[]'');',N'@v nvarchar(max) OUTPUT',@v=@queue_json OUTPUT;
+IF @queue_statistic_exists=1 EXEC sys.sp_executesql N'SELECT @v=COALESCE((SELECT * FROM dbo.QueueStatistic ORDER BY QueueID,TablePriority,DatabaseName,SchemaName,ObjectName FOR JSON PATH,INCLUDE_NULL_VALUES),N''[]'');',N'@v nvarchar(max) OUTPUT',@v=@queue_statistic_json OUTPUT;
+SELECT queue_exists=@queue_exists,queue_statistic_exists=@queue_statistic_exists,queue_json=@queue_json,queue_statistic_json=@queue_statistic_json;
+"@
+$queueBefore = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query $queueSnapshotQuery
 $r = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query "
     EXEC dbo.sp_StatUpdate
         @Databases       = N'$Database',
@@ -275,11 +329,18 @@ $r = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query "
         @StatsInParallel = N'Y',
         @Execute         = N'N';
 "
-if ($r.ExitCode -eq 0) {
-    Add-Result "P6: Parallel mode accepted in dry run" "PASS" ""
+$queueAfter = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query $queueSnapshotQuery
+$queueUnchanged = $queueBefore.ExitCode -eq 0 -and $queueAfter.ExitCode -eq 0 -and
+    [string]$queueBefore.DataSet.Tables[0].Rows[0]['queue_exists'] -ceq [string]$queueAfter.DataSet.Tables[0].Rows[0]['queue_exists'] -and
+    [string]$queueBefore.DataSet.Tables[0].Rows[0]['queue_statistic_exists'] -ceq [string]$queueAfter.DataSet.Tables[0].Rows[0]['queue_statistic_exists'] -and
+    [string]$queueBefore.DataSet.Tables[0].Rows[0]['queue_json'] -ceq [string]$queueAfter.DataSet.Tables[0].Rows[0]['queue_json'] -and
+    [string]$queueBefore.DataSet.Tables[0].Rows[0]['queue_statistic_json'] -ceq [string]$queueAfter.DataSet.Tables[0].Rows[0]['queue_statistic_json']
+$parallelIgnored = @($r.Output | Where-Object { [string]$_ -match 'Parallel mode is ignored in preview' }).Count -gt 0
+if ($r.ExitCode -eq 0 -and $queueUnchanged -and $parallelIgnored) {
+    Add-Result "P6: Parallel preview ignores queue mode without changing queue state" "PASS" ""
 }
 else {
-    Add-Result "P6: Parallel mode accepted in dry run" "FAIL" ($r.Output | Select-Object -First 1)
+    Add-Result "P6: Parallel preview ignores queue mode without changing queue state" "FAIL" "queue_unchanged=$queueUnchanged parallel_ignored=$parallelIgnored exit=$($r.ExitCode)"
 }
 
 # =====================================================================
@@ -689,13 +750,13 @@ Wait-ApplockRelease -MaxWaitSec 10
 Write-Host ""
 Write-Host "[P5] Dead worker release..." -ForegroundColor Yellow
 
-# First, make sure QueueStatistic exists by running a dry parallel run
+# First, make sure QueueStatistic exists by running a real parallel worker
 $initR = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Timeout 30 -Query "
     EXEC dbo.sp_StatUpdate
         @Databases       = N'$Database',
         @Tables          = N'dbo.P3_Alpha, dbo.P3_Beta',
         @StatsInParallel = N'Y',
-        @Execute         = N'N';
+        @Execute         = N'Y';
 "
 
 # Get a QueueID from the table (it is created by the above call)
@@ -736,7 +797,7 @@ if ($queueId -gt 0) {
             @Databases       = N'$Database',
             @Tables          = N'dbo.P3_Alpha, dbo.P3_Beta',
             @StatsInParallel = N'Y',
-            @Execute         = N'N';
+            @Execute         = N'Y';
     " | Out-Null
 
     # Verify: session 99999 is gone from active claims
