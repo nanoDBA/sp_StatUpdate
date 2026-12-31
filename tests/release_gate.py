@@ -20,7 +20,7 @@ EXPECTED_RELEASE_SUITES = frozenset({
     "QSForcedBaselineAndWaitCpu", "AbortOnIntegrityError",
     "FreshStatQualification", "BugHuntRegressions", "WarningsContract", "RlsDebugWarnings", "LateParallelWorker", "SqlAgentParallelJobs", "StatUpdateDiag",
     "DiagChecksCoverage", "DiagTargetChecks", "ParameterBehavior",
-    "V3Regression", "SizeBoundaries",
+    "V3Regression", "SizeBoundaries", "ConcurrentParallel",
 })
 
 @dataclass(frozen=True)

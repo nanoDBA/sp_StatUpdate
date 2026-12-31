@@ -624,7 +624,8 @@ SELECT G2Caught = @caught;
         $holderConn.Open()
         $holderCmd = $holderConn.CreateCommand()
         $holderCmd.CommandTimeout = 300
-        $holderCmd.CommandText = "SELECT HolderSid = @@SPID, HolderLt = CONVERT(varchar(23), s.login_time, 121) FROM sys.dm_exec_sessions AS s WHERE s.session_id = @@SPID; WAITFOR DELAY '00:02:00';"
+        # G03 and G04 make two short denial calls; 15 seconds keeps this live holder available with margin.
+        $holderCmd.CommandText = "SELECT HolderSid = @@SPID, HolderLt = CONVERT(varchar(23), s.login_time, 121) FROM sys.dm_exec_sessions AS s WHERE s.session_id = @@SPID; WAITFOR DELAY '00:00:15';"
         $holderReader = $holderCmd.ExecuteReader()
         $null = $holderReader.Read()
         $holderSid = [int]$holderReader["HolderSid"]

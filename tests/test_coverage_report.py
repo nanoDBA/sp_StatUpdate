@@ -306,7 +306,7 @@ class CoverageReportTests(unittest.TestCase):
         self.assertIn({"suite": "QueryStoreWorkloadSortOrder", "check": "query_store_sort_order_observed"},
                       rows["sort_order:QUERY_STORE"]["proving_checks"])
         self.assertEqual("* -- @Version non-NULL", rows["@version"]["proving_checks"][0]["check"])
-        e05 = "E05: Cross-version E01 mop-up fires (2019+2022+2025)"
+        e05 = "E05: Cross-version E01 completes (2019+2022+2025)"
         self.assertIn({"suite": "MopUpPassE2E", "check": e05},
                       rows[f"check:MopUpPassE2E/{e05}"]["proving_checks"])
         for suite, check in (
