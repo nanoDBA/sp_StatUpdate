@@ -274,7 +274,7 @@ def main() -> None:
     cross_version_mopup = "E05: Cross-version E01 completes (2019+2022+2025)"
     rows.append(row(f"check:MopUpPassE2E/{cross_version_mopup}", "proving_check", "behaviour",
                     [("MopUpPassE2E", cross_version_mopup)],
-                    "Derived cross-version summary for E01 completion; positive mop-up discovery is proven by EarlyEndRows K04."))
+                    "Derived cross-version summary for E01 completion; positive mop-up discovery is proven per version by the E01 seeded-work check."))
     derived_suite_checks = (
         ("ParamSweep", "OutputParamCoverage",
          "ParamSweep verifies every current OUTPUT parameter is reported by its structured result."),

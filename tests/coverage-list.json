@@ -4851,6 +4851,18 @@
       "note": "Existing scenario check; release-gate result integration is tracked separately."
     },
     {
+      "id": "check:MopUpPassE2E/E01 *: mop-up finds seeded work",
+      "kind": "proving_check",
+      "tier": "behaviour",
+      "proving_checks": [
+        {
+          "suite": "MopUpPassE2E",
+          "check": "E01 *: mop-up finds seeded work"
+        }
+      ],
+      "note": "Existing scenario check; release-gate result integration is tracked separately."
+    },
+    {
       "id": "check:MopUpPassE2E/E02 *: 0-candidate priority pass is handled",
       "kind": "proving_check",
       "tier": "behaviour",
@@ -11767,7 +11779,7 @@
           "check": "E05: Cross-version E01 completes (2019+2022+2025)"
         }
       ],
-      "note": "Derived cross-version summary for E01 completion; positive mop-up discovery is proven by EarlyEndRows K04."
+      "note": "Derived cross-version summary for E01 completion; positive mop-up discovery is proven per version by the E01 seeded-work check."
     },
     {
       "id": "check:ParamSweep/OutputParamCoverage",
