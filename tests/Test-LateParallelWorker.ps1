@@ -77,19 +77,21 @@ function Invoke-Worker {
         $command.CommandText = @"
 DECLARE @procedure_return_code int;
 DECLARE @warnings_codes nvarchar(max);
+DECLARE @warnings_text nvarchar(max);
 EXEC @procedure_return_code = dbo.sp_StatUpdate
     @Preset = N'$Preset', @Databases = N'$Database', @Tables = $tablesArgument,
     @StatsInParallel = N'$Parallel', @FailFast = $failFastArgument, @SortOrder = N'QUERY_STORE',
     @QueryStore = N'OFF', @ModificationThreshold = 1, @StatisticsSample = 1,
     @TimeLimit = $timeArgument, @BatchLimit = $batchArgument$mopUpArgument,
-    @WarningsCodesOut = @warnings_codes OUTPUT;
-SELECT ProcedureReturnCode = @procedure_return_code, WarningsCodes = @warnings_codes;
+    @WarningsOut = @warnings_text OUTPUT, @WarningsCodesOut = @warnings_codes OUTPUT;
+SELECT ProcedureReturnCode = @procedure_return_code, Warnings = @warnings_text, WarningsCodes = @warnings_codes;
 "@
         $data = [System.Data.DataSet]::new(); $reader = $command.ExecuteReader()
         do { $table = [System.Data.DataTable]::new(); $table.Load($reader); $null = $data.Tables.Add($table) } while (-not $reader.IsClosed)
         $row = $null
         $returnCode = $null
         $warningsCodes = $null
+        $warningsText = ''
         foreach ($table in $data.Tables) {
             if ($table.Columns.Contains('Status') -and $table.Rows.Count) { $row = $table.Rows[0] }
             if ($table.Columns.Contains('ProcedureReturnCode') -and $table.Rows.Count) {
@@ -98,15 +100,19 @@ SELECT ProcedureReturnCode = @procedure_return_code, WarningsCodes = @warnings_c
                     $warningsCodes = [string]$table.Rows[0]['WarningsCodes']
                 }
             }
+            if ($table.Columns.Contains('Warnings') -and $table.Rows.Count -and $table.Rows[0]['Warnings'] -ne [DBNull]::Value) {
+                $warningsText = [string]$table.Rows[0]['Warnings']
+            }
         }
         if (-not $row) { throw 'The procedure did not return its summary row.' }
         if ($null -eq $returnCode) { throw 'The procedure return code was not captured.' }
         $summary = [ordered]@{}
-        foreach ($name in @('Status','StatusMessage','StopReason','StatsFound','StatsProcessed','StatsSucceeded','StatsFailed','StatsRemaining','WarningsCodes')) {
+        foreach ($name in @('Status','StatusMessage','StopReason','StatsFound','StatsProcessed','StatsSucceeded','StatsFailed','StatsSkipped','StatsRemaining')) {
             if ($row.Table.Columns.Contains($name)) { $value=$row[$name]; $summary[$name]=if ($value -eq [DBNull]::Value) { $null } else { $value } }
         }
+        $summary['Warnings'] = $warningsText
         $summary['WarningsCodes'] = $warningsCodes
-        return [PSCustomObject]@{ Summary=$summary; ReturnCode=$returnCode; Messages=@($messages.ToArray()); Connection=if($KeepConnection){$connection}else{$null} }
+        return [PSCustomObject]@{ Summary=$summary; ReturnCode=$returnCode; Messages=@($messages.ToArray()); SessionId=[int]$connection.ServerProcessId; Connection=if($KeepConnection){$connection}else{$null} }
     } finally { if ($reader) { $reader.Dispose() }; if ($command) { $command.Dispose() }; if (-not $KeepConnection) { $connection.Dispose() } }
 }
 function Start-WorkerAsync {
@@ -122,10 +128,11 @@ function Start-WorkerAsync {
         $command.CommandText=@"
 DECLARE @procedure_return_code int;
 DECLARE @warnings_codes nvarchar(max);
+DECLARE @warnings_text nvarchar(max);
 EXEC @procedure_return_code = dbo.sp_StatUpdate
     @Preset = N'DEFAULT', @Databases = N'$Database', $tablesArgument@StatsInParallel = N'Y', @SortOrder = N'QUERY_STORE',
-    @QueryStore = N'OFF', @ModificationThreshold = 1, @StatisticsSample = 1, @WarningsCodesOut = @warnings_codes OUTPUT;
-SELECT ProcedureReturnCode = @procedure_return_code, WarningsCodes = @warnings_codes;
+    @QueryStore = N'OFF', @ModificationThreshold = 1, @StatisticsSample = 1, @WarningsOut = @warnings_text OUTPUT, @WarningsCodesOut = @warnings_codes OUTPUT;
+SELECT ProcedureReturnCode = @procedure_return_code, Warnings = @warnings_text, WarningsCodes = @warnings_codes;
 "@
         $async=$command.BeginExecuteReader()
         return [PSCustomObject]@{Connection=$connection;Command=$command;Async=$async;SessionId=$sessionId}
@@ -141,14 +148,16 @@ function Complete-WorkerAsync {
         $reader=$Worker.Command.EndExecuteReader($Worker.Async)
         $data=[System.Data.DataSet]::new()
         do{$table=[System.Data.DataTable]::new();$table.Load($reader);$null=$data.Tables.Add($table)}while(-not $reader.IsClosed)
-        $summaryRow=$null;$returnCode=$null;$warningsCodes=$null
+        $summaryRow=$null;$returnCode=$null;$warningsCodes=$null;$warningsText=''
         foreach($table in $data.Tables){
             if($table.Columns.Contains('Status') -and $table.Rows.Count){$summaryRow=$table.Rows[0]}
             if($table.Columns.Contains('ProcedureReturnCode') -and $table.Rows.Count){$returnCode=[int]$table.Rows[0]['ProcedureReturnCode'];if($table.Columns.Contains('WarningsCodes') -and $table.Rows[0]['WarningsCodes'] -ne [DBNull]::Value){$warningsCodes=[string]$table.Rows[0]['WarningsCodes']}}
+            if($table.Columns.Contains('Warnings') -and $table.Rows.Count -and $table.Rows[0]['Warnings'] -ne [DBNull]::Value){$warningsText=[string]$table.Rows[0]['Warnings']}
         }
         if(-not $summaryRow -or $null -eq $returnCode){throw 'Async lookup worker did not return its summary and return code.'}
         $summary=[ordered]@{}
-        foreach($name in @('Status','StatusMessage','StopReason','StatsProcessed','StatsSucceeded','StatsFailed','StatsRemaining')){if($summaryRow.Table.Columns.Contains($name)){$value=$summaryRow[$name];$summary[$name]=if($value -eq [DBNull]::Value){$null}else{$value}}}
+        foreach($name in @('Status','StatusMessage','StopReason','StatsProcessed','StatsSucceeded','StatsFailed','StatsSkipped','StatsRemaining')){if($summaryRow.Table.Columns.Contains($name)){$value=$summaryRow[$name];$summary[$name]=if($value -eq [DBNull]::Value){$null}else{$value}}}
+        $summary['Warnings']=$warningsText
         $summary['WarningsCodes']=$warningsCodes
         return [PSCustomObject]@{Summary=$summary;ReturnCode=$returnCode}
     } finally {
@@ -756,6 +765,141 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
     Add-Result 'Cleared lazy lookup fault allows queue recovery' $(if($recoveryOk){'PASS'}else{'FAIL'}) (@{status=$recovery.Summary.Status;return_code=$recovery.ReturnCode;updates=$recovered;failed_connection_open=$failureConnectionStayedOpen}|ConvertTo-Json -Compress)
     $failedLookupConnection.Dispose(); $failedLookupConnection=$null
 
+    $releaseFailureCheck='Instrumented release barrier: failed lookup claim reports and recovers the claim'
+    $releaseFailureMaintenanceOriginal=$maintenanceName
+    $releaseFailureMaintenanceName='ParallelWorkerReleaseFailure_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+    $releaseFailureMaintenanceCreated=$false
+    $releaseFailureBarrierResource='sp_StatUpdate_test_release_'+[guid]::NewGuid().ToString('N')
+    $releaseFailureBarrierConnection=$null;$releaseFailureBarrierCommand=$null;$releaseFailureBarrierHeld=$false
+    $releaseFailureRowConnection=$null;$releaseFailureRowTransaction=$null;$releaseFailureRowCommand=$null;$releaseFailureRowReader=$null
+    $releaseFailureWorker=$null;$releaseFailureInstrumentedPath=$null
+    try {
+        New-MaintenanceDatabase $releaseFailureMaintenanceName
+        $releaseFailureMaintenanceCreated=$true
+        $maintenanceName=$releaseFailureMaintenanceName
+        Set-StatsStale $databaseName
+        $seed=Invoke-Worker $databaseName
+        if([string]$seed.Summary.Status -ne 'SUCCESS' -or $seed.ReturnCode -ne 0){throw 'Could not seed the isolated claim-release failure queue.'}
+        $releaseQueue=Invoke-Sql -Db $maintenanceName -Query 'SELECT TOP(1) QueueID FROM dbo.Queue ORDER BY QueueID DESC;'
+        if($releaseQueue.ExitCode -or $releaseQueue.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not identify the isolated claim-release queue.'}
+        $releaseQueueId=[int]$releaseQueue.DataSet.Tables[0].Rows[0]['QueueID']
+        Set-StatsStale $databaseName
+        $null=Set-DeadQueueOwner $releaseQueueId
+        $missingReleaseDatabase='LookupFailureMissing_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+        $r=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET TablePriority=CASE ObjectName WHEN N'Orders' THEN 1 WHEN N'Customers' THEN 2 ELSE 3 END,DatabaseName=CASE WHEN ObjectName=N'OrderArchive' THEN N'$missingReleaseDatabase' ELSE N'$databaseName' END WHERE QueueID=$releaseQueueId;"
+        if($r.ExitCode){throw 'Could not stage the last-table lookup failure.'}
+        # A disposable procedure copy pauses before the unchanged release UPDATE and gives that UPDATE a short lock timeout.
+        $procedurePath=Join-Path $repoRoot 'sp_StatUpdate.sql'
+        $source=[IO.File]::ReadAllText($procedurePath)
+        $newline=if($source.Contains("`r`n")){"`r`n"}else{"`n"}
+        $anchor=(' '*24)+'IF @lazy_lookup_error_number IS NOT NULL'+$newline+(' '*24)+'BEGIN'+$newline+(' '*28)+'BEGIN TRY'
+        if([regex]::Matches($source,[regex]::Escape($anchor)).Count -ne 1){throw 'Could not place the test-only release barrier at one exact lookup-error anchor.'}
+        $barrierCode=(' '*24)+'IF @lazy_lookup_error_number IS NOT NULL'+$newline+(' '*24)+'BEGIN'+$newline+
+            (' '*28)+'DECLARE @test_barrier_result int;'+$newline+
+            (' '*28)+"EXEC @test_barrier_result=sys.sp_getapplock @Resource=N'$releaseFailureBarrierResource',@LockMode=N'Shared',@LockOwner=N'Session',@LockTimeout=30000;"+$newline+
+            (' '*28)+"IF @test_barrier_result < 0 THROW 51001, 'Test release barrier was not acquired.', 1;"+$newline+
+            (' '*28)+'SET LOCK_TIMEOUT 10000;'+$newline+
+            (' '*28)+"EXEC sys.sp_releaseapplock @Resource=N'$releaseFailureBarrierResource',@LockOwner=N'Session';"+$newline+
+            (' '*28)+'BEGIN TRY'
+        $releaseFailureInstrumentedPath=[IO.Path]::Combine([IO.Path]::GetTempPath(),'stat-update-release-barrier-'+[guid]::NewGuid().ToString('N')+'.sql')
+        [IO.File]::WriteAllText($releaseFailureInstrumentedPath,$source.Replace($anchor,$barrierCode),[Text.UTF8Encoding]::new($false))
+        Install-Procedure -Path $releaseFailureInstrumentedPath -Database $maintenanceName
+        $connectionString="Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
+        $releaseFailureBarrierConnection=[System.Data.SqlClient.SqlConnection]::new($connectionString);$releaseFailureBarrierConnection.Open()
+        $releaseFailureBarrierCommand=$releaseFailureBarrierConnection.CreateCommand()
+        $releaseFailureBarrierCommand.CommandText="DECLARE @lock_result int; EXEC @lock_result=sys.sp_getapplock @Resource=N'$releaseFailureBarrierResource',@LockMode=N'Exclusive',@LockOwner=N'Session',@LockTimeout=0; SELECT @lock_result;"
+        if([int]$releaseFailureBarrierCommand.ExecuteScalar() -lt 0){throw 'Could not take the disposable release-barrier application lock.'}
+        $releaseFailureBarrierHeld=$true
+        $releaseFailureMark=Get-Mark
+        $releaseFailureWorker=Start-WorkerAsync $databaseName
+        $barrierDeadline=(Get-Date).AddSeconds(20);$barrierWaitSeen=$false
+        do {
+            $waitState=Invoke-Sql -Db $maintenanceName -Query "SELECT waiting=COUNT(*) FROM sys.dm_tran_locks WHERE request_session_id=$($releaseFailureWorker.SessionId) AND resource_type=N'APPLICATION' AND request_status=N'WAIT';"
+            if(-not $waitState.ExitCode -and [int]$waitState.DataSet.Tables[0].Rows[0]['waiting'] -gt 0){$barrierWaitSeen=$true;break}
+            Start-Sleep -Milliseconds 100
+        } while((Get-Date) -lt $barrierDeadline)
+        if(-not $barrierWaitSeen){throw 'The instrumented worker did not reach the release barrier.'}
+        $releaseFailureRowConnection=[System.Data.SqlClient.SqlConnection]::new($connectionString);$releaseFailureRowConnection.Open()
+        $releaseFailureRowTransaction=$releaseFailureRowConnection.BeginTransaction([System.Data.IsolationLevel]::ReadCommitted)
+        $releaseFailureRowCommand=$releaseFailureRowConnection.CreateCommand();$releaseFailureRowCommand.Transaction=$releaseFailureRowTransaction
+        $releaseFailureRowCommand.CommandText="SELECT TableStartTime,SessionID,RequestID,RequestStartTime,ClaimLoginTime,LastStatCompletedAt,TableEndTime,StatsUpdated,StatsFailed,StatsSkipped FROM dbo.QueueStatistic WITH (UPDLOCK,HOLDLOCK) WHERE QueueID=$releaseQueueId AND ObjectName=N'OrderArchive';"
+        $releaseFailureRowReader=$releaseFailureRowCommand.ExecuteReader()
+        $claimBeforeTable=[System.Data.DataTable]::new();$claimBeforeTable.Load($releaseFailureRowReader)
+        $releaseFailureRowReader.Dispose();$releaseFailureRowReader=$null
+        if($claimBeforeTable.Rows.Count -ne 1){throw 'Could not lock and snapshot the final table claim.'}
+        $claimBefore=Get-QueueClaimSnapshot $claimBeforeTable.Rows[0]
+        if($claimBefore.SessionID -ne [string]$releaseFailureWorker.SessionId -or $claimBefore.TableEndTime -ne '<NULL>'){throw 'The final table was not held by the worker at the release barrier.'}
+        $releaseFailureBarrierCommand.CommandText="EXEC sys.sp_releaseapplock @Resource=N'$releaseFailureBarrierResource',@LockOwner=N'Session';"
+        $null=$releaseFailureBarrierCommand.ExecuteNonQuery();$releaseFailureBarrierHeld=$false
+        $releaseWaitDeadline=(Get-Date).AddSeconds(15);$releaseLockWaitSeen=$false
+        do {
+            $waitState=Invoke-Sql -Db $maintenanceName -Query "SELECT waiting=COUNT(*) FROM sys.dm_exec_requests WHERE session_id=$($releaseFailureWorker.SessionId) AND wait_type LIKE N'LCK_M%';"
+            if(-not $waitState.ExitCode -and [int]$waitState.DataSet.Tables[0].Rows[0]['waiting'] -gt 0){$releaseLockWaitSeen=$true;break}
+            if($releaseFailureWorker.Async.IsCompleted){break}
+            Start-Sleep -Milliseconds 100
+        } while((Get-Date) -lt $releaseWaitDeadline)
+        $workerDeadline=(Get-Date).AddSeconds(20)
+        while(-not $releaseFailureWorker.Async.IsCompleted -and (Get-Date) -lt $workerDeadline){Start-Sleep -Milliseconds 100}
+        if(-not $releaseFailureWorker.Async.IsCompleted){throw 'The locked release UPDATE did not finish within its session lock timeout.'}
+        $workerConnectionStayedOpen=$releaseFailureWorker.Connection.State -eq [System.Data.ConnectionState]::Open
+        $claimAfterCommand=$releaseFailureRowConnection.CreateCommand();$claimAfterCommand.Transaction=$releaseFailureRowTransaction
+        $claimAfterCommand.CommandText="SELECT TableStartTime,SessionID,RequestID,RequestStartTime,ClaimLoginTime,LastStatCompletedAt,TableEndTime,StatsUpdated,StatsFailed,StatsSkipped FROM dbo.QueueStatistic WHERE QueueID=$releaseQueueId AND ObjectName=N'OrderArchive';"
+        $claimAfterReader=$claimAfterCommand.ExecuteReader();$claimAfterTable=[System.Data.DataTable]::new();$claimAfterTable.Load($claimAfterReader);$claimAfterReader.Dispose();$claimAfterCommand.Dispose()
+        if($claimAfterTable.Rows.Count -ne 1){throw 'Could not read the unchanged claim while its worker connection remained open.'}
+        $claimAfter=Get-QueueClaimSnapshot $claimAfterTable.Rows[0]
+        $claimUnchanged=(ConvertTo-Json -InputObject $claimBefore -Compress) -ceq (ConvertTo-Json -InputObject $claimAfter -Compress)
+        $releaseFailureResult=Complete-WorkerAsync $releaseFailureWorker;$releaseFailureWorker=$null
+        $releaseFailureCounts=Get-Counts $databaseName $releaseFailureMark
+        $priorReleaseRows=@($releaseFailureCounts|Where-Object{[string]$_.ObjectName -in @('Orders','Customers')})
+        $archiveReleaseRows=@($releaseFailureCounts|Where-Object{[string]$_.ObjectName -eq 'OrderArchive'})
+        $earlierTablesOnce=$priorReleaseRows.Count -eq 9 -and @($priorReleaseRows|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0
+        $lastTableUntouched=$archiveReleaseRows.Count -eq 3 -and @($archiveReleaseRows|Where-Object{[int]$_.update_count -ne 0}).Count -eq 0
+        $statusText=[string]$releaseFailureResult.Summary.StatusMessage
+        $warningText=[string]$releaseFailureResult.Summary.Warnings
+        $releaseErrorText='claim release failed or its result is unknown: Lock request time out period exceeded'
+        $failureAssertions=[ordered]@{
+            status_error=[string]$releaseFailureResult.Summary.Status -eq 'ERROR'
+            lookup_failure_code=[string]$releaseFailureResult.Summary.StopReason -eq 'QUEUE_LOOKUP_FAILED' -and [string]$releaseFailureResult.Summary.WarningsCodes -match '(^|\|)QUEUE_LOOKUP_FAILED($|\|)'
+            return_code_nonzero=$releaseFailureResult.ReturnCode -ne 0
+            both_warning_texts=[bool]($warningText -like "*$missingReleaseDatabase*" -and $warningText -like "*$releaseErrorText*" -and $statusText -like "*$missingReleaseDatabase*" -and $statusText -like "*$releaseErrorText*")
+            prior_tables_updated_once=$earlierTablesOnce
+            last_table_unprocessed=[int]$releaseFailureResult.Summary.StatsProcessed -eq 9 -and [int]$releaseFailureResult.Summary.StatsSucceeded -eq 9 -and [int]$releaseFailureResult.Summary.StatsFailed -eq 0 -and [int]$releaseFailureResult.Summary.StatsSkipped -eq 0 -and [int]$releaseFailureResult.Summary.StatsRemaining -eq 3 -and $lastTableUntouched
+            claimed_row_unchanged_while_connected=$workerConnectionStayedOpen -and $releaseLockWaitSeen -and $claimUnchanged -and $claimAfter.TableEndTime -eq '<NULL>' -and $claimAfter.StatsUpdated -eq '0' -and $claimAfter.StatsFailed -eq '0' -and $claimAfter.StatsSkipped -eq '0'
+            no_peer_completion=[string]$releaseFailureResult.Summary.WarningsCodes -notmatch 'QUEUE_ALREADY_SATISFIED|QUEUE_COMPLETED_BY_PEER' -and $statusText -notmatch 'completed the queue|already satisfied'
+        }
+        $releaseFailureRowTransaction.Rollback();$releaseFailureRowTransaction.Dispose();$releaseFailureRowTransaction=$null
+        $releaseFailureRowConnection.Dispose();$releaseFailureRowConnection=$null
+        $releaseFailureBarrierCommand.Dispose();$releaseFailureBarrierCommand=$null
+        $releaseFailureBarrierConnection.Dispose();$releaseFailureBarrierConnection=$null
+        Install-Procedure -Path $procedurePath -Database $maintenanceName
+        $r=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET DatabaseName=N'$databaseName' WHERE QueueID=$releaseQueueId AND ObjectName=N'OrderArchive';"
+        if($r.ExitCode){throw 'Could not restore the failed lookup row for recovery.'}
+        $recoveryAfterReleaseFailure=Invoke-Worker $databaseName
+        $recoveredReleaseCounts=Get-Counts $databaseName $releaseFailureMark
+        $recoveredArchive=@($recoveredReleaseCounts|Where-Object{[string]$_.ObjectName -eq 'OrderArchive'})
+        $recoveryAfterReleaseOk=[string]$recoveryAfterReleaseFailure.Summary.Status -eq 'SUCCESS' -and $recoveryAfterReleaseFailure.ReturnCode -eq 0 -and
+            [int]$recoveryAfterReleaseFailure.Summary.StatsProcessed -eq 3 -and [int]$recoveryAfterReleaseFailure.Summary.StatsSucceeded -eq 3 -and
+            [int]$recoveryAfterReleaseFailure.Summary.StatsFailed -eq 0 -and [int]$recoveryAfterReleaseFailure.Summary.StatsSkipped -eq 0 -and
+            [int](($recoveredReleaseCounts|Measure-Object -Property update_count -Sum).Sum) -eq 12 -and @($recoveredReleaseCounts|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0 -and
+            $recoveredArchive.Count -eq 3 -and @($recoveredArchive|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0
+        $releaseFailureOk=@($failureAssertions.Values|Where-Object{$_ -eq $false}).Count -eq 0 -and $recoveryAfterReleaseOk
+        Add-Result $releaseFailureCheck $(if($releaseFailureOk){'PASS'}else{'FAIL'}) (@{failure=$failureAssertions;recovery_status=$recoveryAfterReleaseFailure.Summary.Status;recovery_return=$recoveryAfterReleaseFailure.ReturnCode;recovered_updates=[int](($recoveredReleaseCounts|Measure-Object -Property update_count -Sum).Sum);all_updates_once=@($recoveredReleaseCounts|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0}|ConvertTo-Json -Compress)
+    } catch {
+        Add-Result $releaseFailureCheck 'FAIL' $_.Exception.Message.Replace($Password,'***')
+    } finally {
+        if($releaseFailureBarrierHeld -and $releaseFailureBarrierCommand){try{$releaseFailureBarrierCommand.CommandText="EXEC sys.sp_releaseapplock @Resource=N'$releaseFailureBarrierResource',@LockOwner=N'Session';";$null=$releaseFailureBarrierCommand.ExecuteNonQuery()}catch{}}
+        if($releaseFailureWorker){try{$releaseFailureWorker.Command.Cancel()}catch{};try{$releaseFailureWorker.Command.Dispose()}catch{};try{$releaseFailureWorker.Connection.Dispose()}catch{}}
+        if($releaseFailureRowReader){$releaseFailureRowReader.Dispose()}
+        if($releaseFailureRowTransaction){try{$releaseFailureRowTransaction.Rollback()}catch{};$releaseFailureRowTransaction.Dispose()}
+        if($releaseFailureRowCommand){$releaseFailureRowCommand.Dispose()}
+        if($releaseFailureRowConnection){$releaseFailureRowConnection.Dispose()}
+        if($releaseFailureBarrierCommand){$releaseFailureBarrierCommand.Dispose()}
+        if($releaseFailureBarrierConnection){$releaseFailureBarrierConnection.Dispose()}
+        if($releaseFailureMaintenanceCreated){Remove-MaintenanceDatabase $releaseFailureMaintenanceName}
+        if($releaseFailureInstrumentedPath){Remove-Item -LiteralPath $releaseFailureInstrumentedPath -Force -ErrorAction SilentlyContinue}
+        $maintenanceName=$releaseFailureMaintenanceOriginal
+    }
+
     $originalMaintenanceName=$maintenanceName;$originalQueueId=$queueId
     $isolatedMaintenanceName='ParallelWorkerFailFast_'+[guid]::NewGuid().ToString('N').Substring(0,8)
     try {
@@ -965,6 +1109,6 @@ if($ResultsPath){
     $isAlive=$alive.ExitCode -eq 0;$build=if($isAlive){[string]$alive.DataSet.Tables[0].Rows[0]['ProductVersion']}else{'unavailable'}
     $checks=@($results|ForEach-Object{$c=[ordered]@{check=$_.Test;result=$_.Result;duration_ms=[long]$_.DurationMs};if($_.Result -ne 'PASS'){$c.reason=[string]$_.Detail};$c})
     Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
-    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 19 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 20 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
 }
 if(@($results|Where-Object Result -ne 'PASS').Count -gt 0){exit 1}
