@@ -61,8 +61,8 @@ function Remove-MaintenanceDatabase {
     if($r.ExitCode){throw "Could not remove isolated maintenance database: $($r.Error)"}
 }
 function Invoke-Worker {
-    param([string]$Database, [int]$TimeLimit = -1, [int]$BatchLimit = 0, [string]$Preset = 'DEFAULT', [string]$Tables = '', [switch]$KeepConnection, [switch]$FireInfoMessageOnUserErrors, [ValidateSet('Y','N')][string]$Parallel = 'Y', [ValidateSet('Y','N')][string]$Execute = 'Y', [ValidateSet('Y','N')][string]$FailFast = 'N', [string]$MopUpPass = '')
-    $cs = "Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
+    param([string]$Database, [int]$TimeLimit = -1, [int]$BatchLimit = 0, [string]$Preset = 'DEFAULT', [string]$Tables = '', [switch]$KeepConnection, [switch]$FireInfoMessageOnUserErrors, [ValidateSet('Y','N')][string]$Parallel = 'Y', [ValidateSet('Y','N')][string]$Execute = 'Y', [ValidateSet('Y','N')][string]$FailFast = 'N', [string]$MopUpPass = '', [string]$MaintenanceDatabase=$maintenanceName)
+    $cs = "Server=$Server,$Port;Database=$MaintenanceDatabase;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
     $connection = [System.Data.SqlClient.SqlConnection]::new($cs); $command = $null; $reader = $null
     $messages=[System.Collections.Generic.List[string]]::new()
     $handler=[System.Data.SqlClient.SqlInfoMessageEventHandler]{param($sender,$eventArgs) foreach($err in $eventArgs.Errors){[void]$messages.Add([string]$err.Message)}}
@@ -121,8 +121,8 @@ SELECT ProcedureReturnCode = @procedure_return_code, Warnings = @warnings_text, 
     } finally { if ($reader) { $reader.Dispose() }; if ($command) { $command.Dispose() }; if (-not $KeepConnection) { $connection.Dispose() } }
 }
 function Start-WorkerAsync {
-    param([string]$Database,[string]$Tables='')
-    $cs = "Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
+    param([string]$Database,[string]$Tables='',[string]$MaintenanceDatabase=$maintenanceName)
+    $cs = "Server=$Server,$Port;Database=$MaintenanceDatabase;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
     $connection=[System.Data.SqlClient.SqlConnection]::new($cs)
     $command=$null
     try {
@@ -198,7 +198,8 @@ WHERE p.modification_counter >= 500 AND (
     if ($check.ExitCode -or [int]$check.DataSet.Tables[0].Rows[0]['stale_stats'] -ne 12) { throw 'Expected all 12 target statistics to be stale.' }
 }
 function Get-Mark {
-    $r=Invoke-Sql -Db $maintenanceName -Query 'SELECT max_id=ISNULL(MAX(ID),0) FROM dbo.CommandLog;'
+    param([string]$MaintenanceDatabase=$maintenanceName)
+    $r=Invoke-Sql -Db $MaintenanceDatabase -Query 'SELECT max_id=ISNULL(MAX(ID),0) FROM dbo.CommandLog;'
     if ($r.ExitCode) { throw "Could not mark CommandLog: $($r.Error)" }; return [long]$r.DataSet.Tables[0].Rows[0]['max_id']
 }
 function Get-EndJsonStatus {
@@ -241,8 +242,8 @@ CROSS APPLY ExtendedInfo.nodes('/ExtendedInfo/Remaining/R') AS item(node);
     return @{ Summary=@($summary.DataSet.Tables[0].Rows); Items=@($items.DataSet.Tables[0].Rows) }
 }
 function Get-Counts {
-    param([string]$Database,[long]$AfterId)
-    $r=Invoke-Sql -Db $maintenanceName -Query @"
+    param([string]$Database,[long]$AfterId,[string]$MaintenanceDatabase=$maintenanceName)
+    $r=Invoke-Sql -Db $MaintenanceDatabase -Query @"
 WITH e AS (SELECT ObjectName,StatisticsName FROM (VALUES
 (N'Orders',N'ix_Orders_a'),(N'Orders',N'ix_Orders_b'),(N'Orders',N'st_Orders_c'),(N'Orders',N'st_Orders_d'),(N'Orders',N'st_Orders_e'),
 (N'Customers',N'ix_Customers_a'),(N'Customers',N'ix_Customers_b'),(N'Customers',N'st_Customers_c'),(N'Customers',N'st_Customers_d'),
@@ -269,8 +270,8 @@ function Get-WorkerEvidence {
     }
 }
 function Reset-QueueClaims {
-    param([int]$QueueId,[int]$ExpectedRows=3)
-    $r=Invoke-Sql -Db $maintenanceName -Query @"
+    param([int]$QueueId,[int]$ExpectedRows=3,[string]$MaintenanceDatabase=$maintenanceName)
+    $r=Invoke-Sql -Db $MaintenanceDatabase -Query @"
 UPDATE dbo.QueueStatistic
 SET TableStartTime=NULL,TableEndTime=NULL,SessionID=NULL,RequestID=NULL,RequestStartTime=NULL,
     ClaimLoginTime=NULL,LastStatCompletedAt=NULL,StatsUpdated=0,StatsFailed=0,StatsSkipped=0
@@ -323,12 +324,12 @@ function Ensure-CompletedQueue {
     return $newQueueId
 }
 function Start-QueueHolder {
-    param([int]$QueueId,[ValidateSet('Running','Idle','Busy')][string]$Mode,[int]$TableCount=3,[string]$TargetObjectName='',[string]$RunningTail="WAITFOR DELAY '00:00:30';")
+    param([int]$QueueId,[ValidateSet('Running','Idle','Busy')][string]$Mode,[int]$TableCount=3,[string]$TargetObjectName='',[string]$RunningTail="WAITFOR DELAY '00:00:30';",[string]$MaintenanceDatabase=$maintenanceName)
     $lastAmbiguousRequest = ''
     for($attempt=1;$attempt -le 5;$attempt++) {
     $connection=$null;$holder=$null;$claim=$null;$wait=$null
     try {
-        $cs="Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
+        $cs="Server=$Server,$Port;Database=$MaintenanceDatabase;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
         $connection=[System.Data.SqlClient.SqlConnection]::new($cs);$connection.Open()
         $spidCommand=$connection.CreateCommand();$spidCommand.CommandText='SELECT @@SPID;';$spid=[int]$spidCommand.ExecuteScalar();$spidCommand.Dispose()
         $holder=[pscustomobject]@{Connection=$connection;ClaimCommand=$null;WaitCommand=$null;Async=$null;SessionId=$spid;Mode=$Mode;SetupAttempt=$attempt;ExactActiveRequests=$null}
@@ -366,8 +367,8 @@ IF @@ROWCOUNT<>$TableCount THROW 51000,'Holder claimed an unexpected number of u
         }
         $deadline=(Get-Date).AddSeconds(10);$state=$null
         do {
-            $r=Invoke-Sql -Db $maintenanceName -Query @"
-SELECT claimed=COUNT(*),exact_active=COUNT(exact_request.session_id),active_request=COUNT(any_request.session_id)
+            $r=Invoke-Sql -Db $MaintenanceDatabase -Query @"
+SELECT current_database=DB_NAME(),claimed=COUNT(*),exact_active=COUNT(exact_request.session_id),active_request=COUNT(any_request.session_id)
 FROM dbo.QueueStatistic AS qs
 OUTER APPLY (SELECT TOP(1) r.session_id FROM sys.dm_exec_requests AS r WHERE r.session_id=qs.SessionID AND r.request_id=qs.RequestID AND r.start_time=qs.RequestStartTime AND r.start_time<=qs.TableStartTime) AS exact_request
 OUTER APPLY (SELECT TOP(1) r.session_id FROM sys.dm_exec_requests AS r WHERE r.session_id=qs.SessionID) AS any_request
@@ -392,7 +393,7 @@ WHERE qs.QueueID=$QueueId AND qs.TableEndTime IS NULL AND qs.SessionID=$spid;
             $holder=$null
             continue
         }
-        if([int]$state.claimed -ne $TableCount){throw "Holder did not claim all requested tables (mode=$Mode)."}
+        if([int]$state.claimed -ne $TableCount){throw "Holder did not claim all requested tables (mode=$Mode, database=$MaintenanceDatabase, queue=$QueueId, target=$TargetObjectName, observed=$($state|ConvertTo-Json -Compress))."}
         if($Mode -eq 'Running' -and [int]$state.exact_active -ne $TableCount){
             $lastAmbiguousRequest="attempt $attempt claimed $($state.claimed)/$TableCount tables, but only $($state.exact_active) exact requests were active ($($state.active_request) active requests total)"
             Stop-QueueHolder $holder
@@ -427,20 +428,20 @@ function Stop-QueueHolder {
     if($Holder.Connection){$Holder.Connection.Dispose()}
 }
 function Start-OrdersOnlyQueue {
-    param([string]$Database)
+    param([string]$Database,[string]$MaintenanceDatabase=$maintenanceName)
     Set-StatsStale $Database
-    $seed=Invoke-Worker $Database -Tables 'dbo.Orders'
+    $seed=Invoke-Worker $Database -Tables 'dbo.Orders' -MaintenanceDatabase $MaintenanceDatabase
     if([string]$seed.Summary.Status -ne 'SUCCESS' -or $seed.ReturnCode -ne 0){throw 'Could not seed the Orders-only queue.'}
-    $q=Invoke-Sql -Db $maintenanceName -Query "SELECT TOP(1) QueueID FROM dbo.Queue WHERE Parameters LIKE N'%dbo.Orders%' ORDER BY QueueID DESC;"
+    $q=Invoke-Sql -Db $MaintenanceDatabase -Query "SELECT TOP(1) QueueID FROM dbo.Queue WHERE Parameters LIKE N'%dbo.Orders%' ORDER BY QueueID DESC;"
     if($q.ExitCode -or $q.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not identify the Orders-only queue.'}
     $queueId=[int]$q.DataSet.Tables[0].Rows[0]['QueueID']
-    $rows=Invoke-Sql -Db $maintenanceName -Query "SELECT total=COUNT(*),orders=SUM(CASE WHEN ObjectName=N'Orders' THEN 1 ELSE 0 END) FROM dbo.QueueStatistic WHERE QueueID=$queueId;"
+    $rows=Invoke-Sql -Db $MaintenanceDatabase -Query "SELECT total=COUNT(*),orders=SUM(CASE WHEN ObjectName=N'Orders' THEN 1 ELSE 0 END) FROM dbo.QueueStatistic WHERE QueueID=$queueId;"
     if($rows.ExitCode -or [int]$rows.DataSet.Tables[0].Rows[0]['total'] -ne 1 -or [int]$rows.DataSet.Tables[0].Rows[0]['orders'] -ne 1){throw 'The filtered queue did not contain exactly the Orders table.'}
     return $queueId
 }
 function Get-ActiveStatement {
-    param([int]$SessionId)
-    $r=Invoke-Sql -Db $maintenanceName -Query @"
+    param([int]$SessionId,[string]$MaintenanceDatabase=$maintenanceName)
+    $r=Invoke-Sql -Db $MaintenanceDatabase -Query @"
 SELECT TOP(1) command=r.command,wait_type=r.wait_type,blocking_session_id=r.blocking_session_id,
     statement_text=CASE WHEN r.statement_start_offset<0 THEN t.text ELSE
         SUBSTRING(t.text,(r.statement_start_offset/2)+1,
@@ -455,17 +456,15 @@ WHERE r.session_id=$SessionId;
 }
 function Invoke-ExactTableClaimCase {
     param([string]$Database,[string]$UpdatingTable,[bool]$ExpectPreserved)
-    $originalMaintenanceName=$script:maintenanceName
     $caseMaintenanceName='LiveClaimHarness_'+[guid]::NewGuid().ToString('N').Substring(0,8)
-    $script:maintenanceName=$caseMaintenanceName
     $caseMaintenanceCreated=$false
     $blocker=$null;$transaction=$null;$holder=$null;$worker=$null;$workerResult=$null
     $holderSessionId=$null;$queueId=$null
     try {
         New-MaintenanceDatabase -Name $caseMaintenanceName
         $caseMaintenanceCreated=$true
-        $queueId=Start-OrdersOnlyQueue $Database
-        Reset-QueueClaims -QueueId $queueId -ExpectedRows 1
+        $queueId=Start-OrdersOnlyQueue -Database $Database -MaintenanceDatabase $caseMaintenanceName
+        Reset-QueueClaims -QueueId $queueId -ExpectedRows 1 -MaintenanceDatabase $caseMaintenanceName
         Set-StatsStale $Database
         $blocker=[System.Data.SqlClient.SqlConnection]::new("Server=$Server,$Port;Database=$Database;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30")
         $blocker.Open();$transaction=$blocker.BeginTransaction()
@@ -474,24 +473,24 @@ function Invoke-ExactTableClaimCase {
         $null=$lockCommand.ExecuteNonQuery();$lockCommand.Dispose()
         $statName="ix_${UpdatingTable}_a"
         $runningSql="UPDATE STATISTICS [$Database].[dbo].[$UpdatingTable] ([$statName]) WITH FULLSCAN;"
-        $holder=Start-QueueHolder -QueueId $queueId -Mode Running -TableCount 1 -TargetObjectName 'Orders' -RunningTail $runningSql
+        $holder=Start-QueueHolder -QueueId $queueId -Mode Running -TableCount 1 -TargetObjectName 'Orders' -RunningTail $runningSql -MaintenanceDatabase $caseMaintenanceName
         $holderSessionId=$holder.SessionId
         $holderStatement=$null;$statementDeadline=(Get-Date).AddSeconds(15)
         do {
-            $holderStatement=Get-ActiveStatement $holder.SessionId
+            $holderStatement=Get-ActiveStatement -SessionId $holder.SessionId -MaintenanceDatabase $caseMaintenanceName
             if($holderStatement -and [string]$holderStatement.command -eq 'UPDATE STATISTICS' -and ([string]$holderStatement.statement_text).TrimStart().StartsWith("UPDATE STATISTICS [$Database].[dbo].[$UpdatingTable] ([$statName])",[StringComparison]::OrdinalIgnoreCase)){break}
             Start-Sleep -Milliseconds 100
         } while((Get-Date) -lt $statementDeadline)
         if(-not $holderStatement -or [string]$holderStatement.command -ne 'UPDATE STATISTICS'){throw "SETUP_FAILURE: holder did not enter its statistics update; observation=$($holderStatement|ConvertTo-Json -Compress)"}
         if(-not ([string]$holderStatement.statement_text).TrimStart().StartsWith("UPDATE STATISTICS [$Database].[dbo].[$UpdatingTable] ([$statName])",[StringComparison]::OrdinalIgnoreCase)){throw "SETUP_FAILURE: active statement text did not identify the intended table and statistic; observation=$($holderStatement|ConvertTo-Json -Compress)"}
-        $edit=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET LastStatCompletedAt=DATEADD(MINUTE,-60,SYSDATETIME()) WHERE QueueID=$queueId AND ObjectName=N'Orders' AND SessionID=$($holder.SessionId) AND TableEndTime IS NULL; SELECT changed=@@ROWCOUNT;"
+        $edit=Invoke-Sql -Db $caseMaintenanceName -Query "UPDATE dbo.QueueStatistic SET LastStatCompletedAt=DATEADD(MINUTE,-60,SYSDATETIME()) WHERE QueueID=$queueId AND ObjectName=N'Orders' AND SessionID=$($holder.SessionId) AND TableEndTime IS NULL; SELECT changed=@@ROWCOUNT;"
         if($edit.ExitCode -or [int]$edit.DataSet.Tables[$edit.DataSet.Tables.Count-1].Rows[0]['changed'] -ne 1){throw 'Could not age the Orders claim heartbeat.'}
-        $mark=Get-Mark
-        $worker=Start-WorkerAsync -Database $Database -Tables 'dbo.Orders'
+        $mark=Get-Mark -MaintenanceDatabase $caseMaintenanceName
+        $worker=Start-WorkerAsync -Database $Database -Tables 'dbo.Orders' -MaintenanceDatabase $caseMaintenanceName
         $state=$null;$outcome=''
         $deadline=(Get-Date).AddSeconds(30)
         do {
-            $stateResult=Invoke-Sql -Db $maintenanceName -Query "SELECT SessionID,TableEndTime FROM dbo.QueueStatistic WHERE QueueID=$queueId AND ObjectName=N'Orders';"
+            $stateResult=Invoke-Sql -Db $caseMaintenanceName -Query "SELECT SessionID,TableEndTime FROM dbo.QueueStatistic WHERE QueueID=$queueId AND ObjectName=N'Orders';"
             if(-not $stateResult.ExitCode -and $stateResult.DataSet.Tables[0].Rows.Count -eq 1){$state=$stateResult.DataSet.Tables[0].Rows[0]}
             if($state -and $state['TableEndTime'] -ne [DBNull]::Value){$outcome='released-and-ended';break}
             if($state -and $state['SessionID'] -ne [DBNull]::Value -and [int]$state['SessionID'] -eq $worker.SessionId){$outcome='released-to-worker';break}
@@ -507,9 +506,9 @@ function Invoke-ExactTableClaimCase {
             if(-not $worker.Async.IsCompleted){throw 'SETUP_FAILURE: the second worker remained blocked after releasing the schema lock.'}
         }
         $workerResult=Complete-WorkerAsync $worker;$worker=$null
-        $counts=Get-Counts $Database $mark
+        $counts=Get-Counts $Database $mark -MaintenanceDatabase $caseMaintenanceName
         $ordersUpdates=[int]((@($counts|Where-Object{[string]$_.ObjectName -eq 'Orders'})|Measure-Object -Property update_count -Sum).Sum)
-        $final=Invoke-Sql -Db $maintenanceName -Query "SELECT SessionID,TableEndTime FROM dbo.QueueStatistic WHERE QueueID=$queueId AND ObjectName=N'Orders';"
+        $final=Invoke-Sql -Db $caseMaintenanceName -Query "SELECT SessionID,TableEndTime FROM dbo.QueueStatistic WHERE QueueID=$queueId AND ObjectName=N'Orders';"
         if($final.ExitCode -or $final.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not read the final Orders queue row.'}
         $row=$final.DataSet.Tables[0].Rows[0]
         $preserved=$row['SessionID'] -ne [DBNull]::Value -and [int]$row['SessionID'] -eq $holderSessionId -and $row['TableEndTime'] -eq [DBNull]::Value
@@ -522,8 +521,7 @@ function Invoke-ExactTableClaimCase {
         if($holder){Stop-QueueHolder $holder}
         if($transaction){try{$transaction.Rollback()}catch{}}
         if($blocker){$blocker.Dispose()}
-        try { if($caseMaintenanceCreated){Remove-MaintenanceDatabase $caseMaintenanceName} }
-        finally { $script:maintenanceName=$originalMaintenanceName }
+        if($caseMaintenanceCreated){Remove-MaintenanceDatabase $caseMaintenanceName}
     }
 }
 function Add-Result {
