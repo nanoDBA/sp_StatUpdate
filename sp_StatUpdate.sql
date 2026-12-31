@@ -36,11 +36,15 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    3.12.10.2026.12.31 (Major.Minor.Patch.YYYY.MM.DD)
+Version:    3.12.11.2026.12.31 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
 
-History:    3.12.10.2026.12.31 - Mop-up discovery and parallel queue
+History:    3.12.11.2026.12.31 - The no-progress timeout no longer releases
+                            a parallel claim while its worker is inside a
+                            statistics update, so one long update cannot put
+                            a second worker on the same table.
+            3.12.10.2026.12.31 - Mop-up discovery and parallel queue
                             publication failures now return ERROR instead of
                             appearing successful; queue publication is atomic.
             3.12.9.2026.12.31 - Parallel workers now verify claim identity
@@ -1173,7 +1177,7 @@ BEGIN
     SET CONCAT_NULL_YIELDS_NULL ON;
 
     DECLARE
-        @procedure_version varchar(20) = '3.12.10.2026.12.31',
+        @procedure_version varchar(20) = '3.12.11.2026.12.31',
         @procedure_version_date datetime = '20261231',
         @procedure_name sysname = OBJECT_NAME(@@PROCID),
         @procedure_schema sysname = OBJECT_SCHEMA_NAME(@@PROCID);
@@ -8650,6 +8654,13 @@ OPTION (RECOMPILE);';
                 A worker is dead if its session is no longer in dm_exec_sessions.
                 Using dm_exec_sessions (not dm_exec_requests) because workers sleeping
                 between stat claims are not in dm_exec_requests but ARE in dm_exec_sessions.
+                A connected session with no progress for the timeout is also released,
+                unless the request that made the claim is executing UPDATE STATISTICS
+                right now: one statistics update can outlast the timeout, and releasing
+                it would put a second worker on the same table.  The command test is
+                deliberate.  A running request alone does not prove the claim is in use:
+                the request is the caller's whole batch, which can continue long after
+                this procedure returned or failed with the claim still open.
                 */
                 /* v2.3: LastStatCompletedAt column may not exist on pre-v2.3 installations.
                    bd -h9a: ClaimLoginTime column may not exist on pre-fix installations.
@@ -8694,6 +8705,15 @@ OPTION (RECOMPILE);';
                            THEN N'COALESCE(qs.LastStatCompletedAt, qs.TableStartTime)'
                            ELSE N'qs.TableStartTime' END + N',
                                   SYSDATETIME()) > @i_dead_worker_timeout_min
+                              AND NOT EXISTS
+                              (
+                                  SELECT 1
+                                  FROM sys.dm_exec_requests AS r
+                                  WHERE r.session_id = qs.SessionID
+                                  AND   r.request_id = qs.RequestID
+                                  AND   r.start_time = qs.RequestStartTime
+                                  AND   r.command = N''UPDATE STATISTICS''
+                              )
                           )
                       );';
 

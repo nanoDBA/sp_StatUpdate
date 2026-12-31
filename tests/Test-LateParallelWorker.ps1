@@ -323,7 +323,7 @@ function Ensure-CompletedQueue {
     return $newQueueId
 }
 function Start-QueueHolder {
-    param([int]$QueueId,[ValidateSet('Running','Idle','Busy')][string]$Mode,[int]$TableCount=3)
+    param([int]$QueueId,[ValidateSet('Running','Idle','Busy')][string]$Mode,[int]$TableCount=3,[string]$RunningTail="WAITFOR DELAY '00:00:30';")
     $lastAmbiguousRequest = ''
     for($attempt=1;$attempt -le 5;$attempt++) {
     $connection=$null;$holder=$null;$claim=$null;$wait=$null
@@ -352,7 +352,7 @@ SET TableStartTime=SYSDATETIME(),SessionID=@@SPID,RequestID=@request_id,RequestS
 IF @@ROWCOUNT<>$TableCount THROW 51000,'Holder claimed an unexpected number of unfinished tables.',1;
 "@
         if($Mode -eq 'Running') {
-            $claim.CommandText += "`nWAITFOR DELAY '00:00:30';"
+            $claim.CommandText += "`n$RunningTail"
             $holder.Async=$claim.BeginExecuteNonQuery()
         } else {
             $claim.ExecuteNonQuery()|Out-Null;$claim.Dispose();$claim=$null;$holder.ClaimCommand=$null
@@ -524,6 +524,99 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
         Add-Result 'Partial worker excludes active peer-held statistics from remaining' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
     } catch {
         Add-Result 'Partial worker excludes active peer-held statistics from remaining' 'FAIL' $_.Exception.Message.Replace($Password,'***')
+    } finally { Stop-QueueHolder $holder }
+
+    # A worker inside a statistics update is alive however long that update takes.
+    # The no-progress timeout must not hand its tables to a second worker: that
+    # would put two updates on one table at once.  The holder's claiming request
+    # is parked inside a real UPDATE STATISTICS behind a schema lock.  The update
+    # is dynamic SQL so the batch compiles, and the claim is written, before it waits.
+    $holder=$null;$probeBlocker=$null
+    try {
+        Reset-QueueClaims $queueId
+        Set-StatsStale $databaseName
+        $mark=Get-Mark
+        $r=Invoke-Sql -Db $maintenanceName -Query "IF OBJECT_ID(N'dbo.ClaimHolderProbe',N'U') IS NULL CREATE TABLE dbo.ClaimHolderProbe (id int NOT NULL PRIMARY KEY);"
+        if($r.ExitCode){throw 'Could not create the holder probe table.'}
+        $probeBlocker=[System.Data.SqlClient.SqlConnection]::new("Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30");$probeBlocker.Open()
+        $blockCommand=$probeBlocker.CreateCommand();$blockCommand.CommandText='BEGIN TRANSACTION; ALTER TABLE dbo.ClaimHolderProbe ADD hold_col int NULL;';$null=$blockCommand.ExecuteNonQuery();$blockCommand.Dispose()
+        $holder=Start-QueueHolder -QueueId $queueId -Mode Running -TableCount 2 -RunningTail "EXEC sys.sp_executesql N'UPDATE STATISTICS dbo.ClaimHolderProbe;';"
+        $deadline=(Get-Date).AddSeconds(15);$holderCommand=''
+        do {
+            $r=Invoke-Sql -Db $maintenanceName -Query "SELECT command=ISNULL((SELECT r.command FROM sys.dm_exec_requests AS r WHERE r.session_id=$($holder.SessionId)),N'');"
+            if(-not $r.ExitCode){$holderCommand=[string]$r.DataSet.Tables[0].Rows[0]['command']}
+            if($holderCommand -eq 'UPDATE STATISTICS'){break}
+            Start-Sleep -Milliseconds 200
+        } while((Get-Date) -lt $deadline)
+        if($holderCommand -ne 'UPDATE STATISTICS'){throw "SETUP_FAILURE: the holder is not inside a statistics update (command '$holderCommand')."}
+        $edit=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET LastStatCompletedAt=DATEADD(MINUTE,-60,SYSDATETIME()) WHERE QueueID=$queueId AND SessionID=$($holder.SessionId) AND TableEndTime IS NULL; SELECT changed=@@ROWCOUNT;"
+        if($edit.ExitCode -or [int]$edit.DataSet.Tables[$edit.DataSet.Tables.Count-1].Rows[0]['changed'] -ne 2){throw 'Could not age the heartbeat on both held tables.'}
+        $worker=Invoke-Worker $databaseName
+        $counts=Get-Counts $databaseName $mark
+        $updates=[int](($counts|Measure-Object -Property update_count -Sum).Sum)
+        $heldUpdates=[int]((@($counts|Where-Object{[string]$_.ObjectName -ne 'Orders'})|Measure-Object -Property update_count -Sum).Sum)
+        $after=Invoke-Sql -Db $maintenanceName -Query "SELECT still_held=COUNT(*) FROM dbo.QueueStatistic WHERE QueueID=$queueId AND SessionID=$($holder.SessionId) AND TableEndTime IS NULL AND TableStartTime IS NOT NULL;"
+        if($after.ExitCode){throw 'Could not read the held queue rows after the worker.'}
+        $stillHeld=[int]$after.DataSet.Tables[0].Rows[0]['still_held']
+        $actual=[ordered]@{status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;return_code=$worker.ReturnCode;stats_processed=$worker.Summary.StatsProcessed;stats_remaining=$worker.Summary.StatsRemaining;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;updates_on_held_tables=$heldUpdates;rows_still_held=$stillHeld;holder_session=$holder.SessionId;holder_command=$holderCommand;holder_setup_attempt=$holder.SetupAttempt;holder_exact_active_requests=$holder.ExactActiveRequests}
+        $ok=$updates -eq 5 -and $heldUpdates -eq 0 -and $stillHeld -eq 2 -and
+            [string]$worker.Summary.Status -eq 'SUCCESS' -and $worker.ReturnCode -eq 0 -and
+            [string]$worker.Summary.WarningsCodes -match '(^|\|)QUEUE_HELD_BY_PEERS($|\|)'
+        Add-Result 'Claim of a worker inside a statistics update survives the no-progress timeout' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
+    } catch {
+        Add-Result 'Claim of a worker inside a statistics update survives the no-progress timeout' 'FAIL' $_.Exception.Message.Replace($Password,'***')
+    } finally {
+        Stop-QueueHolder $holder
+        if($probeBlocker){try{$rollback=$probeBlocker.CreateCommand();$rollback.CommandText='IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;';$null=$rollback.ExecuteNonQuery();$rollback.Dispose()}catch{};$probeBlocker.Dispose()}
+    }
+
+    # A running request alone does not keep a claim.  The request is the caller's
+    # whole batch, which can go on to other work after the procedure has returned
+    # or failed, so a claim with no progress whose request is busy with anything
+    # other than a statistics update is still released by the timeout.
+    $holder=$null
+    try {
+        Reset-QueueClaims $queueId
+        Set-StatsStale $databaseName
+        $mark=Get-Mark
+        $holder=Start-QueueHolder -QueueId $queueId -Mode Running -TableCount 2
+        $edit=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET LastStatCompletedAt=DATEADD(MINUTE,-60,SYSDATETIME()) WHERE QueueID=$queueId AND SessionID=$($holder.SessionId) AND TableEndTime IS NULL; SELECT changed=@@ROWCOUNT;"
+        if($edit.ExitCode -or [int]$edit.DataSet.Tables[$edit.DataSet.Tables.Count-1].Rows[0]['changed'] -ne 2){throw 'Could not age the heartbeat on both held tables.'}
+        $worker=Invoke-Worker $databaseName
+        $counts=Get-Counts $databaseName $mark
+        $updates=[int](($counts|Measure-Object -Property update_count -Sum).Sum)
+        $updatedOnce=[int]@($counts|Where-Object{[int]$_.update_count -eq 1}).Count
+        $actual=[ordered]@{status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;return_code=$worker.ReturnCode;stats_processed=$worker.Summary.StatsProcessed;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;updated_once=$updatedOnce;holder_session=$holder.SessionId;holder_setup_attempt=$holder.SetupAttempt;holder_exact_active_requests=$holder.ExactActiveRequests}
+        $ok=$updates -eq 12 -and $updatedOnce -eq 12 -and [string]$worker.Summary.Status -eq 'SUCCESS' -and $worker.ReturnCode -eq 0
+        Add-Result 'Claim with no progress whose request is not updating statistics is released' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
+    } catch {
+        Add-Result 'Claim with no progress whose request is not updating statistics is released' 'FAIL' $_.Exception.Message.Replace($Password,'***')
+    } finally { Stop-QueueHolder $holder }
+
+    # The other side of the same rule: a session that is still connected but no
+    # longer running the request that made the claim has abandoned it, and the
+    # no-progress timeout must still hand its tables to the next worker.
+    $holder=$null
+    try {
+        Reset-QueueClaims $queueId
+        Set-StatsStale $databaseName
+        $mark=Get-Mark
+        $holder=Start-QueueHolder -QueueId $queueId -Mode Busy -TableCount 2
+        $edit=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET LastStatCompletedAt=DATEADD(MINUTE,-60,SYSDATETIME()) WHERE QueueID=$queueId AND SessionID=$($holder.SessionId) AND TableEndTime IS NULL; SELECT changed=@@ROWCOUNT;"
+        if($edit.ExitCode -or [int]$edit.DataSet.Tables[$edit.DataSet.Tables.Count-1].Rows[0]['changed'] -ne 2){throw 'Could not age the heartbeat on both abandoned tables.'}
+        $worker=Invoke-Worker $databaseName
+        $counts=Get-Counts $databaseName $mark
+        $updates=[int](($counts|Measure-Object -Property update_count -Sum).Sum)
+        $updatedOnce=[int]@($counts|Where-Object{[int]$_.update_count -eq 1}).Count
+        $after=Invoke-Sql -Db $maintenanceName -Query "SELECT unfinished=COUNT(*) FROM dbo.QueueStatistic WHERE QueueID=$queueId AND TableEndTime IS NULL;"
+        if($after.ExitCode){throw 'Could not read the queue rows after the worker.'}
+        $unfinished=[int]$after.DataSet.Tables[0].Rows[0]['unfinished']
+        $actual=[ordered]@{status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;return_code=$worker.ReturnCode;stats_processed=$worker.Summary.StatsProcessed;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;updated_once=$updatedOnce;unfinished_rows=$unfinished;holder_session=$holder.SessionId;holder_setup_attempt=$holder.SetupAttempt;holder_exact_active_requests=$holder.ExactActiveRequests}
+        $ok=$updates -eq 12 -and $updatedOnce -eq 12 -and $unfinished -eq 0 -and
+            [string]$worker.Summary.Status -eq 'SUCCESS' -and $worker.ReturnCode -eq 0
+        Add-Result 'Abandoned claim of a connected session is released after the timeout' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
+    } catch {
+        Add-Result 'Abandoned claim of a connected session is released after the timeout' 'FAIL' $_.Exception.Message.Replace($Password,'***')
     } finally { Stop-QueueHolder $holder }
 
     $holder=$null
@@ -757,6 +850,7 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
     $failedState=[ordered]@{status=$failedLookup.Summary.Status;status_message=$failedLookup.Summary.StatusMessage;stop_reason=$failedLookup.Summary.StopReason;return_code=$failedLookup.ReturnCode;processed=$failedLookup.Summary.StatsProcessed;succeeded=$failedLookup.Summary.StatsSucceeded;failed=$failedLookup.Summary.StatsFailed;remaining=$failedLookup.Summary.StatsRemaining;codes=$failedLookup.Summary.WarningsCodes;update_rows=[int](($failedCounts|Measure-Object -Property update_count -Sum).Sum);prior_rows_once=($priorCounts.Count -eq 9 -and @($priorCounts|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0);queue_rows=$failedQueue.DataSet.Tables[0].Rows.Count;fault_row_end=$failedRow['TableEndTime'];fault_row_updated=$failedRow['StatsUpdated'];fault_row_failed=$failedRow['StatsFailed'];fault_row_skipped=$failedRow['StatsSkipped'];stale_archive_stats=[int]$staleArchive.DataSet.Tables[0].Rows[0]['stale']}
     $lookupOk=[string]$failedLookup.Summary.Status -eq 'ERROR' -and $failedLookup.ReturnCode -ne 0 -and
         [string]$failedLookup.Summary.StopReason -eq 'QUEUE_LOOKUP_FAILED' -and [string]$failedLookup.Summary.WarningsCodes -match '(^|\|)QUEUE_LOOKUP_FAILED($|\|)' -and
+        [string]$failedLookup.Summary.StatusMessage -match '\[dbo\]\.\[OrderArchive\]' -and
         [int]$failedLookup.Summary.StatsProcessed -eq 9 -and [int]$failedLookup.Summary.StatsSucceeded -eq 9 -and
         [int]$failedLookup.Summary.StatsFailed -eq 0 -and [int]$failedLookup.Summary.StatsRemaining -eq 3 -and
         $failedState.update_rows -eq 9 -and $failedState.prior_rows_once -and $failedState.queue_rows -eq 3 -and
@@ -1425,6 +1519,6 @@ if($ResultsPath){
     $isAlive=$alive.ExitCode -eq 0;$build=if($isAlive){[string]$alive.DataSet.Tables[0].Rows[0]['ProductVersion']}else{'unavailable'}
     $checks=@($results|ForEach-Object{$c=[ordered]@{check=$_.Test;result=$_.Result;duration_ms=[long]$_.DurationMs};if($_.Result -ne 'PASS'){$c.reason=[string]$_.Detail};$c})
     Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
-    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 26 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 29 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
 }
 if(@($results|Where-Object Result -ne 'PASS').Count -gt 0){exit 1}
