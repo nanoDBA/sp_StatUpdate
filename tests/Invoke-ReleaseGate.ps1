@@ -75,6 +75,7 @@ $suiteScripts = [ordered]@{
     DiagTargetChecks = Join-Path $scriptDir 'diag/Test-DiagTargetChecks.ps1'
     LateParallelWorker = Join-Path $scriptDir 'Test-LateParallelWorker.ps1'
     SqlAgentParallelJobs = Join-Path $scriptDir 'Test-SqlAgentParallelJobs.ps1'
+    ConcurrentParallel = Join-Path $scriptDir 'Test-ConcurrentParallel.ps1'
 }
 $requiredCounts = @{
     QSCacheKey = 14
@@ -86,7 +87,7 @@ $requiredCounts = @{
     OutputParamCoverage = 36
     PresetStopByTime = 7
     LockTimeout = 4
-    MopUpPassE2E = 6
+    MopUpPassE2E = 5
     MopUpFailures = 14
     V3QAGaps = 16
     V3QAGaps2 = 13
@@ -103,6 +104,7 @@ $requiredCounts = @{
     DiagTargetChecks = 7
     LateParallelWorker = 26
     SqlAgentParallelJobs = 9
+    ConcurrentParallel = 5
 }
 
 $declaredSuiteNames = @($suiteScripts.Keys)
@@ -189,6 +191,8 @@ try {
         } elseif ($suiteName -eq 'LateParallelWorker') {
             $args += @('-Port', $Port, '-Password', $Password, '-Version', $Version)
         } elseif ($suiteName -eq 'SqlAgentParallelJobs') {
+            $args += @('-Port', $Port, '-Password', $Password, '-Version', $Version)
+        } elseif ($suiteName -eq 'ConcurrentParallel') {
             $args += @('-Port', $Port, '-Password', $Password, '-Version', $Version)
         } elseif ($suiteName -eq 'Compile') {
             $args += @('-PortOverride', $Port, '-Password', $Password, '-Versions', $Version)

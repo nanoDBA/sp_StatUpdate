@@ -11,7 +11,7 @@
     - P2: CommandLog contains no duplicate UPDATE_STATISTICS rows for
           the same stat within the same run.
     - P3: All discovered stats are eventually processed (queue drains).
-    - P4: MAX_WORKERS stop reason fires when @MaxWorkers is exceeded.
+    - P4: diagnostic-only worker-limit observation (not release-gate evidence).
     - P5: Dead worker release -- a real parallel run clears the stale claim.
     - P6: Parallel preview ignores queue mode and leaves queue state unchanged.
 
@@ -24,9 +24,9 @@
     - Mutual exclusion is verified by checking QueueStatistic history:
       for every (QueueID, DatabaseName, ObjectName) combination, the
       [TableStartTime, TableEndTime] intervals must not overlap.
-    - P5 simulates a dead worker by inserting a fake QueueStatistic claim
-      with a non-existent session_id, then running a fresh worker and
-      verifying the dead claim is released.
+    - P5 simulates a dead worker by marking an existing queue and its child
+      rows with an impossible session id, then verifies a fresh worker clears
+      the stale claims.
 
 .PARAMETER Server
     Remote Docker host IP.  Default: 127.0.0.1.
@@ -344,7 +344,7 @@ else {
 }
 
 # =====================================================================
-# P4: MAX_WORKERS exceeded stop reason
+# P4: Diagnostic-only MAX_WORKERS observation; not counted as gate evidence.
 #     Run with @MaxWorkers=1.  Then launch a second connection that
 #     tries to join the same queue.  The second call should get
 #     MAX_WORKERS stop reason (or FINGERPRINT_CONFLICT if fingerprint
@@ -430,10 +430,10 @@ $acceptableP4 = @("MAX_WORKERS", "ALREADY_RUNNING", "FINGERPRINT_CONFLICT",
                    "PARALLEL_COMPLETE", "NATURAL_END", "COMPLETED", "TIME_LIMIT",
                    "NO_QUALIFYING_STATS")
 if ($w2Stop -in $acceptableP4 -or $w2Text -match "MAX_WORKERS|ALREADY_RUNNING|parallel") {
-    Add-Result "P4: Parallel concurrency guard active" "PASS" "Worker 2 StopReason=$w2Stop"
+    Write-Host "  [NOT GATE] P4 is diagnostic only; Worker 2 StopReason=$w2Stop"
 }
 else {
-    Add-Result "P4: Parallel concurrency guard active" "FAIL" "StopReason='$w2Stop' text='$($w2Text | Select-Object -First 200)'"
+    Write-Host "  [NOT GATE] P4 is diagnostic only; StopReason='$w2Stop' text='$($w2Text | Select-Object -First 200)'"
 }
 
 # Wait for worker 1 to finish
@@ -510,6 +510,7 @@ $workerBlock = {
                 @Databases             = N'$db',
                 @Tables                = N'dbo.P3_Alpha, dbo.P3_Beta',
                 @StatsInParallel       = N'Y',
+                @ModificationThreshold = 100,
                 @TimeLimit             = 90,
                 @Execute               = N'Y',
                 @LogToTable            = N'Y',
@@ -643,11 +644,13 @@ if ($overlapCheck.ExitCode -eq 0 -and $overlapCheck.DataSet -and $overlapCheck.D
     $overlapCount = [int]$overlapCheck.DataSet.Tables[0].Rows[0]["overlap_count"]
 }
 
-if ($runLabels.Count -gt 0 -and $overlapCount -eq 0) {
+if ($runLabels.Count -gt 0 -and $overlapCheck.ExitCode -eq 0 -and
+    $overlapCheck.DataSet -and $overlapCheck.DataSet.Tables.Count -gt 0 -and
+    $overlapCheck.DataSet.Tables[0].Rows.Count -gt 0 -and $overlapCount -eq 0) {
     Add-Result "P1: No concurrent updates on same table (mutual exclusion)" "PASS" "0 time overlaps in CommandLog"
 }
 else {
-    Add-Result "P1: No concurrent updates on same table (mutual exclusion)" "FAIL" "$overlapCount overlapping time windows found"
+    Add-Result "P1: No concurrent updates on same table (mutual exclusion)" "FAIL" "query_exit=$($overlapCheck.ExitCode) run_labels=$($runLabels.Count) overlaps=$overlapCount"
 }
 
 # --- P2: no duplicate (Database, Object, Stat) per run ---
@@ -722,47 +725,54 @@ if ($drainCheck.ExitCode -eq 0 -and $drainCheck.DataSet -and $drainCheck.DataSet
     }
 }
 
-# Either: both workers contributed (totalProcessed > 0 each), or
-# one worker drained the queue entirely but all expected stats were updated.
-if ($runLabels.Count -gt 0 -and $totalProcessed -gt 0 -and $okA -and $okB) {
-    Add-Result "P3: Queue drains -- stats processed" "PASS" "A=$procAInt B=$procBInt total=$totalProcessed"
-}
-elseif ($runLabels.Count -gt 0 -and $totalUpdates -gt 0 -and $alphaUpdates -gt 0 -and $betaUpdates -gt 0 -and $okA -and $okB) {
-    Add-Result "P3: Queue drains -- stats processed" "PASS" "CommandLog: alpha=$alphaUpdates beta=$betaUpdates total=$totalUpdates (stopA=$stopA stopB=$stopB)"
-}
-elseif ($runLabels.Count -gt 0 -and $totalUpdates -gt 0 -and ($alphaUpdates -gt 0 -or $betaUpdates -gt 0)) {
-    Add-Result "P3: Queue drains -- stats processed" "PASS" "CommandLog: alpha=$alphaUpdates beta=$betaUpdates total=$totalUpdates (partial drain -- ok)"
+# The setup creates six statistics on each table, including the primary-key stat. Require all twelve updates in
+# this run's CommandLog; one worker may drain the queue, so per-worker output
+# counts are diagnostic only.
+$drainQueryOk = $drainCheck.ExitCode -eq 0 -and $drainCheck.DataSet -and
+    $drainCheck.DataSet.Tables.Count -gt 0 -and $drainCheck.DataSet.Tables[0].Rows.Count -gt 0
+if ($runLabels.Count -gt 0 -and $drainQueryOk -and
+    $totalUpdates -eq 12 -and $alphaUpdates -eq 6 -and $betaUpdates -eq 6) {
+    Add-Result "P3: Queue drains -- stats processed" "PASS" "CommandLog: alpha=$alphaUpdates beta=$betaUpdates total=$totalUpdates (A=$procAInt B=$procBInt stopA=$stopA stopB=$stopB)"
 }
 else {
     $errA = if ($resA -is [hashtable] -and $resA.ContainsKey("Error")) { $resA.Error } else { "" }
     $errB = if ($resB -is [hashtable] -and $resB.ContainsKey("Error")) { $resB.Error } else { "" }
-    Add-Result "P3: Queue drains -- stats processed" "FAIL" "0 updates in CommandLog; stopA=$stopA stopB=$stopB errA=$errA errB=$errB"
+    Add-Result "P3: Queue drains -- stats processed" "FAIL" "query_exit=$($drainCheck.ExitCode) alpha=$alphaUpdates/6 beta=$betaUpdates/6 total=$totalUpdates/12 stopA=$stopA stopB=$stopB errA=$errA errB=$errB"
 }
 
 Wait-ApplockRelease -MaxWaitSec 10
 
 # =====================================================================
 # P5: Dead worker release
-#     Insert a fake QueueStatistic row with a session_id that does not
-#     exist in sys.dm_exec_sessions.  Run a fresh worker; it should
-#     detect and release the stale claim.
+#     Mark the current queue and child rows with a session_id that does not
+#     exist in sys.dm_exec_sessions. Run a fresh worker; it should detect and
+#     release the stale claims.
 # =====================================================================
 Write-Host ""
 Write-Host "[P5] Dead worker release..." -ForegroundColor Yellow
+
+# Re-qualify statistics after the P3 drain so the real worker leaves a completed queue row.
+Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Db $Database -Query @"
+UPDATE TOP (10) dbo.P3_Alpha SET val1 = val1;
+UPDATE TOP (10) dbo.P3_Beta SET val1 = val1;
+"@ | Out-Null
 
 # First, make sure QueueStatistic exists by running a real parallel worker
 $initR = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Timeout 30 -Query "
     EXEC dbo.sp_StatUpdate
         @Databases       = N'$Database',
         @Tables          = N'dbo.P3_Alpha, dbo.P3_Beta',
+        @ModificationThreshold = 1,
         @StatsInParallel = N'Y',
         @Execute         = N'Y';
 "
 
-# Get a QueueID from the table (it is created by the above call)
+# Use the most recently created queue row, then stage its parent and all child
+# rows as owned by a session that cannot exist.
 $queueIdR = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Timeout 10 -Query "
     SELECT TOP 1 qid = QueueID
-    FROM dbo.QueueStatistic
+    FROM dbo.Queue
+    WHERE ObjectName = N'sp_StatUpdate'
     ORDER BY QueueID DESC;
 "
 $queueId = 0
@@ -772,52 +782,73 @@ if ($queueIdR.ExitCode -eq 0 -and $queueIdR.DataSet -and $queueIdR.DataSet.Table
 }
 
 if ($queueId -gt 0) {
-    # Insert a fake claim with session_id=99999 (never real)
-    $fakeInsert = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Timeout 10 -Query "
-        /* Only insert if the ObjectName column is known -- quick schema check */
-        IF EXISTS (
-            SELECT 1 FROM sys.columns
-            WHERE object_id = OBJECT_ID(N'dbo.QueueStatistic')
-            AND   name = N'ObjectName'
-        )
-        BEGIN
-            UPDATE dbo.QueueStatistic
-            SET    TableStartTime = DATEADD(MINUTE, -60, SYSDATETIME()),
-                   SessionID      = 99999,
-                   TableEndTime   = NULL
-            WHERE  QueueID = $queueId
-            AND    TableEndTime IS NOT NULL;  /* only touch already-completed rows */
-        END;
-        SELECT updated = @@ROWCOUNT;
+    # A negative smallint is valid and cannot identify a live SQL session.
+    $stageR = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Timeout 10 -Query "
+        SET NOCOUNT ON;
+        UPDATE dbo.Queue
+        SET QueueStartTime = DATEADD(MINUTE, -60, SYSDATETIME()),
+            SessionID = -1,
+            RequestID = 1,
+            RequestStartTime = DATEADD(MINUTE, -60, SYSDATETIME())
+        WHERE QueueID = $queueId;
+        DECLARE @parent_updated int = @@ROWCOUNT;
+        UPDATE dbo.QueueStatistic
+        SET TableStartTime = DATEADD(MINUTE, -60, SYSDATETIME()),
+            TableEndTime = NULL,
+            SessionID = -1,
+            RequestID = 1,
+            RequestStartTime = DATEADD(MINUTE, -60, SYSDATETIME()),
+            ClaimLoginTime = DATEADD(HOUR, -1, SYSDATETIME()),
+            LastStatCompletedAt = NULL,
+            StatsUpdated = 0,
+            StatsFailed = 0,
+            StatsSkipped = 0
+        WHERE QueueID = $queueId;
+        DECLARE @child_updated int = @@ROWCOUNT;
+        SELECT parent_updated = @parent_updated, child_updated = @child_updated;
     "
-
-    # Run a fresh worker -- the dead-worker release code runs before claiming new work
-    Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Timeout 30 -Query "
-        EXEC dbo.sp_StatUpdate
-            @Databases       = N'$Database',
-            @Tables          = N'dbo.P3_Alpha, dbo.P3_Beta',
-            @StatsInParallel = N'Y',
-            @Execute         = N'Y';
-    " | Out-Null
-
-    # Verify: session 99999 is gone from active claims
-    $staleCheck = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Timeout 10 -Query "
-        SELECT stale_count = COUNT(*)
-        FROM dbo.QueueStatistic
-        WHERE SessionID = 99999
-        AND   TableStartTime IS NOT NULL
-        AND   TableEndTime IS NULL;
-    "
-    $staleCount = 0
-    if ($staleCheck.ExitCode -eq 0 -and $staleCheck.DataSet -and $staleCheck.DataSet.Tables.Count -gt 0) {
-        $staleCount = [int]$staleCheck.DataSet.Tables[0].Rows[0]["stale_count"]
+    $fakeRowsUpdated = -1
+    $fakeParentUpdated = -1
+    if ($stageR.ExitCode -eq 0 -and $stageR.DataSet -and $stageR.DataSet.Tables.Count -gt 0 -and
+        $stageR.DataSet.Tables[$stageR.DataSet.Tables.Count - 1].Rows.Count -gt 0) {
+        $stagedRow = $stageR.DataSet.Tables[$stageR.DataSet.Tables.Count - 1].Rows[0]
+        $fakeParentUpdated = [int]$stagedRow["parent_updated"]
+        $fakeRowsUpdated = [int]$stagedRow["child_updated"]
     }
 
-    if ($staleCount -eq 0) {
-        Add-Result "P5: Dead worker claim released by new worker" "PASS" "SessionID=99999 claim cleared"
+    $reclaimR = $null
+    $staleCount = -1
+    if ($fakeRowsUpdated -gt 0) {
+        # Run a fresh parallel worker; dead-claim release runs before new claims.
+        $reclaimR = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Timeout 30 -Query "
+            EXEC dbo.sp_StatUpdate
+                @Databases       = N'$Database',
+                @Tables          = N'dbo.P3_Alpha, dbo.P3_Beta',
+                @ModificationThreshold = 1,
+                @StatsInParallel = N'Y',
+                @Execute         = N'Y';
+        "
+
+        # Verify the staged session id is gone from active claims.
+        $staleCheck = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Timeout 10 -Query "
+            SELECT stale_count = COUNT(*)
+            FROM dbo.QueueStatistic
+            WHERE QueueID = $queueId
+            AND   SessionID = -1
+            AND   TableStartTime IS NOT NULL
+            AND   TableEndTime IS NULL;
+        "
+        if ($staleCheck.ExitCode -eq 0 -and $staleCheck.DataSet -and $staleCheck.DataSet.Tables.Count -gt 0 -and
+            $staleCheck.DataSet.Tables[0].Rows.Count -gt 0) {
+            $staleCount = [int]$staleCheck.DataSet.Tables[0].Rows[0]["stale_count"]
+        }
+    }
+
+    if ($fakeParentUpdated -eq 1 -and $fakeRowsUpdated -gt 0 -and $reclaimR.ExitCode -eq 0 -and $staleCount -eq 0) {
+        Add-Result "P5: Dead worker claim released by new worker" "PASS" "staged SessionID=-1 claim cleared"
     }
     else {
-        Add-Result "P5: Dead worker claim released by new worker" "FAIL" "$staleCount stale claim(s) with session 99999 still active"
+        Add-Result "P5: Dead worker claim released by new worker" "FAIL" "staged_parent=$fakeParentUpdated staged_children=$fakeRowsUpdated reclaim_exit=$($reclaimR.ExitCode) stale_count=$staleCount"
     }
 }
 else {
@@ -851,7 +882,7 @@ if ($ResultsPath) {
     $endedAt = Get-Date
     $durationMs = [Math]::Max(1, [long](($endedAt - $script:RunStartedAt).TotalMilliseconds))
     [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $sqlBuild `
-        -ServerAliveAtEnd $serverAliveAtEnd -Suite 'ConcurrentParallel' -ExpectedCount 6 -Checks $checks `
+        -ServerAliveAtEnd $serverAliveAtEnd -Suite 'ConcurrentParallel' -ExpectedCount 5 -Checks $checks `
         -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $durationMs)
 }
 

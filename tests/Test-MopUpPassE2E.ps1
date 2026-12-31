@@ -9,10 +9,8 @@
     mop-up pass and asserting on CommandLog evidence.
 
     Tests:
-    - E01: Priority pass -> NATURAL_END -> mop-up fires -> COMPLETED
-           Asserts: StopReasonOut = COMPLETED or NATURAL_END,
-                    CommandLog has SP_STATUPDATE_END with StopReason covering mop-up,
-                    output contains "Mop-up" or "Mop-Up" phrase.
+    - E01: Mop-up-enabled run completes with a documented StopReason.
+           Positive MopUpFound evidence is asserted by EarlyEndRows K04.
     - E02: @MopUpPass=Y with 0 qualifying stats on priority pass -> NATURAL_END
            (priority pass finds nothing; mop-up also finds nothing because nothing
            has modification_counter > 0 after a full COMPLETED run)
@@ -236,44 +234,27 @@ foreach ($ver in $activeVersions) {
     Write-Host "  $label (:$port)" -ForegroundColor Cyan
 
     # ------------------------------------------------------------------
-    # PRE-TEST: Insert enough rows so stat qualifies for priority pass.
-    # Use a low explicit @ModificationThreshold (100) so the priority pass
-    # completes quickly and hands off to mop-up.
+    # PRE-TEST: Make ten in-place changes on each table, matching EarlyEndRows K04.
+    # These changes are below the priority-pass thresholds but visible to mop-up.
     # ------------------------------------------------------------------
-    Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db $db `
-        -Query "INSERT INTO dbo.Orders (CustomerName, Amount) SELECT TOP 5000 N'MopE2E', 1.00 FROM sys.all_columns;" | Out-Null
-    Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db $db `
-        -Query "INSERT INTO dbo.Products (ProductName, Price) SELECT TOP 5000 N'MopE2E', 2.00 FROM sys.all_columns;" | Out-Null
+    Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Query @"
+DELETE FROM dbo.CommandLog;
+USE $db;
+UPDATE TOP (10) dbo.Orders SET Amount = Amount;
+UPDATE TOP (10) dbo.Products SET Price = Price;
+"@ | Out-Null
 
     # ------------------------------------------------------------------
-    # E01: Priority pass completes -> mop-up fires -> COMPLETED
-    # @TimeLimit=300 gives plenty of time.  @MopUpMinRemainingSeconds=1
-    # ensures mop-up threshold is easy to clear.
+    # E01: Mop-up-enabled run completes with a documented StopReason.
     # ------------------------------------------------------------------
     Clear-Applock -Srv $Server -P $port -Pwd $Password
 
-    $r = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Timeout 600 -Query @"
-DECLARE @sro nvarchar(50);
-EXEC dbo.sp_StatUpdate
-    @Databases                = N'$db',
-    @Tables                   = N'dbo.Orders',
-    @MopUpPass                = N'Y',
-    @MopUpMinRemainingSeconds = 1,
-    @TimeLimit                = 300,
-    @LogToTable               = N'Y',
-    @ModificationThreshold    = 100,
-    @Execute                  = N'Y',
-    @StopReasonOut            = @sro OUTPUT;
-SELECT ISNULL(@sro, N'') AS StopReason;
-"@
-
+    $r = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Timeout 600 -Query `
+        "EXEC master.dbo.sp_StatUpdate @Databases = N'$db', @MopUpPass = N'Y', @TimeLimit = 300;"
     if ($r.ExitCode -ne 0) {
-        Add-Result "E01 [$label]: mop-up fires after priority pass" "FAIL" ($r.Output | Select-Object -First 1)
         Add-Result "E01 [$label]: StopReason non-empty (proc completed)"  "FAIL" "Exec error"
     } else {
-        $outText  = ($r.Output -join " ")
-        # Read StopReason from summary RS (Tables[0]) -- more reliable than the
-        # OUTPUT param SELECT (Tables[last]) on Execute=Y runs with accumulated data.
+        # Read StopReason from the END summary.
         $sroFromSummary = $null
         if ($r.DataSet -and $r.DataSet.Tables.Count -gt 0) {
             $t0 = $r.DataSet.Tables[0]
@@ -281,24 +262,7 @@ SELECT ISNULL(@sro, N'') AS StopReason;
                 $sroFromSummary = [string]$t0.Rows[0]["StopReason"]
             }
         }
-        $lastTbl = if ($r.DataSet -and $r.DataSet.Tables.Count -gt 0) { $r.DataSet.Tables[$r.DataSet.Tables.Count - 1] } else { $null }
-        $sroOut  = if ($lastTbl -and $lastTbl.Rows.Count -gt 0 -and $lastTbl.Columns.Contains("StopReason")) {
-            [string]$lastTbl.Rows[0]["StopReason"]
-        } else { "" }
-        $sro = if ($sroFromSummary -and $sroFromSummary -ne "") { $sroFromSummary } else { $sroOut }
-
-        # Assert mop-up language in RAISERROR output
-        if ($outText -match "Mop-[Uu]p") {
-            Add-Result "E01 [$label]: mop-up fires after priority pass" "PASS" "Mop-up phrase in output"
-        } else {
-            # Mop-up may not fire if priority pass consumed all candidates and nothing
-            # remains with modification_counter > 0.  Accept COMPLETED as valid.
-            if ($sro -match "COMPLETED|NATURAL_END") {
-                Add-Result "E01 [$label]: mop-up fires after priority pass" "PASS" "StopReason=$sro (priority pass completed; no leftover mods for mop-up)"
-            } else {
-                Add-Result "E01 [$label]: mop-up fires after priority pass" "FAIL" "No mop-up phrase in output and StopReason=$sro"
-            }
-        }
+        $sro = if ($sroFromSummary) { $sroFromSummary } else { "" }
 
         if ($sro -match "COMPLETED|NATURAL_END|NO_QUALIFYING") {
             Add-Result "E01 [$label]: StopReason non-empty (proc completed)" "PASS" "StopReason=$sro"
@@ -412,29 +376,29 @@ SELECT ISNULL(@sro, N'') AS StopReason;
 # E05: CROSS-VERSION SUMMARY (derived from E01 results above)
 # =====================================================================
 Write-Host "  Cross-version summary (E01 across all versions)" -ForegroundColor Cyan
-$e01Fails = @($allResults | Where-Object { $_.Test -match "^E01" -and $_.Result -eq "FAIL" })
+$e01Fails = @($allResults | Where-Object { $_.Test -match "^E01 .*StopReason non-empty" -and $_.Result -eq "FAIL" })
 if ($activeVersions.Count -lt 3) {
     $null = $allResults.Add([PSCustomObject]@{
-        Test   = "E05: Cross-version E01 mop-up fires (2019+2022+2025)"
+        Test   = "E05: Cross-version E01 completes (2019+2022+2025)"
         Result = "NOT_APPLICABLE"
         Detail = "The release gate runs one supported version per invocation; cross-version proof is collected across its three version runs."
     })
     Write-Host "  [NOT_APPLICABLE] E05 is covered by the release gate's separate supported-version runs" -ForegroundColor DarkGray
 } elseif ($e01Fails.Count -eq 0) {
     $null = $allResults.Add([PSCustomObject]@{
-        Test   = "E05: Cross-version E01 mop-up fires (2019+2022+2025)"
+        Test   = "E05: Cross-version E01 completes (2019+2022+2025)"
         Result = "PASS"
-        Detail = "E01 passed on all active versions"
+        Detail = "E01 completion check passed on all active versions"
     })
-    Write-Host "  [PASS] E05: Cross-version E01 mop-up fires (2019+2022+2025) (E01 passed on all active versions)" -ForegroundColor Green
+    Write-Host "  [PASS] E05: Cross-version E01 completes (2019+2022+2025) (E01 completion check passed on all active versions)" -ForegroundColor Green
 } else {
     $failedVersions = ($e01Fails | ForEach-Object { $_.Test }) -join "; "
     $null = $allResults.Add([PSCustomObject]@{
-        Test   = "E05: Cross-version E01 mop-up fires (2019+2022+2025)"
+        Test   = "E05: Cross-version E01 completes (2019+2022+2025)"
         Result = "FAIL"
         Detail = $failedVersions
     })
-    Write-Host "  [FAIL] E05: Cross-version E01 mop-up fires -- $failedVersions" -ForegroundColor Red
+    Write-Host "  [FAIL] E05: Cross-version E01 completes -- $failedVersions" -ForegroundColor Red
 }
 Write-Host ""
 
@@ -446,7 +410,7 @@ if ($ResultsPath) {
     $commit = (& git -C $RepoRoot rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-fA-F]{40}$') { throw 'Could not resolve the tested source commit.' }
     Write-StructuredLegacyResults -Path $ResultsPath -Commit $commit -SqlVersion $ver -SqlBuild $sqlStatus.Build `
-        -ServerAliveAtEnd $sqlStatus.Alive -Suite 'MopUpPassE2E' -ExpectedCount 6 `
+        -ServerAliveAtEnd $sqlStatus.Alive -Suite 'MopUpPassE2E' -ExpectedCount 5 `
         -Results $gateResults -StartedAt $startedAt -EndedAt (Get-Date)
 }
 

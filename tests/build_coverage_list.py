@@ -271,10 +271,10 @@ def main() -> None:
 
     # E05 summarizes E01 across three separate single-version invocations; each
     # individual E05 result is intentionally NOT_APPLICABLE.
-    cross_version_mopup = "E05: Cross-version E01 mop-up fires (2019+2022+2025)"
+    cross_version_mopup = "E05: Cross-version E01 completes (2019+2022+2025)"
     rows.append(row(f"check:MopUpPassE2E/{cross_version_mopup}", "proving_check", "behaviour",
                     [("MopUpPassE2E", cross_version_mopup)],
-                    "Derived cross-version summary; E01 behavior is proven in each supported SQL Server run."))
+                    "Derived cross-version summary for E01 completion; positive mop-up discovery is proven by EarlyEndRows K04."))
     derived_suite_checks = (
         ("ParamSweep", "OutputParamCoverage",
          "ParamSweep verifies every current OUTPUT parameter is reported by its structured result."),

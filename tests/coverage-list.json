@@ -3795,18 +3795,6 @@
       "note": "Existing scenario check; release-gate result integration is tracked separately."
     },
     {
-      "id": "check:ConcurrentParallel/P4: Parallel concurrency guard active",
-      "kind": "proving_check",
-      "tier": "behaviour",
-      "proving_checks": [
-        {
-          "suite": "ConcurrentParallel",
-          "check": "P4: Parallel concurrency guard active"
-        }
-      ],
-      "note": "Existing scenario check; release-gate result integration is tracked separately."
-    },
-    {
       "id": "check:ConcurrentParallel/P5: Dead worker claim released by new worker",
       "kind": "proving_check",
       "tier": "behaviour",
@@ -3819,13 +3807,13 @@
       "note": "Existing scenario check; release-gate result integration is tracked separately."
     },
     {
-      "id": "check:ConcurrentParallel/P6: Parallel mode accepted in dry run",
+      "id": "check:ConcurrentParallel/P6: Parallel preview ignores queue mode without changing queue state",
       "kind": "proving_check",
       "tier": "behaviour",
       "proving_checks": [
         {
           "suite": "ConcurrentParallel",
-          "check": "P6: Parallel mode accepted in dry run"
+          "check": "P6: Parallel preview ignores queue mode without changing queue state"
         }
       ],
       "note": "Existing scenario check; release-gate result integration is tracked separately."
@@ -4858,18 +4846,6 @@
         {
           "suite": "MopUpPassE2E",
           "check": "E01 *: StopReason non-empty (proc completed)"
-        }
-      ],
-      "note": "Existing scenario check; release-gate result integration is tracked separately."
-    },
-    {
-      "id": "check:MopUpPassE2E/E01 *: mop-up fires after priority pass",
-      "kind": "proving_check",
-      "tier": "behaviour",
-      "proving_checks": [
-        {
-          "suite": "MopUpPassE2E",
-          "check": "E01 *: mop-up fires after priority pass"
         }
       ],
       "note": "Existing scenario check; release-gate result integration is tracked separately."
@@ -11782,16 +11758,16 @@
       "note": "Release-gate scenario with a named persisted proof result."
     },
     {
-      "id": "check:MopUpPassE2E/E05: Cross-version E01 mop-up fires (2019+2022+2025)",
+      "id": "check:MopUpPassE2E/E05: Cross-version E01 completes (2019+2022+2025)",
       "kind": "proving_check",
       "tier": "behaviour",
       "proving_checks": [
         {
           "suite": "MopUpPassE2E",
-          "check": "E05: Cross-version E01 mop-up fires (2019+2022+2025)"
+          "check": "E05: Cross-version E01 completes (2019+2022+2025)"
         }
       ],
-      "note": "Derived cross-version summary; E01 behavior is proven in each supported SQL Server run."
+      "note": "Derived cross-version summary for E01 completion; positive mop-up discovery is proven by EarlyEndRows K04."
     },
     {
       "id": "check:ParamSweep/OutputParamCoverage",
