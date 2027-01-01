@@ -82,6 +82,21 @@ class PortableGateTests(unittest.TestCase):
         missing_versions = {item.detail for item in gate.refusals if item.code == "missing_version"}
         self.assertIn("no results for SQL 2022", missing_versions)
 
+    def test_health_stop_after_a_real_failure_preserves_fail_and_skipped_suites(self):
+        record = valid_record()
+        record["server_alive_at_end"] = False
+        record["suites"][0]["checks"][0].update(result="FAIL", reason="real suite failure")
+        record["suites"][1]["checks"][0].update(
+            result="SKIPPED",
+            reason="not run: server health probe failed after an earlier suite failure",
+            issue="health-probe-failed",
+        )
+        self.assertEqual([], validate_run(record, require_ssms=False))
+        decision = evaluate_version(COMMIT, "2022", record)
+        self.assertFalse(decision.would_tag)
+        codes = {item.code for item in decision.refusals}
+        self.assertIn("fail", codes)
+        self.assertIn("server_down_at_end", codes)
     def test_single_version_rejects_failed_check_and_wrong_identity(self):
         record = valid_record()
         record["suites"][0]["checks"][0].update(result="FAIL", reason="expected failure")
