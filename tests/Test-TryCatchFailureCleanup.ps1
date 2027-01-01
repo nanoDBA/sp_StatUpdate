@@ -168,11 +168,15 @@ DECLARE @caught nvarchar(2048)=N'', @before bigint=ISNULL((SELECT MAX(ID) FROM d
 BEGIN TRY EXEC dbo.sp_StatUpdate @Databases=N'$db', @ModificationThreshold=1, @StatsInParallel=N'Y', @Execute=N'Y', @LogToTable=N'Y'; END TRY
 BEGIN CATCH SET @caught=ERROR_MESSAGE(); END CATCH;
 SELECT TOP(1) @label=ExtendedInfo.value(N'(/Parameters/RunLabel)[1]',N'nvarchar(100)') FROM dbo.CommandLog WHERE ID>@before AND CommandType=N'SP_STATUPDATE_START' ORDER BY ID DESC;
-SELECT Caught=@caught, OpenClaims=(SELECT COUNT_BIG(*) FROM dbo.QueueStatistic WHERE DatabaseName=N'$db' AND ObjectName=N'FailTarget' AND SessionID IS NOT NULL AND TableEndTime IS NULL);
+SELECT Caught=@caught,
+       QueueRows=(SELECT COUNT_BIG(*) FROM dbo.QueueStatistic WHERE DatabaseName=N'$db' AND ObjectName=N'FailTarget'),
+       FinishedFailureClaims=(SELECT COUNT_BIG(*) FROM dbo.QueueStatistic WHERE DatabaseName=N'$db' AND ObjectName=N'FailTarget' AND TableStartTime IS NOT NULL AND TableEndTime IS NOT NULL AND StatsFailed=1),
+       OpenClaims=(SELECT COUNT_BIG(*) FROM dbo.QueueStatistic WHERE DatabaseName=N'$db' AND ObjectName=N'FailTarget' AND SessionID IS NOT NULL AND TableEndTime IS NULL);
 "@ -Timeout 300
     $pl = Get-LastRow $parallel
-    $plOk = $pl -and [long]$pl.OpenClaims -eq 0 -and [string]$pl.Caught -like '*failed statistic*'
-    Record 'TCC08-PARALLEL_FAILURE_RELEASES_CLAIM' $plOk "open_claims=$(if($pl){$pl.OpenClaims}else{'?'}) caught=$(if($pl){$pl.Caught}else{'?'})"
+    $plOk = $pl -and [long]$pl.QueueRows -eq 1 -and [long]$pl.FinishedFailureClaims -eq 1 -and
+        [long]$pl.OpenClaims -eq 0 -and [string]$pl.Caught -like '*failed statistic*'
+    Record 'TCC08-PARALLEL_FAILURE_RELEASES_CLAIM' $plOk "queue_rows=$(if($pl){$pl.QueueRows}else{'?'}) finished_failed_claims=$(if($pl){$pl.FinishedFailureClaims}else{'?'}) open_claims=$(if($pl){$pl.OpenClaims}else{'?'}) caught=$(if($pl){$pl.Caught}else{'?'})"
 
     $plain = Invoke-Sql -Query "EXEC dbo.sp_StatUpdate @Databases=N'$db', @ModificationThreshold=1, @Execute=N'Y', @LogToTable=N'Y';" -Timeout 180
     $plainState = Invoke-Sql -Query @"
