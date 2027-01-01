@@ -36,11 +36,15 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    3.12.11.2026.12.31 (Major.Minor.Patch.YYYY.MM.DD)
+Version:    3.12.12.2027.01.01 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
 
-History:    3.12.11.2026.12.31 - Before this release, the 15-minute no-progress
+History:    3.12.12.2027.01.01 - Statistic failures now finish run logging and
+                            cleanup before raising the final error. OUTPUT
+                            parameters remain unavailable when the caller
+                            catches that error.
+            3.12.11.2026.12.31 - Before this release, the 15-minute no-progress
                             timeout could release a table claim during its
                             statistics update, allowing a second update and
                             causing the first worker to report
@@ -1181,8 +1185,8 @@ BEGIN
     SET CONCAT_NULL_YIELDS_NULL ON;
 
     DECLARE
-        @procedure_version varchar(20) = '3.12.11.2026.12.31',
-        @procedure_version_date datetime = '20261231',
+        @procedure_version varchar(20) = '3.12.12.2027.01.01',
+        @procedure_version_date datetime = '20270101',
         @procedure_name sysname = OBJECT_NAME(@@PROCID),
         @procedure_schema sysname = OBJECT_SCHEMA_NAME(@@PROCID);
 
@@ -1905,6 +1909,8 @@ BEGIN
             + N'_' + CONVERT(nvarchar(20), @start_time, 112)
             + N'_' + REPLACE(CONVERT(nvarchar(20), @start_time, 108), N':', N''), /* #429 */
         @stop_reason nvarchar(50) = NULL,
+        @first_failure_error_number int = NULL,
+        @first_failure_error_message nvarchar(3000) = NULL,
         @commandlog_exists bit = CASE WHEN OBJECT_ID(N'dbo.CommandLog', N'U') IS NOT NULL THEN 1 ELSE 0 END,
         @commandlog_3part nvarchar(300) = QUOTENAME(DB_NAME()) + N'.dbo.CommandLog', /* v2.26: 3-part name for mop-up dynamic SQL after USE <userdb> */
         @mop_up_done bit = 0, /* v2.24: prevents mop-up re-entry after GOTO */
@@ -8135,7 +8141,6 @@ OPTION (RECOMPILE);';
             DECLARE
                 @queue_error_message nvarchar(4000) = ERROR_MESSAGE();
 
-            RAISERROR(N'ERROR: Queue initialization failed: %s', 16, 1, @queue_error_message) WITH NOWAIT;
             /* gh-451: populate OUTPUT params + summary result set on early return */
             SET @StopReasonOut = N'QUEUE_INIT_ERROR';
             SET @StatsFoundOut = 0;
@@ -8206,6 +8211,7 @@ OPTION (RECOMPILE);';
             IF @original_context_info IS NULL SET CONTEXT_INFO 0x; ELSE SET CONTEXT_INFO @original_context_info;
             IF @StatsInParallel = N'N'
                 DELETE FROM dbo.StatUpdateLock WHERE Resource = N'sp_StatUpdate' AND SessionID = @@SPID;
+            RAISERROR(N'ERROR: Queue initialization failed: %s', 16, 1, @queue_error_message) WITH NOWAIT;
             RETURN -1;
         END CATCH;
 
@@ -8221,8 +8227,6 @@ OPTION (RECOMPILE);';
         FingerprintConflictExit:
         IF @fingerprint_conflict = 1
         BEGIN
-            RAISERROR(N'Conflicting sp_StatUpdate parameters detected. Worker cannot join existing queue initialized with different threshold parameters. (Stored fingerprint: %d, This worker: %d)', 16, 1,
-                @stored_fingerprint, @parameter_fingerprint);
             SET @StopReasonOut = N'FINGERPRINT_CONFLICT';
             SET @StatsFoundOut = 0;
             SET @StatsProcessedOut = 0;
@@ -8288,6 +8292,8 @@ OPTION (RECOMPILE);';
                 Version = @procedure_version;
             /* tracking issue: restore caller CONTEXT_INFO on early return */
             IF @original_context_info IS NULL SET CONTEXT_INFO 0x; ELSE SET CONTEXT_INFO @original_context_info;
+            RAISERROR(N'Conflicting sp_StatUpdate parameters detected. Worker cannot join existing queue initialized with different threshold parameters. (Stored fingerprint: %d, This worker: %d)', 16, 1,
+                @stored_fingerprint, @parameter_fingerprint) WITH NOWAIT;
             RETURN 50001;
         END;
 
@@ -10833,10 +10839,16 @@ OPTION (RECOMPILE);';
                         @stats_failed += 1,
                         @consecutive_failures += 1,
                         @claimed_table_stats_failed += CASE WHEN @StatsInParallel = N'Y' THEN 1 ELSE 0 END;
+                    IF @first_failure_error_number IS NULL
+                    BEGIN
+                        SELECT
+                            @first_failure_error_number = @current_error_number,
+                            @first_failure_error_message = LEFT(@current_error_message, 3000);
+                    END;
                     /* #ibyc: track peak so CONSECUTIVE_FAILURES_ELEVATED can fire post-loop */
                     IF @consecutive_failures > @max_consecutive_failures_seen
                         SET @max_consecutive_failures_seen = @consecutive_failures;
-                    RAISERROR(N'  X Error %d: %s', 16, 1, @current_error_number, @current_error_message) WITH NOWAIT;
+                    RAISERROR(N'  X Error %d: %s', 10, 1, @current_error_number, @current_error_message) WITH NOWAIT;
 
                     /*
                     gh-515: Build ExtendedInfo XML for failed stats so the row carries RunLabel and
@@ -10967,7 +10979,7 @@ OPTION (RECOMPILE);';
                     END;
                     IF @AbortOnIntegrityError = 1
                     BEGIN
-                        RAISERROR(N'CRITICAL: I/O corruption detected (error %d). Aborting stats maintenance.', 16, 1, @current_error_number) WITH NOWAIT;
+                        RAISERROR(N'CRITICAL: I/O corruption detected (error %d). Aborting stats maintenance.', 10, 1, @current_error_number) WITH NOWAIT;
                         SELECT @stop_reason = N'IO_CORRUPTION';
                         BREAK;
                     END;
@@ -10984,7 +10996,7 @@ OPTION (RECOMPILE);';
                 IF @FailFast = 1
                 BEGIN
                     RAISERROR(N'', 10, 1) WITH NOWAIT;
-                    RAISERROR(N'FailFast enabled. Aborting due to error.', 16, 1) WITH NOWAIT;
+                    RAISERROR(N'FailFast enabled. Aborting due to error.', 10, 1) WITH NOWAIT;
                     SELECT @stop_reason = N'FAIL_FAST';
                     BREAK;
                 END;
@@ -10996,7 +11008,7 @@ OPTION (RECOMPILE);';
                 IF @i_max_consecutive_failures IS NOT NULL AND @consecutive_failures >= @i_max_consecutive_failures
                 BEGIN
                     RAISERROR(N'', 10, 1) WITH NOWAIT;
-                    RAISERROR(N'Aborting: %d consecutive failures reached. Last error %d: %s', 16, 1, @consecutive_failures, @current_error_number, @current_error_message) WITH NOWAIT;
+                    RAISERROR(N'Aborting: %d consecutive failures reached. Last error %d: %s', 10, 1, @consecutive_failures, @current_error_number, @current_error_message) WITH NOWAIT;
                     SELECT @stop_reason = N'CONSECUTIVE_FAILURES';
                     BREAK;
                 END;
@@ -13381,6 +13393,16 @@ OPTION (RECOMPILE);';
             SET CONTEXT_INFO 0x;
         ELSE
             SET CONTEXT_INFO @original_context_info;
+    END;
+
+    IF @stats_failed > 0
+    BEGIN
+        DECLARE @final_failure_message nvarchar(2047) =
+            N'sp_StatUpdate completed with ' + CONVERT(nvarchar(10), @stats_failed)
+            + N' failed statistic(s). StopReason=' + ISNULL(@stop_reason, N'unknown')
+            + N'; first error ' + ISNULL(CONVERT(nvarchar(10), @first_failure_error_number), N'unknown')
+            + N': ' + LEFT(ISNULL(@first_failure_error_message, N'unknown'), 1800);
+        RAISERROR(@final_failure_message, 16, 1) WITH NOWAIT;
     END;
 
     RETURN @return_code;
