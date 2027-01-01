@@ -960,7 +960,7 @@ BEGIN
     */
     DECLARE
         @procedure_version varchar(20) = '2027.01.01.1',   /* orchestrator bumps this */
-        @procedure_version_date datetime = '20261231';     /* orchestrator bumps this */
+        @procedure_version_date datetime = '20270101';     /* orchestrator bumps this */
 
     SET @Version = @procedure_version;
     SET @VersionDate = @procedure_version_date;
