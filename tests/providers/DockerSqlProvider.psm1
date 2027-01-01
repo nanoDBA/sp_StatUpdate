@@ -92,6 +92,7 @@ function Start-SpStatUpdateSqlTestEnvironment {
         Port = $port
         Password = $Password
         Image = $image
+        MaxServerMemoryMb = 2048
     }
 
     try {

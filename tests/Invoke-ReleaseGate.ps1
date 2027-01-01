@@ -185,28 +185,38 @@ SELECT
     ) THEN 1 ELSE 0 END),
     MaxServerMemoryMb = CONVERT(int, (
         SELECT value_in_use FROM sys.configurations WHERE name = N'max server memory (MB)'
-    )),
-    MasterOnline = CONVERT(bit, CASE WHEN EXISTS (
-        SELECT 1 FROM sys.databases WHERE database_id = 1 AND state_desc = N'ONLINE'
-    ) THEN 1 ELSE 0 END);
+    ));
+SELECT expected.name
+FROM (VALUES (N'master'),(N'model'),(N'msdb'),(N'tempdb')) AS expected(name)
+LEFT JOIN sys.databases AS actual ON actual.name = expected.name
+WHERE actual.state_desc IS NULL OR actual.state_desc <> N'ONLINE';
 '@
                 $probeReader = $probeCommand.ExecuteReader()
                 try {
                     if (-not $probeReader.Read()) { throw 'Trivial query returned no row.' }
                     $querySucceeded = [bool]$probeReader['QuerySucceeded']
                     if (-not $probeReader.NextResult() -or -not $probeReader.Read()) { throw 'Health detail query returned no row.' }
+                    $agentRunning = [bool]$probeReader['AgentRunning']
+                    $maxServerMemoryMb = [int]$probeReader['MaxServerMemoryMb']
+                    if (-not $probeReader.NextResult()) { throw 'Database readiness query returned no result set.' }
+                    $databasesNotOnline = [System.Collections.Generic.List[string]]::new()
+                    while ($probeReader.Read()) { $databasesNotOnline.Add([string]$probeReader['name']) }
                     return [pscustomobject]@{
                         QuerySucceeded = $querySucceeded
                         QueryDurationMs = $probeClock.ElapsedMilliseconds
-                        AgentRunning = [bool]$probeReader['AgentRunning']
-                        MaxServerMemoryMb = [int]$probeReader['MaxServerMemoryMb']
-                        MasterOnline = [bool]$probeReader['MasterOnline']
+                        AgentRunning = $agentRunning
+                        MaxServerMemoryMb = $maxServerMemoryMb
+                        DatabasesNotOnline = $databasesNotOnline.ToArray()
                     }
                 } finally { $probeReader.Dispose() }
             } finally { $probeCommand.Dispose() }
         } finally { $probeConnection.Dispose() }
     }.GetNewClosure()
-    $readiness = Wait-ReleaseGateReadiness -Probe $probe -TimeoutSeconds 60 -PollSeconds 2 -QueryTimeoutSeconds 5
+    $expectedMemoryLimit = $null
+    if ($environment.PSObject.Properties['MaxServerMemoryMb']) {
+        $expectedMemoryLimit = [Nullable[int]]$environment.MaxServerMemoryMb
+    }
+    $readiness = Wait-ReleaseGateReadiness -Probe $probe -ExpectedMaxServerMemoryMb $expectedMemoryLimit -TimeoutSeconds 60 -PollSeconds 2 -QueryTimeoutSeconds 5
     if (-not $readiness.Passed) {
         $stopPath = Join-Path $resultDirectory 'infrastructure-stop.json'
         [ordered]@{ kind = 'readiness'; reason = $readiness.Reason; before_any_suite = $true; at = [DateTimeOffset]::Now.ToString('o') } |
@@ -303,7 +313,7 @@ SELECT
                 for ($pendingIndex = $currentIndex + 1; $pendingIndex -lt $shuffledOrder.Count; $pendingIndex++) {
                     $pendingSuite = [string]$shuffledOrder[$pendingIndex]
                     $pendingPath = Join-Path $resultDirectory "1-$pendingSuite.json"
-                    $pendingRecord = New-ReleaseGateHealthSkippedSuite -SuiteName $pendingSuite -Commit $commit -Version $Version -SqlBuild $suiteRecord.sql_build -At $stopAt
+                    Write-ReleaseGateHealthSkippedSuite -Path $pendingPath -SuiteName $pendingSuite -Commit $commit -Version $Version -SqlBuild $suiteRecord.sql_build -At $stopAt | Out-Null
                     $resultFiles.Add($pendingPath)
                 }
                 break
