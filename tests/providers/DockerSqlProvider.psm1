@@ -72,7 +72,6 @@ function Start-SpStatUpdateSqlTestEnvironment {
         '--cpus', '2',
         '--env', 'ACCEPT_EULA=Y',
         '--env', 'MSSQL_AGENT_ENABLED=true',
-        '--env', 'MSSQL_MEMORY_LIMIT_MB=2560',
         '--env', "MSSQL_SA_PASSWORD=$Password",
         '--publish', ("127.0.0.1:{0}:1433" -f $port),
         $image
