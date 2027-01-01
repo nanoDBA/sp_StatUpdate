@@ -7,7 +7,8 @@ param(
     [Parameter(Mandatory)][string]$Server,
     [ValidateSet('2019','2022','2025')][string]$Version = '2022',
     [string]$Password = $(if ($env:SPSTATUPDATE_TEST_SQL_PASSWORD) { $env:SPSTATUPDATE_TEST_SQL_PASSWORD } else { '' }),
-    [string]$ResultsPath = ''
+    [string]$ResultsPath = '',
+    [bool]$FireInfoMessageEventOnUserErrors = $true
 )
 
 $ErrorActionPreference = 'Continue'
@@ -16,7 +17,7 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Split-Path -Parent $scriptDir
 $port = @{ '2019' = 1434; '2022' = 1432; '2025' = 1431 }[$Version]
 if (-not $Password) { throw 'Release-gate SQL credentials are unavailable.' }
-Import-Module (Join-Path $scriptDir 'StructuredLegacyResults.psm1') -Force
+Import-Module (Join-Path $scriptDir 'ReleaseResults.psm1') -Force
 
 function Invoke-Sql {
     param([string]$Query, [string]$Database = 'master', [int]$Timeout = 300)
@@ -25,7 +26,7 @@ function Invoke-Sql {
     try {
         $connection = [System.Data.SqlClient.SqlConnection]::new($connectionString)
         $connection.add_InfoMessage({ param($sender, $eventArgs) $null = $messages.Add($eventArgs.Message) })
-        $connection.FireInfoMessageEventOnUserErrors = $true
+        $connection.FireInfoMessageEventOnUserErrors = $FireInfoMessageEventOnUserErrors
         $connection.Open()
         $command = $connection.CreateCommand()
         $command.CommandText = $Query
@@ -177,9 +178,10 @@ SELECT Caught=@caught,
     $pl = Get-LastRow $parallel
     $plOk = $pl -and [long]$pl.QueueRows -eq 1 -and [long]$pl.FinishedFailureClaims -eq 1 -and
         [long]$pl.OpenClaims -eq 0 -and [string]$pl.Caught -like '*failed statistic*'
-    Record 'TCC08-PARALLEL_FAILURE_RELEASES_CLAIM' $plOk "queue_rows=$(if($pl){$pl.QueueRows}else{'?'}) finished_failed_claims=$(if($pl){$pl.FinishedFailureClaims}else{'?'}) open_claims=$(if($pl){$pl.OpenClaims}else{'?'}) caught=$(if($pl){$pl.Caught}else{'?'})"
+    $parallelOutput = ($parallel.Output | ForEach-Object { [string]$_ }) -join ' '
+    Record 'TCC08-PARALLEL_FAILURE_RELEASES_CLAIM' $plOk "exit=$($parallel.ExitCode) queue_rows=$(if($pl){$pl.QueueRows}else{'?'}) finished_failed_claims=$(if($pl){$pl.FinishedFailureClaims}else{'?'}) open_claims=$(if($pl){$pl.OpenClaims}else{'?'}) caught=$(if($pl){$pl.Caught}else{'?'}) output=$parallelOutput"
 
-    $plain = Invoke-Sql -Query "EXEC dbo.sp_StatUpdate @Databases=N'$db', @ModificationThreshold=1, @Execute=N'Y', @LogToTable=N'Y';" -Timeout 180
+    $plain = Invoke-Sql -Query "EXEC dbo.sp_StatUpdate @Databases=N'$db', @ModificationThreshold=1, @Execute=N'Y', @LogToTable=N'Y';" -Timeout 180 -FireInfoMessageEventOnUserErrors $false
     $plainState = Invoke-Sql -Query @"
 SELECT TOP(1) EndCount=(SELECT COUNT_BIG(*) FROM dbo.CommandLog AS e WHERE e.CommandType=N'SP_STATUPDATE_END' AND e.ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=s.ExtendedInfo.value(N'(/Parameters/RunLabel)[1]',N'nvarchar(100)'))
 FROM dbo.CommandLog AS s WHERE s.CommandType=N'SP_STATUPDATE_START' ORDER BY s.ID DESC;
