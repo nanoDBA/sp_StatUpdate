@@ -105,10 +105,11 @@ SELECT
     EndCount=(SELECT COUNT_BIG(*) FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_END' AND ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=@runLabel),
     EndFailed=(SELECT TOP(1) ExtendedInfo.value(N'(/Summary/StatsFailed)[1]',N'int') FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_END' AND ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=@runLabel),
     EndReason=(SELECT TOP(1) ExtendedInfo.value(N'(/Summary/StopReason)[1]',N'nvarchar(50)') FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_END' AND ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=@runLabel),
-    FailId=(SELECT TOP(1) ID FROM dbo.CommandLog WHERE CommandType=N'UPDATE_STATISTICS' AND StatisticsName=N'StatFailBadValue' AND ExtendedInfo.value(N'(/ExtendedInfo/RunLabel)[1]',N'nvarchar(100)')=@runLabel ORDER BY ID),
-    FailEnded=(SELECT TOP(1) CASE WHEN EndTime IS NOT NULL AND ErrorNumber=8134 THEN 1 ELSE 0 END FROM dbo.CommandLog WHERE CommandType=N'UPDATE_STATISTICS' AND StatisticsName=N'StatFailBadValue' AND ExtendedInfo.value(N'(/ExtendedInfo/RunLabel)[1]',N'nvarchar(100)')=@runLabel ORDER BY ID),
-    GoodId=(SELECT TOP(1) ID FROM dbo.CommandLog WHERE CommandType=N'UPDATE_STATISTICS' AND StatisticsName=N'StatGoodVal' AND ExtendedInfo.value(N'(/ExtendedInfo/RunLabel)[1]',N'nvarchar(100)')=@runLabel ORDER BY ID),
-    GoodSucceeded=(SELECT TOP(1) CASE WHEN EndTime IS NOT NULL AND ISNULL(ErrorNumber,0)=0 THEN 1 ELSE 0 END FROM dbo.CommandLog WHERE CommandType=N'UPDATE_STATISTICS' AND StatisticsName=N'StatGoodVal' AND ExtendedInfo.value(N'(/ExtendedInfo/RunLabel)[1]',N'nvarchar(100)')=@runLabel ORDER BY ID);
+    UpdateRowsAfterStart=(SELECT COUNT_BIG(*) FROM dbo.CommandLog WHERE ID>@before AND CommandType=N'UPDATE_STATISTICS'),
+    FailId=(SELECT TOP(1) ID FROM dbo.CommandLog WHERE ID>@before AND CommandType=N'UPDATE_STATISTICS' AND StatisticsName=N'StatFailBadValue' ORDER BY ID),
+    FailEnded=(SELECT TOP(1) CASE WHEN EndTime IS NOT NULL AND ErrorNumber=8134 THEN 1 ELSE 0 END FROM dbo.CommandLog WHERE ID>@before AND CommandType=N'UPDATE_STATISTICS' AND StatisticsName=N'StatFailBadValue' ORDER BY ID),
+    GoodId=(SELECT TOP(1) ID FROM dbo.CommandLog WHERE ID>@before AND CommandType=N'UPDATE_STATISTICS' AND StatisticsName=N'StatGoodVal' ORDER BY ID),
+    GoodSucceeded=(SELECT TOP(1) CASE WHEN EndTime IS NOT NULL AND ISNULL(ErrorNumber,0)=0 THEN 1 ELSE 0 END FROM dbo.CommandLog WHERE ID>@before AND CommandType=N'UPDATE_STATISTICS' AND StatisticsName=N'StatGoodVal' ORDER BY ID);
 "@ -Timeout 180
     $m = Get-LastRow $main
     $label = if ($m) { [string]$m.RunLabel } else { '' }
@@ -121,7 +122,7 @@ SELECT
         [long]$m.GoodId -gt [long]$m.FailId -and [int]$m.GoodSucceeded -eq 1
     Record 'TCC02-GOOD_STAT_AFTER_FAILURE' $goodAfterFailure "fail_id=$(if($m){$m.FailId}else{'?'}) good_id=$(if($m){$m.GoodId}else{'?'}) good_succeeded=$(if($m){$m.GoodSucceeded}else{'?'})"
 
-    $failedLogClosed = $m -and [int]$m.FailEnded -eq 1
+    $failedLogClosed = $m -and $m.FailEnded -isnot [DBNull] -and [int]$m.FailEnded -eq 1
     Record 'TCC03-FAILED_STAT_LOG_CLOSED' $failedLogClosed "error_8134_and_end_time=$(if($m){$m.FailEnded}else{'?'})"
 
     $callerSawFinalError = $m -and [string]$m.Caught -like '*failed statistic*' -and [string]$m.Caught -like '*StopReason=COMPLETED*' -and [string]$m.Caught -like '*8134*'
