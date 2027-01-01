@@ -933,11 +933,12 @@ EXEC dbo.sp_StatUpdate
 
 ## Version History 📜
 
-**Current version:** `3.12.10.2026.12.31` (proc) &nbsp;·&nbsp; `2026.12.31.1` (diag)
+**Current version:** `3.12.11.2026.12.31` (proc) &nbsp;·&nbsp; `2026.12.31.1` (diag)
 
 <details>
 <summary><strong>📜 Show full changelog (60+ releases)</strong></summary>
 
+- **3.12.11.2026.12.31** - Before this release, the 15-minute no-progress timeout could release a table claim while its worker was still updating statistics there. A second worker could then update the same table, and the first worker could report `QUEUE_CLAIM_LOST`. The claim now stays with its owner while that exact table update runs, including while it is blocked; other stale claims are still released, and waiting workers report `QUEUE_HELD_BY_PEERS`.
 - **3.12.10.2026.12.31** - Mop-up discovery and parallel queue publication failures now return an error instead of appearing successful. Queue publication is atomic, so a failed insert preserves previously completed rows and leaves no partial mop-up rows. Diagnostic warning analysis recognizes the new failure codes and queue-claim errors.
 - **Diag 2026.12.31.1** - Added `QUEUE_LOOKUP_FAILED`, `QUEUE_CLAIM_LOST`, `MOPUP_DISCOVERY_FAILED`, and `MOPUP_QUEUE_FAILED` to recurring runtime warning classification.
 - **3.12.9.2026.12.31** - Parallel queue writes now verify the claim identity before a heartbeat or completion update; a lost claim leaves the successor's row unchanged and is reported as `QUEUE_CLAIM_LOST`. When peers finish a queue with failed or skipped statistics, an idle worker reports `WARNING` and the count with `QUEUE_COMPLETED_BY_PEER` instead of clean success. Clean peer completion is unchanged.

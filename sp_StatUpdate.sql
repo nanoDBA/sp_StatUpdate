@@ -36,11 +36,19 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    3.12.10.2026.12.31 (Major.Minor.Patch.YYYY.MM.DD)
+Version:    3.12.11.2026.12.31 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
 
-History:    3.12.10.2026.12.31 - Mop-up discovery and parallel queue
+History:    3.12.11.2026.12.31 - Before this release, the 15-minute no-progress
+                            timeout could release a table claim during its
+                            statistics update, allowing a second update and
+                            causing the first worker to report
+                            QUEUE_CLAIM_LOST. The claim now stays with its
+                            owner until that update finishes or is stopped;
+                            other stale claims are released as before, and
+                            waiting workers report QUEUE_HELD_BY_PEERS.
+            3.12.10.2026.12.31 - Mop-up discovery and parallel queue
                             publication failures now return ERROR instead of
                             appearing successful; queue publication is atomic.
             3.12.9.2026.12.31 - Parallel workers now verify claim identity
@@ -1173,7 +1181,7 @@ BEGIN
     SET CONCAT_NULL_YIELDS_NULL ON;
 
     DECLARE
-        @procedure_version varchar(20) = '3.12.10.2026.12.31',
+        @procedure_version varchar(20) = '3.12.11.2026.12.31',
         @procedure_version_date datetime = '20261231',
         @procedure_name sysname = OBJECT_NAME(@@PROCID),
         @procedure_schema sysname = OBJECT_SCHEMA_NAME(@@PROCID);
@@ -8657,6 +8665,7 @@ OPTION (RECOMPILE);';
                 DECLARE @dead_worker_sql nvarchar(max);
                 /* #430: @has_heartbeat_col moved outside process loop (one-time evaluation) */
 
+                /* An old heartbeat is live only while its original request updates this table. */
                 SET @dead_worker_sql = N'
                 UPDATE qs
                 SET    qs.TableStartTime = NULL,
@@ -8694,6 +8703,34 @@ OPTION (RECOMPILE);';
                            THEN N'COALESCE(qs.LastStatCompletedAt, qs.TableStartTime)'
                            ELSE N'qs.TableStartTime' END + N',
                                   SYSDATETIME()) > @i_dead_worker_timeout_min
+                              AND NOT EXISTS
+                              (
+                                  SELECT 1
+                                  FROM sys.dm_exec_requests AS r
+                                  CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) AS st
+                                  WHERE r.session_id = qs.SessionID
+                                  AND   r.request_id = qs.RequestID
+                                  AND   r.start_time = qs.RequestStartTime
+                                  AND   r.command = N''UPDATE STATISTICS''
+                                  AND   CHARINDEX
+                                        (
+                                            N''UPDATE STATISTICS '' +
+                                            QUOTENAME(qs.DatabaseName) + N''.'' +
+                                            QUOTENAME(qs.SchemaName) + N''.'' +
+                                            QUOTENAME(qs.ObjectName) + N'' ('',
+                                            (CASE WHEN r.statement_start_offset < 0 THEN st.text
+                                                  ELSE SUBSTRING
+                                                       (
+                                                           st.text,
+                                                           (r.statement_start_offset / 2) + 1,
+                                                           ((CASE WHEN r.statement_end_offset = -1
+                                                                  THEN DATALENGTH(st.text)
+                                                                  ELSE r.statement_end_offset END -
+                                                             r.statement_start_offset) / 2) + 1
+                                                       )
+                                             END) COLLATE DATABASE_DEFAULT
+                                        ) = 1
+                              )
                           )
                       );';
 
