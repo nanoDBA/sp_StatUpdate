@@ -709,7 +709,7 @@ EXEC dbo.sp_StatUpdate @Databases = N'$db', @TimeLimit = 60,
     # start at the closing quote of N'N' elsewhere and cross executable SQL.
     $warningBlock = [regex]::Match(
         $ProcSource,
-        '(?is)DECLARE\s+@p333_msg\b.*?RAISERROR\s*\(\s*@p333_msg'
+        '(?is)DECLARE\s+@p333_msg\b.*?RAISERROR\s*\(\s*(?:@p333_msg\b|N''%s''\s*,\s*10\s*,\s*1\s*,\s*@p333_msg\b)'
     )
     $warningLiteral = [regex]::Match($warningBlock.Value, "N'((?:''|[^'])*)'")
     $warningText = if ($warningLiteral.Success) { $warningLiteral.Groups[1].Value } else { '' }
