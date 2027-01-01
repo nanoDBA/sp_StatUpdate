@@ -159,6 +159,34 @@ try {
     $Password = [string]$environment.Password
     $env:SPSTATUPDATE_TEST_SQL_PASSWORD = $Password
 
+    $agentConnectionString = [System.Data.SqlClient.SqlConnectionStringBuilder]::new()
+    $agentConnectionString.DataSource = "$Server,$Port"
+    $agentConnectionString.InitialCatalog = 'master'
+    $agentConnectionString.UserID = 'sa'
+    $agentConnectionString.Password = $Password
+    $agentConnectionString.Encrypt = $false
+    $agentConnectionString.TrustServerCertificate = $true
+    $agentConnection = [System.Data.SqlClient.SqlConnection]::new($agentConnectionString.ConnectionString)
+    try {
+        $agentConnection.Open()
+        $agentCommand = $agentConnection.CreateCommand()
+        try {
+            $agentCommand.CommandText = @'
+SELECT status_desc
+FROM sys.dm_server_services
+WHERE servicename LIKE N'SQL Server Agent%';
+'@
+            $agentStatus = [string]$agentCommand.ExecuteScalar()
+        } finally {
+            $agentCommand.Dispose()
+        }
+    } finally {
+        $agentConnection.Dispose()
+    }
+    if ($agentStatus -cne 'Running') {
+        throw 'SQL Server Agent is not running; suites were not started.'
+    }
+
     $ssmsResult = $null
     $ssmsCommand = Get-Command Invoke-SpStatUpdateSsmsCheck -ErrorAction SilentlyContinue
     if ($ssmsCommand) {
