@@ -501,13 +501,15 @@ function Invoke-ExactTableClaimCase {
         New-LiveClaimTargetDatabase -Name $caseDatabaseName
         $queueId=Start-OrdersOnlyQueue -Database $caseDatabaseName -MaintenanceDatabase $caseMaintenanceName -AlreadyStale
         Reset-QueueClaims -QueueId $queueId -ExpectedRows 1 -MaintenanceDatabase $caseMaintenanceName
+        $stale=Invoke-Sql -Db $caseDatabaseName -Query 'UPDATE dbo.Orders SET a=a+20000000 WHERE a<=1000;'
+        if($stale.ExitCode){throw "Could not restale the isolated Orders statistic: $($stale.Error)"}
         $blocker=[System.Data.SqlClient.SqlConnection]::new("Server=$Server,$Port;Database=$caseDatabaseName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30")
         $blocker.Open();$transaction=$blocker.BeginTransaction()
         $lockCommand=$blocker.CreateCommand();$lockCommand.Transaction=$transaction
         $lockCommand.CommandText="SELECT COUNT_BIG(*) FROM dbo.$UpdatingTable WITH (TABLOCKX,HOLDLOCK);"
         $null=$lockCommand.ExecuteScalar();$lockCommand.Dispose()
         $statName="ix_${UpdatingTable}_a"
-        $runningSql="EXEC sys.sp_executesql N'UPDATE STATISTICS [$caseDatabaseName].[dbo].[$UpdatingTable] ([$statName]) WITH FULLSCAN;';"
+        $runningSql="DECLARE @pass int=0; WHILE @pass<20 BEGIN EXEC sys.sp_executesql N'UPDATE STATISTICS [$caseDatabaseName].[dbo].[$UpdatingTable] ([$statName]) WITH FULLSCAN;'; SET @pass+=1; END;"
         $holder=Start-QueueHolder -QueueId $queueId -Mode Running -TableCount 1 -TargetObjectName 'Orders' -RunningTail $runningSql -MaintenanceDatabase $caseMaintenanceName
         $holderSessionId=$holder.SessionId
         $holderStatement=$null;$statementDeadline=(Get-Date).AddSeconds(15)
