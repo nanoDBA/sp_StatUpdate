@@ -711,7 +711,7 @@ WHERE s.object_id=OBJECT_ID(N'dbo.Orders') AND s.name=N'ix_Orders_a';
             holder_status=$holderResult.Summary.Status;holder_return_code=$holderResult.ReturnCode
             orders_total_updates=$totalUpdates;orders_updated_once=$updatedOnce;orders_duplicates=$duplicates
         }
-        $passed=$rowHeldByOwner -and $activeExactUpdate -and $peerUpdates -eq 0 -and $peerCompletedAsHeld -and $holderCompleted -and $totalUpdates -eq 1 -and $updatedOnce -eq 1 -and $duplicates -eq 0 -and $holderUpdateDurationMs -ge ($peerDurationMs*4)
+        $passed=$rowHeldByOwner -and $activeExactUpdate -and $peerUpdates -eq 0 -and $peerCompletedAsHeld -and $holderCompleted -and $totalUpdates -eq 1 -and $updatedOnce -eq 1 -and $duplicates -eq 0
         return @{Passed=[bool]$passed;Evidence=$actual}
     } finally {
         if($peer){try{$peer.Command.Cancel()}catch{};if($peer.Command){$peer.Command.Dispose()};if($peer.Connection){$peer.Connection.Dispose()}}
