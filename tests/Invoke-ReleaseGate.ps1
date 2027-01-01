@@ -102,7 +102,7 @@ $requiredCounts = @{
     StatUpdateDiag = 293
     DiagChecksCoverage = 12
     DiagTargetChecks = 7
-    LateParallelWorker = 30
+    LateParallelWorker = 31
     SqlAgentParallelJobs = 9
     ConcurrentParallel = 5
 }

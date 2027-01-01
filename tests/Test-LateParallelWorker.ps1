@@ -83,6 +83,22 @@ function Remove-LiveClaimTargetDatabase {
     $r=Invoke-Sql -Query "IF DB_ID(N'$Name') IS NOT NULL BEGIN ALTER DATABASE [$Name] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$Name]; END;"
     if($r.ExitCode){throw "Could not remove live-claim target database: $($r.Error)"}
 }
+function New-LongStatisticsTargetDatabase {
+    param([string]$Name)
+    $r=Invoke-Sql -Query "CREATE DATABASE [$Name]; ALTER DATABASE [$Name] SET RECOVERY SIMPLE; ALTER DATABASE [$Name] SET AUTO_UPDATE_STATISTICS OFF; ALTER DATABASE [$Name] SET AUTO_CREATE_STATISTICS OFF;"
+    if($r.ExitCode){throw "Could not create long-statistics target database: $($r.Error)"}
+    $r=Invoke-Sql -Db $Name -Timeout 600 -Query @"
+SET NOCOUNT ON;
+CREATE TABLE dbo.Orders(a int NOT NULL,payload char(500) NOT NULL);
+;WITH n AS (SELECT TOP (10000000) rn=ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) FROM sys.all_objects AS x CROSS JOIN sys.all_objects AS y CROSS JOIN sys.all_objects AS z)
+INSERT dbo.Orders(a,payload) SELECT CONVERT(int,rn),REPLICATE('x',500) FROM n;
+CREATE INDEX ix_Orders_a ON dbo.Orders(a) INCLUDE(payload);
+UPDATE dbo.Orders SET a=a+10000000 WHERE a<=25000;
+SELECT stats_count=(SELECT COUNT(*) FROM sys.stats WHERE object_id=OBJECT_ID(N'dbo.Orders'));
+"@
+    if($r.ExitCode){throw "Could not build long-statistics target table: $($r.Error)"}
+    if($r.DataSet.Tables.Count -ne 1 -or [int]$r.DataSet.Tables[0].Rows[0]['stats_count'] -ne 1){throw 'Long-statistics target must contain exactly one statistic.'}
+}
 function Invoke-Worker {
     param([string]$Database, [int]$TimeLimit = -1, [int]$BatchLimit = 0, [string]$Preset = 'DEFAULT', [string]$Tables = '', [switch]$KeepConnection, [switch]$FireInfoMessageOnUserErrors, [ValidateSet('Y','N')][string]$Parallel = 'Y', [ValidateSet('Y','N')][string]$Execute = 'Y', [ValidateSet('Y','N')][string]$FailFast = 'N', [string]$MopUpPass = '', [string]$MaintenanceDatabase=$maintenanceName)
     $cs = "Server=$Server,$Port;Database=$MaintenanceDatabase;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
@@ -144,7 +160,7 @@ SELECT ProcedureReturnCode = @procedure_return_code, Warnings = @warnings_text, 
     } finally { if ($reader) { $reader.Dispose() }; if ($command) { $command.Dispose() }; if (-not $KeepConnection) { $connection.Dispose() } }
 }
 function Start-WorkerAsync {
-    param([string]$Database,[string]$Tables='',[string]$MaintenanceDatabase=$maintenanceName)
+    param([string]$Database,[string]$Tables='',[string]$MaintenanceDatabase=$maintenanceName,[int]$LockTimeout=-1,[int]$StatisticsSample=1)
     $cs = "Server=$Server,$Port;Database=$MaintenanceDatabase;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
     $connection=[System.Data.SqlClient.SqlConnection]::new($cs)
     $command=$null
@@ -153,13 +169,14 @@ function Start-WorkerAsync {
         $spidCommand=$connection.CreateCommand();$spidCommand.CommandText='SELECT @@SPID;';$sessionId=[int]$spidCommand.ExecuteScalar();$spidCommand.Dispose()
         $command=$connection.CreateCommand();$command.CommandTimeout=300
         $tablesArgument=if($Tables){"@Tables = N'$Tables',"}else{''}
+        $lockTimeoutArgument=if($LockTimeout -ge 0){"@LockTimeout = $LockTimeout,"}else{''}
         $command.CommandText=@"
 DECLARE @procedure_return_code int;
 DECLARE @warnings_codes nvarchar(max);
 DECLARE @warnings_text nvarchar(max);
 EXEC @procedure_return_code = dbo.sp_StatUpdate
-    @Preset = N'DEFAULT', @Databases = N'$Database', $tablesArgument@StatsInParallel = N'Y', @SortOrder = N'QUERY_STORE',
-    @QueryStore = N'OFF', @ModificationThreshold = 1, @StatisticsSample = 1, @WarningsOut = @warnings_text OUTPUT, @WarningsCodesOut = @warnings_codes OUTPUT;
+    @Preset = N'DEFAULT', @Databases = N'$Database', $tablesArgument$lockTimeoutArgument@StatsInParallel = N'Y', @SortOrder = N'QUERY_STORE',
+    @QueryStore = N'OFF', @ModificationThreshold = 1, @StatisticsSample = $StatisticsSample, @WarningsOut = @warnings_text OUTPUT, @WarningsCodesOut = @warnings_codes OUTPUT;
 SELECT ProcedureReturnCode = @procedure_return_code, Warnings = @warnings_text, WarningsCodes = @warnings_codes;
 "@
         $async=$command.BeginExecuteReader()
@@ -474,7 +491,9 @@ function Start-OrdersOnlyQueue {
 function Get-ActiveStatement {
     param([int]$SessionId,[string]$MaintenanceDatabase=$maintenanceName)
     $r=Invoke-Sql -Db $MaintenanceDatabase -Query @"
-SELECT TOP(1) command=r.command,wait_type=r.wait_type,blocking_session_id=r.blocking_session_id,
+SELECT TOP(1) command=r.command,request_id=r.request_id,request_start_time=r.start_time,
+    statement_start_offset=r.statement_start_offset,statement_end_offset=r.statement_end_offset,
+    wait_type=r.wait_type,blocking_session_id=r.blocking_session_id,
     statement_text=CASE WHEN r.statement_start_offset<0 THEN t.text ELSE
         SUBSTRING(t.text,(r.statement_start_offset/2)+1,
         ((CASE WHEN r.statement_end_offset=-1 THEN DATALENGTH(t.text) ELSE r.statement_end_offset END-r.statement_start_offset)/2)+1) END
@@ -561,7 +580,8 @@ WHERE s.object_id=OBJECT_ID(N'dbo.Orders') AND s.name=N'ix_Orders_a';
         $row=$final.DataSet.Tables[0].Rows[0]
         $preserved=$row['SessionID'] -ne [DBNull]::Value -and [int]$row['SessionID'] -eq $holderSessionId -and $row['TableEndTime'] -eq [DBNull]::Value
         $completed=$row['TableEndTime'] -ne [DBNull]::Value
-        $actual=[ordered]@{claim_table='Orders';active_update_table=$UpdatingTable;active_command=[string]$holderStatement.command;active_statement=[string]$holderStatement.statement_text;outcome=$outcome;holder_claim_preserved=$preserved;orders_stat_updates=$ordersUpdates;worker_status=$workerResult.Summary.Status;worker_return_code=$workerResult.ReturnCode;queue_row_completed=$completed}
+        $rawStatement=[string]$holderStatement.statement_text
+        $actual=[ordered]@{claim_table='Orders';active_update_table=$UpdatingTable;active_command=[string]$holderStatement.command;active_statement_prefix=('['+$rawStatement.Substring(0,[Math]::Min(40,$rawStatement.Length))+']');active_statement=$rawStatement;outcome=$outcome;holder_claim_preserved=$preserved;orders_stat_updates=$ordersUpdates;worker_status=$workerResult.Summary.Status;worker_return_code=$workerResult.ReturnCode;queue_row_completed=$completed}
         $ok=if($ExpectPreserved){$preserved -and $ordersUpdates -eq 0 -and [string]$workerResult.Summary.Status -eq 'SUCCESS' -and $workerResult.ReturnCode -eq 0}else{(-not $preserved) -and $completed -and $ordersUpdates -eq 1 -and [string]$workerResult.Summary.Status -eq 'SUCCESS' -and $workerResult.ReturnCode -eq 0}
         return @{Passed=[bool]$ok;Evidence=$actual}
     } finally {
@@ -571,6 +591,113 @@ WHERE s.object_id=OBJECT_ID(N'dbo.Orders') AND s.name=N'ix_Orders_a';
         if($blocker){$blocker.Dispose()}
         if($caseDatabaseCreated){Remove-LiveClaimTargetDatabase $caseDatabaseName}
         if($caseMaintenanceCreated){Remove-MaintenanceDatabase $caseMaintenanceName}
+    }
+}
+function Invoke-RealWorkerTableClaimCase {
+    param([int]$LockTimeout=-1)
+    $caseMaintenanceName='LiveWorkerClaimHarness_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+    $caseDatabaseName='LongStatisticsTarget_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+    $maintenanceCreated=$false;$databaseCreated=$false
+    $holder=$null;$peer=$null
+    try {
+        New-MaintenanceDatabase -Name $caseMaintenanceName;$maintenanceCreated=$true
+        New-LongStatisticsTargetDatabase -Name $caseDatabaseName;$databaseCreated=$true
+        $queueId=Start-OrdersOnlyQueue -Database $caseDatabaseName -MaintenanceDatabase $caseMaintenanceName -AlreadyStale
+        Reset-QueueClaims -QueueId $queueId -ExpectedRows 1 -MaintenanceDatabase $caseMaintenanceName
+        $stale=Invoke-Sql -Db $caseDatabaseName -Query @"
+SET NOCOUNT ON;
+DECLARE @changed int;
+UPDATE dbo.Orders SET a=a+20000000 WHERE a>10000000 AND a<=10025000;
+SET @changed=@@ROWCOUNT;
+SELECT changed=@changed,modification_counter=p.modification_counter,
+    stats_count=(SELECT COUNT(*) FROM sys.stats WHERE object_id=OBJECT_ID(N'dbo.Orders'))
+FROM sys.stats AS s
+CROSS APPLY sys.dm_db_stats_properties(s.object_id,s.stats_id) AS p
+WHERE s.object_id=OBJECT_ID(N'dbo.Orders') AND s.name=N'ix_Orders_a';
+"@
+        if($stale.ExitCode -or $stale.DataSet.Tables[0].Rows.Count -ne 1 -or [int]$stale.DataSet.Tables[0].Rows[0]['changed'] -ne 25000 -or [int]$stale.DataSet.Tables[0].Rows[0]['modification_counter'] -lt 25000 -or [int]$stale.DataSet.Tables[0].Rows[0]['stats_count'] -ne 1){throw 'Could not prove the single real-worker statistic was stale after queue seeding.'}
+        $allMark=Get-Mark -MaintenanceDatabase $caseMaintenanceName
+        $holder=Start-WorkerAsync -Database $caseDatabaseName -Tables 'dbo.Orders' -MaintenanceDatabase $caseMaintenanceName -LockTimeout $LockTimeout -StatisticsSample 100
+        $holderSessionId=$holder.SessionId
+        $expectedUpdate="UPDATE STATISTICS [$caseDatabaseName].[dbo].[Orders] ([ix_Orders_a])"
+        $holderStatement=$null;$claimRow=$null;$observed=$false;$deadline=(Get-Date).AddSeconds(30)
+        do {
+            $holderStatement=Get-ActiveStatement -SessionId $holderSessionId -MaintenanceDatabase $caseMaintenanceName
+            $rowResult=Invoke-Sql -Db $caseMaintenanceName -Query "SELECT SessionID,RequestID,RequestStartTime,LastStatCompletedAt,TableEndTime FROM dbo.QueueStatistic WHERE QueueID=$queueId AND ObjectName=N'Orders';"
+            if(-not $rowResult.ExitCode -and $rowResult.DataSet.Tables[0].Rows.Count -eq 1){$claimRow=$rowResult.DataSet.Tables[0].Rows[0]}
+            $raw=[string]$holderStatement.statement_text
+            $statementRequestId=$holderStatement.request_id
+            $statementRequestStartTime=$holderStatement.request_start_time
+            $requestMatches=$claimRow -and $claimRow['SessionID'] -ne [DBNull]::Value -and [int]$claimRow['SessionID'] -eq $holderSessionId -and
+                $null -ne $statementRequestId -and $statementRequestId -ne [DBNull]::Value -and
+                $null -ne $statementRequestStartTime -and $statementRequestStartTime -ne [DBNull]::Value -and
+                $claimRow['RequestID'] -ne [DBNull]::Value -and [int]$claimRow['RequestID'] -eq [int]$statementRequestId -and
+                $claimRow['RequestStartTime'] -ne [DBNull]::Value -and [datetime]$claimRow['RequestStartTime'] -eq [datetime]$statementRequestStartTime
+            if([string]$holderStatement.command -eq 'UPDATE STATISTICS' -and $raw.IndexOf($expectedUpdate,[StringComparison]::OrdinalIgnoreCase) -ge 0 -and $requestMatches){$observed=$true;break}
+            Start-Sleep -Milliseconds 100
+        } while((Get-Date) -lt $deadline)
+        if(-not $observed){throw "SETUP_FAILURE: real procedure worker did not remain in its one-statistic update; observation=$($holderStatement|ConvertTo-Json -Compress); claim=$(if($claimRow){Get-QueueClaimSnapshot $claimRow|ConvertTo-Json -Compress}else{'missing'})"}
+
+        $aged=Invoke-Sql -Db $caseMaintenanceName -Query "UPDATE dbo.QueueStatistic SET LastStatCompletedAt=DATEADD(MINUTE,-60,SYSDATETIME()) OUTPUT inserted.LastStatCompletedAt AS aged_at WHERE QueueID=$queueId AND SessionID=$holderSessionId AND RequestID=$([int]$holderStatement.request_id) AND TableEndTime IS NULL;"
+        if($aged.ExitCode -or $aged.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not age the real worker claim heartbeat.'}
+        $agedAt=[datetime]$aged.DataSet.Tables[0].Rows[0]['aged_at']
+
+        $peerMark=Get-Mark -MaintenanceDatabase $caseMaintenanceName
+        $peer=Start-WorkerAsync -Database $caseDatabaseName -Tables 'dbo.Orders' -MaintenanceDatabase $caseMaintenanceName -LockTimeout 1
+        $peerDeadline=(Get-Date).AddSeconds(45)
+        while(-not $peer.Async.IsCompleted -and (Get-Date) -lt $peerDeadline){Start-Sleep -Milliseconds 100}
+        if(-not $peer.Async.IsCompleted){throw 'SETUP_FAILURE: second real worker did not finish while the long statistic update was active.'}
+        $peerResult=Complete-WorkerAsync $peer;$peer=$null
+        $peerCounts=Get-Counts $caseDatabaseName $peerMark -MaintenanceDatabase $caseMaintenanceName
+        $peerUpdates=[int](($peerCounts|Measure-Object -Property update_count -Sum).Sum)
+
+        $afterRowResult=Invoke-Sql -Db $caseMaintenanceName -Query "SELECT SessionID,RequestID,RequestStartTime,LastStatCompletedAt,TableEndTime FROM dbo.QueueStatistic WHERE QueueID=$queueId AND ObjectName=N'Orders';"
+        if($afterRowResult.ExitCode -or $afterRowResult.DataSet.Tables[0].Rows.Count -ne 1){throw 'SETUP_FAILURE: queue claim row disappeared while its statistic update was active.'}
+        $afterRow=$afterRowResult.DataSet.Tables[0].Rows[0]
+        $afterStatement=Get-ActiveStatement -SessionId $holderSessionId -MaintenanceDatabase $caseMaintenanceName
+        $afterRaw=[string]$afterStatement.statement_text
+        $afterRequestId=$afterStatement.request_id
+        $afterRequestStartTime=$afterStatement.request_start_time
+        $afterRequestMatches=$null -ne $afterRequestId -and $afterRequestId -ne [DBNull]::Value -and
+            $null -ne $afterRequestStartTime -and $afterRequestStartTime -ne [DBNull]::Value -and
+            $afterRow['RequestID'] -ne [DBNull]::Value -and [int]$afterRow['RequestID'] -eq [int]$afterRequestId -and
+            $afterRow['RequestStartTime'] -ne [DBNull]::Value -and [datetime]$afterRow['RequestStartTime'] -eq [datetime]$afterRequestStartTime
+        $afterHeartbeatPreserved=$afterRow['LastStatCompletedAt'] -ne [DBNull]::Value -and [datetime]$afterRow['LastStatCompletedAt'] -eq $agedAt
+        $rowHeldByOwner=$afterRow['SessionID'] -ne [DBNull]::Value -and [int]$afterRow['SessionID'] -eq $holderSessionId -and
+            $afterHeartbeatPreserved -and $afterRow['TableEndTime'] -eq [DBNull]::Value
+        $activeExactUpdate=[string]$afterStatement.command -eq 'UPDATE STATISTICS' -and $afterRaw.IndexOf($expectedUpdate,[StringComparison]::OrdinalIgnoreCase) -ge 0 -and $afterRequestMatches
+        if(-not $rowHeldByOwner -or -not $activeExactUpdate){throw "SETUP_FAILURE: after peer completion the aged claim or exact active update was not preserved; statement=$($afterStatement|ConvertTo-Json -Compress); claim=$(Get-QueueClaimSnapshot $afterRow|ConvertTo-Json -Compress)"}
+        $statementPrefix='['+$afterRaw.Substring(0,[Math]::Min(60,$afterRaw.Length))+']'
+
+        $holderDeadline=(Get-Date).AddSeconds(300)
+        while(-not $holder.Async.IsCompleted -and (Get-Date) -lt $holderDeadline){Start-Sleep -Milliseconds 100}
+        if(-not $holder.Async.IsCompleted){throw 'SETUP_FAILURE: long real procedure statistics update did not finish within 300 seconds.'}
+        $holderResult=Complete-WorkerAsync $holder;$holder=$null
+        $allCounts=Get-Counts $caseDatabaseName $allMark -MaintenanceDatabase $caseMaintenanceName
+        $ordersCounts=@($allCounts|Where-Object{[string]$_.ObjectName -eq 'Orders'})
+        $totalUpdates=[int](($ordersCounts|Measure-Object -Property update_count -Sum).Sum)
+        $updatedOnce=[int]@($ordersCounts|Where-Object{[int]$_.update_count -eq 1}).Count
+        $duplicates=[int]@($ordersCounts|Where-Object{[int]$_.update_count -gt 1}).Count
+        $peerCompletedAsHeld=[string]$peerResult.Summary.Status -eq 'SUCCESS' -and $peerResult.ReturnCode -eq 0 -and
+            [string]$peerResult.Summary.WarningsCodes -match '(^|\|)QUEUE_HELD_BY_PEERS($|\|)'
+        $holderCompleted=[string]$holderResult.Summary.Status -eq 'SUCCESS' -and $holderResult.ReturnCode -eq 0
+        $actual=[ordered]@{
+            claim_table='Orders';statistics_count=1;statistics_sample=100;lock_timeout_seconds=if($LockTimeout -lt 0){$null}else{$LockTimeout}
+            active_command=[string]$afterStatement.command;active_statement_prefix=$statementPrefix;active_statement_raw=$afterRaw
+            statement_start_offset=[int]$afterStatement.statement_start_offset;statement_end_offset=[int]$afterStatement.statement_end_offset
+            holder_session=$holderSessionId;holder_request_id=[int]$afterRequestId;holder_request_start_time=[string]$afterRequestStartTime
+            aged_heartbeat_preserved=$afterHeartbeatPreserved;row_held_by_original_owner=$rowHeldByOwner;peer_updates_while_active=$peerUpdates
+            peer_status=$peerResult.Summary.Status;peer_return_code=$peerResult.ReturnCode
+            holder_status=$holderResult.Summary.Status;holder_return_code=$holderResult.ReturnCode
+            orders_total_updates=$totalUpdates;orders_updated_once=$updatedOnce;orders_duplicates=$duplicates
+        }
+        $passed=$rowHeldByOwner -and $activeExactUpdate -and $peerUpdates -eq 0 -and $peerCompletedAsHeld -and $holderCompleted -and $totalUpdates -eq 1 -and $updatedOnce -eq 1 -and $duplicates -eq 0
+        return @{Passed=[bool]$passed;Evidence=$actual}
+    } finally {
+        if($peer){try{$peer.Command.Cancel()}catch{};if($peer.Command){$peer.Command.Dispose()};if($peer.Connection){$peer.Connection.Dispose()}}
+        if($holder){try{$holder.Command.Cancel()}catch{};if($holder.Command){$holder.Command.Dispose()};if($holder.Connection){$holder.Connection.Dispose()}}
+        if($databaseCreated){Remove-LiveClaimTargetDatabase $caseDatabaseName}
+        if($maintenanceCreated){Remove-MaintenanceDatabase $caseMaintenanceName}
     }
 }
 function Add-Result {
@@ -674,11 +801,17 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
         Add-Result 'Partial worker excludes active peer-held statistics from remaining' 'FAIL' $_.Exception.Message.Replace($Password,'***')
     } finally { Stop-QueueHolder $holder }
 
-    # A claim is exempt only while its own table is the active UPDATE STATISTICS target.
+    # Prove the live request and claim identity through the real procedure call.
     try {
-        $case=Invoke-ExactTableClaimCase -UpdatingTable 'Orders' -ExpectPreserved $true
+        $case=Invoke-RealWorkerTableClaimCase
         Add-Result 'Claim survives timeout only while its own table is updating statistics' $(if($case.Passed){'PASS'}else{'FAIL'}) ($case.Evidence|ConvertTo-Json -Compress)
     } catch { Add-Result 'Claim survives timeout only while its own table is updating statistics' 'FAIL' $_.Exception.Message.Replace($Password,'***') }
+
+    # SET LOCK_TIMEOUT may precede the blocked UPDATE STATISTICS in the dynamic batch.
+    try {
+        $case=Invoke-RealWorkerTableClaimCase -LockTimeout 600
+        Add-Result 'Claim survives timeout with lock timeout before its own statistics update' $(if($case.Passed){'PASS'}else{'FAIL'}) ($case.Evidence|ConvertTo-Json -Compress)
+    } catch { Add-Result 'Claim survives timeout with lock timeout before its own statistics update' 'FAIL' $_.Exception.Message.Replace($Password,'***') }
 
     # An UPDATE STATISTICS on another table in the same caller request must not keep this claim alive.
     try {
@@ -1635,6 +1768,6 @@ if($ResultsPath){
     $isAlive=$alive.ExitCode -eq 0;$build=if($isAlive){[string]$alive.DataSet.Tables[0].Rows[0]['ProductVersion']}else{'unavailable'}
     $checks=@($results|ForEach-Object{$c=[ordered]@{check=$_.Test;result=$_.Result;duration_ms=[long]$_.DurationMs};if($_.Result -ne 'PASS'){$c.reason=[string]$_.Detail};$c})
     Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
-    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 30 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 31 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
 }
 if(@($results|Where-Object Result -ne 'PASS').Count -gt 0){exit 1}
