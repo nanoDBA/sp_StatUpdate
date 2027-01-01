@@ -1809,6 +1809,50 @@
       "note": "balanced END rows on early exits"
     },
     {
+      "id": "bug:caller_try_catch_failure_finalization",
+      "kind": "fixed_bug",
+      "tier": "regression",
+      "proving_checks": [
+        {
+          "suite": "TryCatchFailureCleanup",
+          "check": "TCC01-START_END_AND_FAILURE_SUMMARY"
+        },
+        {
+          "suite": "TryCatchFailureCleanup",
+          "check": "TCC02-GOOD_STAT_AFTER_FAILURE"
+        },
+        {
+          "suite": "TryCatchFailureCleanup",
+          "check": "TCC03-FAILED_STAT_LOG_CLOSED"
+        },
+        {
+          "suite": "TryCatchFailureCleanup",
+          "check": "TCC04-CALLER_CATCH_GETS_FINAL_ERROR_AND_CONTINUES"
+        },
+        {
+          "suite": "TryCatchFailureCleanup",
+          "check": "TCC05-SESSION_AND_OUTPUT_STATE_AFTER_ERROR"
+        },
+        {
+          "suite": "TryCatchFailureCleanup",
+          "check": "TCC06-FAIL_FAST_FINALIZES_BEFORE_ERROR"
+        },
+        {
+          "suite": "TryCatchFailureCleanup",
+          "check": "TCC07-CONSECUTIVE_FAILURES_FINALIZES_BEFORE_ERROR"
+        },
+        {
+          "suite": "TryCatchFailureCleanup",
+          "check": "TCC08-PARALLEL_FAILURE_RELEASES_CLAIM"
+        },
+        {
+          "suite": "TryCatchFailureCleanup",
+          "check": "TCC09-PLAIN_CALL_STILL_ERRORS_AFTER_END_ROW"
+        }
+      ],
+      "note": "caller TRY/CATCH failure finalization"
+    },
+    {
       "id": "bug:query_store_cache_key_regression",
       "kind": "fixed_bug",
       "tier": "regression",

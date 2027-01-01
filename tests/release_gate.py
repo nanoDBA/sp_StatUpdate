@@ -10,7 +10,7 @@ from typing import Callable, Iterable
 RESULTS = {"PASS", "FAIL", "NOT_APPLICABLE", "SKIPPED"}
 VERSIONS = {"2019", "2022", "2025"}
 EXPECTED_RELEASE_SUITES = frozenset({
-    "Compile", "QSCacheKey", "EarlyEndRows", "AutoUpdatePersistence",
+    "Compile", "QSCacheKey", "EarlyEndRows", "TryCatchFailureCleanup", "AutoUpdatePersistence",
     "AwkwardNamesCaseSensitive", "QueryStoreWorkloadSortOrder", "HelpContent",
     "ParamSweep", "QSEnrichmentSafety", "V3Bugs", "CriticalTables",
     "DenialAndGuards", "DirectStringCSV", "ExcludeTablesWildcards",

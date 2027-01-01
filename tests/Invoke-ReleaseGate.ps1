@@ -38,6 +38,7 @@ $suiteScripts = [ordered]@{
     Compile = Join-Path $scriptDir 'Test-ProcCompiles.ps1'
     QSCacheKey = Join-Path $scriptDir 'Test-QSCacheKey.ps1'
     EarlyEndRows = Join-Path $scriptDir 'Test-EarlyEndRows.ps1'
+    TryCatchFailureCleanup = Join-Path $scriptDir 'Test-TryCatchFailureCleanup.ps1'
     AutoUpdatePersistence = Join-Path $scriptDir 'Test-AutoUpdatePersistence.ps1'
     AwkwardNamesCaseSensitive = Join-Path $scriptDir 'Test-AwkwardNamesCaseSensitive.ps1'
     QueryStoreWorkloadSortOrder = Join-Path $scriptDir 'Test-QueryStoreWorkloadSortOrder.ps1'
@@ -79,6 +80,7 @@ $suiteScripts = [ordered]@{
 }
 $requiredCounts = @{
     QSCacheKey = 14
+    TryCatchFailureCleanup = 9
     HelpContent = 25
     ParamSweep = 46
     QSEnrichmentSafety = 7
@@ -228,6 +230,7 @@ WHERE servicename LIKE N'SQL Server Agent%';
         } elseif ($suiteName -eq 'Compile') {
             $args += @('-PortOverride', $Port, '-Password', $Password, '-Versions', $Version)
         } elseif ($suiteName -in @('DenialAndGuards', 'ExcludeTablesWildcards', 'FilteredStats', 'WhatIfNorecompute',
+                'TryCatchFailureCleanup',
                 'StopReasonsCoverage', 'OutputParamCoverage', 'PresetStopByTime', 'LockTimeout',
                 'QueryStoreStates', 'SortOrderCoverage', 'AbortOnIntegrityError', 'FreshStatQualification', 'WarningsContract', 'RlsDebugWarnings', 'BugHuntRegressions')) {
             $args += @('-Version', $Version)
