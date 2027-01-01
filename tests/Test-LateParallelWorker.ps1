@@ -73,8 +73,8 @@ INSERT dbo.Orders(a,payload) SELECT CONVERT(int,rn),REPLICATE('x',500) FROM n;
 INSERT dbo.Customers(a,payload) SELECT CONVERT(int,rn),REPLICATE('x',500) FROM n;
 CREATE INDEX ix_Orders_a ON dbo.Orders(a) INCLUDE(payload);
 CREATE INDEX ix_Customers_a ON dbo.Customers(a) INCLUDE(payload);
-UPDATE dbo.Orders SET a=a+10000000 WHERE a<=1000;
-UPDATE dbo.Customers SET a=a+10000000 WHERE a<=1000;
+UPDATE dbo.Orders SET a=a+10000000 WHERE a<=25000;
+UPDATE dbo.Customers SET a=a+10000000 WHERE a<=25000;
 "@
     if($r.ExitCode){throw "Could not build live-claim target tables: $($r.Error)"}
 }
@@ -467,8 +467,8 @@ function Start-OrdersOnlyQueue {
     $q=Invoke-Sql -Db $MaintenanceDatabase -Query "SELECT TOP(1) QueueID FROM dbo.Queue WHERE Parameters LIKE N'%dbo.Orders%' ORDER BY QueueID DESC;"
     if($q.ExitCode -or $q.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not identify the Orders-only queue.'}
     $queueId=[int]$q.DataSet.Tables[0].Rows[0]['QueueID']
-    $rows=Invoke-Sql -Db $MaintenanceDatabase -Query "SELECT total=COUNT(*),orders=SUM(CASE WHEN ObjectName=N'Orders' THEN 1 ELSE 0 END) FROM dbo.QueueStatistic WHERE QueueID=$queueId;"
-    if($rows.ExitCode -or [int]$rows.DataSet.Tables[0].Rows[0]['total'] -ne 1 -or [int]$rows.DataSet.Tables[0].Rows[0]['orders'] -ne 1){throw 'The filtered queue did not contain exactly the Orders table.'}
+    $rows=Invoke-Sql -Db $MaintenanceDatabase -Query "SELECT total=COUNT(*),orders=SUM(CASE WHEN ObjectName=N'Orders' THEN 1 ELSE 0 END),stats=SUM(CASE WHEN ObjectName=N'Orders' THEN StatsCount ELSE 0 END) FROM dbo.QueueStatistic WHERE QueueID=$queueId;"
+    if($rows.ExitCode -or [int]$rows.DataSet.Tables[0].Rows[0]['total'] -ne 1 -or [int]$rows.DataSet.Tables[0].Rows[0]['orders'] -ne 1 -or [int]$rows.DataSet.Tables[0].Rows[0]['stats'] -lt 1){throw 'The filtered queue did not contain stale Orders statistics.'}
     return $queueId
 }
 function Get-ActiveStatement {
@@ -501,8 +501,19 @@ function Invoke-ExactTableClaimCase {
         New-LiveClaimTargetDatabase -Name $caseDatabaseName
         $queueId=Start-OrdersOnlyQueue -Database $caseDatabaseName -MaintenanceDatabase $caseMaintenanceName -AlreadyStale
         Reset-QueueClaims -QueueId $queueId -ExpectedRows 1 -MaintenanceDatabase $caseMaintenanceName
-        $stale=Invoke-Sql -Db $caseDatabaseName -Query 'UPDATE dbo.Orders SET a=a+20000000 WHERE a<=1000;'
-        if($stale.ExitCode){throw "Could not restale the isolated Orders statistic: $($stale.Error)"}
+        $stale=Invoke-Sql -Db $caseDatabaseName -Query @"
+SET NOCOUNT ON;
+DECLARE @changed int;
+UPDATE dbo.Orders SET a=a+20000000 WHERE a>10000000 AND a<=10025000;
+SET @changed=@@ROWCOUNT;
+SELECT changed=@changed,modification_counter=p.modification_counter
+FROM sys.stats AS s
+CROSS APPLY sys.dm_db_stats_properties(s.object_id,s.stats_id) AS p
+WHERE s.object_id=OBJECT_ID(N'dbo.Orders') AND s.name=N'ix_Orders_a';
+"@
+        if($stale.ExitCode -or $stale.DataSet.Tables[0].Rows.Count -ne 1 -or
+           [int]$stale.DataSet.Tables[0].Rows[0]['changed'] -ne 25000 -or
+           [int]$stale.DataSet.Tables[0].Rows[0]['modification_counter'] -lt 25000){throw 'Could not prove the isolated Orders statistic was stale after queue seeding.'}
         $blocker=[System.Data.SqlClient.SqlConnection]::new("Server=$Server,$Port;Database=$caseDatabaseName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30")
         $blocker.Open();$transaction=$blocker.BeginTransaction()
         $lockCommand=$blocker.CreateCommand();$lockCommand.Transaction=$transaction
