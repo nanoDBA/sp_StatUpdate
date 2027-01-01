@@ -202,9 +202,11 @@ FROM dbo.CommandLog AS s WHERE s.CommandType=N'SP_STATUPDATE_START' ORDER BY s.I
 "@
     $plainRow = Get-LastRow $plainState
     $plainMessage = ($plain.Output | ForEach-Object { [string]$_ }) -join ' '
-    $severity16 = @($plain.SeverityClasses | Where-Object { [int]$_ -ge 16 }).Count -gt 0
-    $plainOk = $severity16 -and $plainMessage -like '*Error 8134*' -and $plainRow -and [long]$plainRow.EndCount -eq 1
-    Record 'TCC09-PLAIN_CALL_STILL_ERRORS_AFTER_END_ROW' $plainOk "exit=$($plain.ExitCode) severity_16=$severity16 end_count=$(if($plainRow){$plainRow.EndCount}else{'?'}) error=$plainMessage"
+    $severity16Count = @($plain.SeverityClasses | Where-Object { [int]$_ -ge 16 }).Count
+    $plainOk = $severity16Count -eq 1 -and
+        $plainMessage -like '*failed statistic(s). StopReason=COMPLETED*' -and
+        $plainRow -and [long]$plainRow.EndCount -eq 1
+    Record 'TCC09-PLAIN_CALL_STILL_ERRORS_AFTER_END_ROW' $plainOk "exit=$($plain.ExitCode) severity_16_count=$severity16Count end_count=$(if($plainRow){$plainRow.EndCount}else{'?'}) error=$plainMessage"
 } finally {
     $null = Invoke-Sql -Query "IF OBJECT_ID(N'dbo.QueueStatistic',N'U') IS NOT NULL BEGIN DECLARE @ownedQueueIds table(QueueID int PRIMARY KEY); INSERT INTO @ownedQueueIds SELECT DISTINCT QueueID FROM dbo.QueueStatistic WHERE DatabaseName IN (N'$db',N'$consecutiveDb'); DELETE FROM dbo.QueueStatistic WHERE DatabaseName IN (N'$db',N'$consecutiveDb'); IF OBJECT_ID(N'dbo.Queue',N'U') IS NOT NULL DELETE q FROM dbo.Queue AS q JOIN @ownedQueueIds AS owned ON owned.QueueID=q.QueueID; END; IF DB_ID(N'$db') IS NOT NULL BEGIN ALTER DATABASE [$db] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$db]; END; IF DB_ID(N'$consecutiveDb') IS NOT NULL BEGIN ALTER DATABASE [$consecutiveDb] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$consecutiveDb]; END;"
 }
