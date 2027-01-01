@@ -60,4 +60,20 @@ try {
     Remove-Item -LiteralPath $skipPath -Force -ErrorAction SilentlyContinue
 }
 
-Write-Output 'Release gate health checks: 19 simulated cases passed.'
+$diagnosticPath = Join-Path ([System.IO.Path]::GetTempPath()) ("spstat-health-diag-{0}.json" -f [guid]::NewGuid().ToString('N'))
+$diagnosticEnvironment = [pscustomobject]@{ Password = 'secret-value' }
+function Get-TestProviderDiagnostics {
+    param($Environment)
+    [pscustomobject]@{ ContainerLog = "Agent failed with $($Environment.Password)"; AgentLog = 'service stopped' }
+}
+try {
+    Write-ReleaseGateProviderDiagnostics -Environment $diagnosticEnvironment -Path $diagnosticPath -ProviderCommandName 'Get-TestProviderDiagnostics' | Out-Null
+    $savedDiagnostics = Get-Content -LiteralPath $diagnosticPath -Raw | ConvertFrom-Json
+    Assert-Equal 'provider diagnostics saved' $true $savedDiagnostics.available
+    Assert-Equal 'provider diagnostics keep Agent log' 'service stopped' $savedDiagnostics.details.AgentLog
+    if ((Get-Content -LiteralPath $diagnosticPath -Raw).Contains('secret-value')) { throw 'provider diagnostics leaked the SQL password.' }
+} finally {
+    Remove-Item -LiteralPath $diagnosticPath -Force -ErrorAction SilentlyContinue
+}
+
+Write-Output 'Release gate health checks: 22 simulated cases passed.'

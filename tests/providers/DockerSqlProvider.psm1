@@ -150,4 +150,28 @@ function Stop-SpStatUpdateSqlTestEnvironment {
     Write-Host "sql_provider_cleanup=complete run=$($Environment.RunId)"
 }
 
-Export-ModuleMember -Function Start-SpStatUpdateSqlTestEnvironment,Stop-SpStatUpdateSqlTestEnvironment
+function Get-SpStatUpdateSqlDiagnostics {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Environment)
+
+    $docker = Get-Command docker -ErrorAction Stop
+    $containerLog = @(& $docker.Source logs --tail 100 $Environment.ContainerId 2>&1)
+    $containerLogExitCode = $LASTEXITCODE
+    $agentLogCommand = 'for f in /var/opt/mssql/log/sqlagent.out /var/opt/mssql/log/SQLAGENT.OUT; do if [ -r "$f" ]; then echo "file=$f"; tail -n 100 "$f"; exit 0; fi; done; echo "SQL Server Agent log file unavailable"; exit 0'
+    $agentLog = @(& $docker.Source exec $Environment.ContainerId /bin/sh -c $agentLogCommand 2>&1)
+    $agentLogExitCode = $LASTEXITCODE
+    $containerText = if ($containerLogExitCode -eq 0) { ($containerLog | ForEach-Object { [string]$_ }) -join [Environment]::NewLine } else { "docker logs failed (exit $containerLogExitCode)." }
+    $agentText = if ($agentLogExitCode -eq 0) { ($agentLog | ForEach-Object { [string]$_ }) -join [Environment]::NewLine } else { "Agent log read failed (docker exec exit $agentLogExitCode)." }
+    if ($Environment.Password) {
+        $containerText = $containerText.Replace([string]$Environment.Password, '***')
+        $agentText = $agentText.Replace([string]$Environment.Password, '***')
+    }
+    [pscustomobject]@{
+        ContainerLogTail = $containerText
+        AgentLogTail = $agentText
+        ContainerLogExitCode = $containerLogExitCode
+        AgentLogExitCode = $agentLogExitCode
+    }
+}
+
+Export-ModuleMember -Function Start-SpStatUpdateSqlTestEnvironment,Stop-SpStatUpdateSqlTestEnvironment,Get-SpStatUpdateSqlDiagnostics

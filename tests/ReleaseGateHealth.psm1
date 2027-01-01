@@ -105,4 +105,37 @@ function Write-ReleaseGateHealthSkippedSuite {
     return $record
 }
 
-Export-ModuleMember -Function Get-ReleaseGateProbeFailure,Wait-ReleaseGateReadiness,New-ReleaseGateHealthSkippedSuite,Write-ReleaseGateHealthSkippedSuite
+function Write-ReleaseGateProviderDiagnostics {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Environment,
+        [Parameter(Mandatory)][string]$Path,
+        [string]$ProviderCommandName = 'Get-SpStatUpdateSqlDiagnostics'
+    )
+
+    $record = [ordered]@{
+        captured_at = [DateTimeOffset]::Now.ToString('o')
+        available = $false
+        details = $null
+        error = $null
+    }
+    $providerCommand = Get-Command $ProviderCommandName -ErrorAction SilentlyContinue
+    if (-not $providerCommand) {
+        $record.error = 'SQL provider has no diagnostics command.'
+    } else {
+        try {
+            $record.details = & $providerCommand -Environment $Environment
+            $record.available = $true
+        } catch {
+            $message = [string]$_.Exception.Message
+            if ($Environment.Password) { $message = $message.Replace([string]$Environment.Password, '***') }
+            $record.error = $message
+        }
+    }
+    $json = ConvertTo-Json -InputObject $record -Depth 8
+    if ($Environment.Password) { $json = $json.Replace([string]$Environment.Password, '***') }
+    $json | Set-Content -LiteralPath $Path -Encoding utf8
+    return $record
+}
+
+Export-ModuleMember -Function Get-ReleaseGateProbeFailure,Wait-ReleaseGateReadiness,New-ReleaseGateHealthSkippedSuite,Write-ReleaseGateHealthSkippedSuite,Write-ReleaseGateProviderDiagnostics

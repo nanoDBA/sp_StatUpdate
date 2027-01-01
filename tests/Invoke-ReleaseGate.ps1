@@ -218,6 +218,7 @@ WHERE actual.state_desc IS NULL OR actual.state_desc <> N'ONLINE';
     }
     $readiness = Wait-ReleaseGateReadiness -Probe $probe -ExpectedMaxServerMemoryMb $expectedMemoryLimit -TimeoutSeconds 60 -PollSeconds 2 -QueryTimeoutSeconds 5
     if (-not $readiness.Passed) {
+        Write-ReleaseGateProviderDiagnostics -Environment $environment -Path (Join-Path $resultDirectory 'provider-diagnostics.json') | Out-Null
         $stopPath = Join-Path $resultDirectory 'infrastructure-stop.json'
         [ordered]@{ kind = 'readiness'; reason = $readiness.Reason; before_any_suite = $true; at = [DateTimeOffset]::Now.ToString('o') } |
             ConvertTo-Json -Compress | Set-Content -LiteralPath $stopPath -Encoding utf8
@@ -301,6 +302,7 @@ WHERE actual.state_desc IS NULL OR actual.state_desc <> N'ONLINE';
                 $healthFailure = "SQL health query failed ($($_.Exception.GetType().Name))."
             }
             if ($healthFailure) {
+                Write-ReleaseGateProviderDiagnostics -Environment $environment -Path (Join-Path $resultDirectory 'provider-diagnostics.json') | Out-Null
                 if (-not $runHasFailedChecks) {
                     $stopPath = Join-Path $resultDirectory 'infrastructure-stop.json'
                     [ordered]@{ kind = 'health'; reason = $healthFailure; before_any_suite_failure = $true; after_suite = $suiteName; at = [DateTimeOffset]::Now.ToString('o') } |
