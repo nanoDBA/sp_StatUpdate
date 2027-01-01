@@ -29,6 +29,8 @@ foreach ($case in $misses) {
 
 $healthAgentMiss = [pscustomobject]@{ QuerySucceeded=$true; QueryDurationMs=5; AgentRunning=$false; MaxServerMemoryMb=2048; MasterOnline=$true }
 Assert-Equal 'between-suite Agent miss' 'SQL Server Agent stopped between suites.' (Get-ReleaseGateProbeFailure $healthAgentMiss Health)
+$healthQueryMiss = [pscustomobject]@{ QuerySucceeded=$false; QueryDurationMs=5001; AgentRunning=$true; MaxServerMemoryMb=2048; MasterOnline=$true }
+Assert-Equal 'between-suite query miss' 'SQL liveness query did not answer within 5 seconds.' (Get-ReleaseGateProbeFailure $healthQueryMiss Health)
 
 $probeCount = [pscustomobject]@{ Value = 0 }
 $probe = { $probeCount.Value++; if ($probeCount.Value -eq 1) { $healthAgentMiss } else { $healthy } }.GetNewClosure()
@@ -43,5 +45,6 @@ $skipped = New-ReleaseGateHealthSkippedSuite -SuiteName 'Compile' -Commit ('a' *
 Assert-Equal 'health stop preserves suite slot' 'Compile' $skipped.suites[0].suite
 Assert-Equal 'health stop marks unrun suite skipped' 'SKIPPED' $skipped.suites[0].checks[0].result
 Assert-Equal 'health stop gives exact reason' 'not run: server health probe failed after an earlier suite failure' $skipped.suites[0].checks[0].reason
+Assert-Equal 'health stop marks server unavailable' $false $skipped.server_alive_at_end
 
-Write-Output 'Release gate health checks: 12 simulated cases passed.'
+Write-Output 'Release gate health checks: 14 simulated cases passed.'
