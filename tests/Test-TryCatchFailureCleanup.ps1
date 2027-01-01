@@ -23,9 +23,14 @@ function Invoke-Sql {
     param([string]$Query, [string]$Database = 'master', [int]$Timeout = 300)
     $connectionString = "Server=$Server,$port;Database=$Database;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
     $messages = [System.Collections.ArrayList]::new()
+    $severityClasses = [System.Collections.ArrayList]::new()
     try {
         $connection = [System.Data.SqlClient.SqlConnection]::new($connectionString)
-        $connection.add_InfoMessage({ param($sender, $eventArgs) $null = $messages.Add($eventArgs.Message) })
+        $connection.add_InfoMessage({
+            param($sender, $eventArgs)
+            $null = $messages.Add($eventArgs.Message)
+            foreach ($sqlError in $eventArgs.Errors) { $null = $severityClasses.Add([int]$sqlError.Class) }
+        })
         $connection.FireInfoMessageEventOnUserErrors = $FireInfoMessageEventOnUserErrors
         $connection.Open()
         $command = $connection.CreateCommand()
@@ -35,10 +40,13 @@ function Invoke-Sql {
         $dataSet = [System.Data.DataSet]::new()
         $null = $adapter.Fill($dataSet)
         $connection.Close()
-        return @{ Output = $messages; DataSet = $dataSet; ExitCode = 0 }
+        return @{ Output = $messages; SeverityClasses = $severityClasses; DataSet = $dataSet; ExitCode = 0 }
     } catch {
         $inner = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
-        return @{ Output = @($inner) + $messages; DataSet = $null; ExitCode = 1 }
+        if ($_.Exception -is [System.Data.SqlClient.SqlException]) {
+            foreach ($sqlError in $_.Exception.Errors) { $null = $severityClasses.Add([int]$sqlError.Class) }
+        }
+        return @{ Output = @($inner) + $messages; SeverityClasses = $severityClasses; DataSet = $null; ExitCode = 1 }
     }
 }
 
@@ -167,6 +175,12 @@ SELECT Caught=@caught, EndCount=(SELECT COUNT_BIG(*) FROM dbo.CommandLog WHERE C
 
     $parallel = Invoke-Sql -Query @"
 DECLARE @caught nvarchar(2048)=N'', @before bigint=ISNULL((SELECT MAX(ID) FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_START'),0), @label nvarchar(100)=NULL;
+IF OBJECT_ID(N'dbo.Queue',N'U') IS NULL
+    CREATE TABLE dbo.Queue (
+        QueueID int IDENTITY(1,1) NOT NULL CONSTRAINT PK_Queue PRIMARY KEY CLUSTERED,
+        SchemaName sysname NULL, ObjectName sysname NOT NULL, Parameters nvarchar(max) NULL,
+        QueueStartTime datetime2(7) NULL, SessionID smallint NULL, RequestID int NULL,
+        RequestStartTime datetime NULL, ParameterFingerprint int NULL);
 BEGIN TRY EXEC dbo.sp_StatUpdate @Databases=N'$db', @ModificationThreshold=1, @StatsInParallel=N'Y', @Execute=N'Y', @LogToTable=N'Y'; END TRY
 BEGIN CATCH SET @caught=ERROR_MESSAGE(); END CATCH;
 SELECT TOP(1) @label=ExtendedInfo.value(N'(/Parameters/RunLabel)[1]',N'nvarchar(100)') FROM dbo.CommandLog WHERE ID>@before AND CommandType=N'SP_STATUPDATE_START' ORDER BY ID DESC;
@@ -188,10 +202,11 @@ FROM dbo.CommandLog AS s WHERE s.CommandType=N'SP_STATUPDATE_START' ORDER BY s.I
 "@
     $plainRow = Get-LastRow $plainState
     $plainMessage = ($plain.Output | ForEach-Object { [string]$_ }) -join ' '
-    $plainOk = $plain.ExitCode -ne 0 -and $plainMessage -like '*failed statistic*' -and $plainRow -and [long]$plainRow.EndCount -eq 1
-    Record 'TCC09-PLAIN_CALL_STILL_ERRORS_AFTER_END_ROW' $plainOk "exit=$($plain.ExitCode) end_count=$(if($plainRow){$plainRow.EndCount}else{'?'}) error=$plainMessage"
+    $severity16 = @($plain.SeverityClasses | Where-Object { [int]$_ -ge 16 }).Count -gt 0
+    $plainOk = $severity16 -and $plainMessage -like '*Error 8134*' -and $plainRow -and [long]$plainRow.EndCount -eq 1
+    Record 'TCC09-PLAIN_CALL_STILL_ERRORS_AFTER_END_ROW' $plainOk "exit=$($plain.ExitCode) severity_16=$severity16 end_count=$(if($plainRow){$plainRow.EndCount}else{'?'}) error=$plainMessage"
 } finally {
-    $null = Invoke-Sql -Query "IF DB_ID(N'$db') IS NOT NULL BEGIN ALTER DATABASE [$db] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$db]; END; IF DB_ID(N'$consecutiveDb') IS NOT NULL BEGIN ALTER DATABASE [$consecutiveDb] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$consecutiveDb]; END; DELETE FROM dbo.QueueStatistic WHERE DatabaseName IN (N'$db',N'$consecutiveDb');"
+    $null = Invoke-Sql -Query "IF OBJECT_ID(N'dbo.QueueStatistic',N'U') IS NOT NULL BEGIN DECLARE @ownedQueueIds table(QueueID int PRIMARY KEY); INSERT INTO @ownedQueueIds SELECT DISTINCT QueueID FROM dbo.QueueStatistic WHERE DatabaseName IN (N'$db',N'$consecutiveDb'); DELETE FROM dbo.QueueStatistic WHERE DatabaseName IN (N'$db',N'$consecutiveDb'); IF OBJECT_ID(N'dbo.Queue',N'U') IS NOT NULL DELETE q FROM dbo.Queue AS q JOIN @ownedQueueIds AS owned ON owned.QueueID=q.QueueID; END; IF DB_ID(N'$db') IS NOT NULL BEGIN ALTER DATABASE [$db] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$db]; END; IF DB_ID(N'$consecutiveDb') IS NOT NULL BEGIN ALTER DATABASE [$consecutiveDb] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$consecutiveDb]; END;"
 }
 
 $failed = @($results | Where-Object Result -eq 'FAIL').Count
