@@ -40,8 +40,15 @@ Version:    3.12.12.2027.01.01 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
 
-History:    3.12.12.2027.01.01 - Statistic failures now finish run logging and
-                            cleanup before raising the final error. OUTPUT
+History:    3.12.12.2027.01.01 - Before this release, a caller TRY/CATCH
+                            received the first statistic error before the run
+                            wrote its END row, closed the failed log row,
+                            updated remaining statistics, or released a
+                            parallel claim. Now each failure is still printed
+                            and logged, and the procedure raises one final
+                            error after run logging and cleanup. A caller
+                            without TRY/CATCH receives one final error instead
+                            of one error per failed statistic. OUTPUT
                             parameters remain unavailable when the caller
                             catches that error.
             3.12.11.2026.12.31 - Before this release, the 15-minute no-progress
