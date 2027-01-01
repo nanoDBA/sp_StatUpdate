@@ -159,25 +159,33 @@ try {
     $Password = [string]$environment.Password
     $env:SPSTATUPDATE_TEST_SQL_PASSWORD = $Password
 
-    $agentConnection = [System.Data.SqlClient.SqlConnection]::new(
-        "Server=$Server,$Port;Database=master;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Connection Timeout=30;Pooling=false"
-    )
-    try {
-        $agentConnection.Open()
-        $agentCommand = $agentConnection.CreateCommand()
+    $agentStatus = $null
+    $agentDeadline = [DateTime]::UtcNow.AddSeconds(60)
+    do {
+        $agentConnection = [System.Data.SqlClient.SqlConnection]::new(
+            "Server=$Server,$Port;Database=master;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Connection Timeout=5;Pooling=false"
+        )
         try {
-            $agentCommand.CommandText = @'
+            $agentConnection.Open()
+            $agentCommand = $agentConnection.CreateCommand()
+            try {
+                $agentCommand.CommandTimeout = 5
+                $agentCommand.CommandText = @'
 SELECT status_desc
 FROM sys.dm_server_services
 WHERE servicename LIKE N'SQL Server Agent%';
 '@
-            $agentStatus = [string]$agentCommand.ExecuteScalar()
+                $agentStatus = [string]$agentCommand.ExecuteScalar()
+            } finally {
+                $agentCommand.Dispose()
+            }
         } finally {
-            $agentCommand.Dispose()
+            $agentConnection.Dispose()
         }
-    } finally {
-        $agentConnection.Dispose()
-    }
+        if ($agentStatus -cne 'Running' -and [DateTime]::UtcNow -lt $agentDeadline) {
+            Start-Sleep -Seconds ([Math]::Min(2, [Math]::Max(0, ($agentDeadline - [DateTime]::UtcNow).TotalSeconds)))
+        }
+    } while ($agentStatus -cne 'Running' -and [DateTime]::UtcNow -lt $agentDeadline)
     if ($agentStatus -cne 'Running') {
         throw 'SQL Server Agent is not running; suites were not started.'
     }
