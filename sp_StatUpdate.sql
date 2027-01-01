@@ -13402,7 +13402,7 @@ OPTION (RECOMPILE);';
             + N' failed statistic(s). StopReason=' + ISNULL(@stop_reason, N'unknown')
             + N'; first error ' + ISNULL(CONVERT(nvarchar(10), @first_failure_error_number), N'unknown')
             + N': ' + LEFT(ISNULL(@first_failure_error_message, N'unknown'), 1800);
-        RAISERROR(@final_failure_message, 16, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 16, 1, @final_failure_message) WITH NOWAIT;
     END;
 
     RETURN @return_code;
