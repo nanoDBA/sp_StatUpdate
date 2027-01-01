@@ -42,6 +42,10 @@ jobs:
         run: |
           python .github/scripts/test_check_sql_nested_comments.py
           python .github/scripts/check_sql_nested_comments.py
+      - name: Check RAISERROR message formats
+        run: |
+          python .github/scripts/test_check_raiserror_format.py
+          python .github/scripts/check_raiserror_format.py sp_StatUpdate.sql sp_StatUpdate_Diag.sql
       - name: Parse PowerShell test scripts
         shell: pwsh
         run: |

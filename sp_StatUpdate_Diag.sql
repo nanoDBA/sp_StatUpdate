@@ -36,7 +36,10 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    2026.12.31.1 (CalVer: YYYY.MM.DD; same-day patches append .1, .2, etc.)
+Version:    2027.01.01.1 (CalVer: YYYY.MM.DD; same-day patches append .1, .2, etc.)
+            2027.01.01.1 - Pass assembled diagnostic messages as data to
+                           RAISERROR so percent signs in names and findings
+                           cannot be interpreted as format placeholders.
             2026.12.31.1 - Recognize queue lookup and mop-up discovery and
                            publication failures in recurring warning analysis.
 
@@ -956,7 +959,7 @@ BEGIN
     ============================================================================
     */
     DECLARE
-        @procedure_version varchar(20) = '2026.12.31.1',   /* orchestrator bumps this */
+        @procedure_version varchar(20) = '2027.01.01.1',   /* orchestrator bumps this */
         @procedure_version_date datetime = '20261231';     /* orchestrator bumps this */
 
     SET @Version = @procedure_version;
@@ -1564,7 +1567,7 @@ BEGIN
         IF @override_reliability IS NOT NULL SET @override_msg = @override_msg + N' RELIABILITY=' + CASE @override_reliability WHEN 'X' THEN N'IGNORE' ELSE @override_reliability END;
         IF @override_speed       IS NOT NULL SET @override_msg = @override_msg + N' SPEED=' + CASE @override_speed       WHEN 'X' THEN N'IGNORE' ELSE @override_speed       END;
         IF @override_workload    IS NOT NULL SET @override_msg = @override_msg + N' WORKLOAD=' + CASE @override_workload    WHEN 'X' THEN N'IGNORE' ELSE @override_workload    END;
-        RAISERROR(@override_msg, 10, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 10, 1, @override_msg) WITH NOWAIT;
 
         DECLARE @weight_msg nvarchar(500) = N'Effective weights: COMPLETION='
             + CONVERT(nvarchar(10), CONVERT(integer, @weight_completion * 100))
@@ -1572,7 +1575,7 @@ BEGIN
             + N', SPEED=' + CONVERT(nvarchar(10), CONVERT(integer, @weight_speed * 100))
             + N', WORKLOAD=' + CONVERT(nvarchar(10), CONVERT(integer, @weight_workload * 100))
             + N' (sum=100)';
-        RAISERROR(@weight_msg, 10, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 10, 1, @weight_msg) WITH NOWAIT;
     END;
 
     IF @Debug = 1
@@ -2896,7 +2899,7 @@ BEGIN
                     EXECUTE sp_executesql @map_sql;
 
                     SET @map_safe_name = N'  Obfuscation map saved to ' + @map_safe_name;
-                    RAISERROR(@map_safe_name, 10, 1) WITH NOWAIT;
+                    RAISERROR(N'%s', 10, 1, @map_safe_name) WITH NOWAIT;
                 END TRY
                 BEGIN CATCH
                     /* INSERT...EXEC context prevents writes to persistent tables.
@@ -2990,7 +2993,7 @@ BEGIN
                     + N' across '
                     + CONVERT(nvarchar(10), (SELECT COUNT(*) FROM #forced_plans WHERE DatabaseName = @fp_db))
                     + N' object(s)';
-                RAISERROR(@fp_count_msg, 10, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 10, 1, @fp_count_msg) WITH NOWAIT;
             END;
             END; /* END IF DB_ID(@fp_db) IS NOT NULL */
 
@@ -4404,9 +4407,9 @@ BEGIN
 
             DECLARE @w6_msg nvarchar(500) =
                 N'  [WARNING] W6: Excessive overhead -- ' + CONVERT(nvarchar(10), @w6_overhead_runs)
-                + N' run(s) with >40%% overhead (worst: ' + @w6_worst_label
-                + N' at ' + CONVERT(nvarchar(10), @w6_worst_pct) + N'%%)';
-            RAISERROR(@w6_msg, 10, 1) WITH NOWAIT;
+                + N' run(s) with >40% overhead (worst: ' + @w6_worst_label
+                + N' at ' + CONVERT(nvarchar(10), @w6_worst_pct) + N'%)';
+            RAISERROR(N'%s', 10, 1, @w6_msg) WITH NOWAIT;
         END;
     END;
 
@@ -7985,12 +7988,12 @@ BEGIN
         DECLARE @cline nvarchar(2000);
 
         RAISERROR(N'', 10, 1) WITH NOWAIT;
-        RAISERROR(@cbar, 10, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 10, 1, @cbar) WITH NOWAIT;
         SET @cline = @a_hdr + N' sp_StatUpdate_Diag - Executive Dashboard' + @a_reset;
-        RAISERROR(@cline, 10, 1) WITH NOWAIT;
-        RAISERROR(@cbar, 10, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 10, 1, @cline) WITH NOWAIT;
+        RAISERROR(N'%s', 10, 1, @cbar) WITH NOWAIT;
         SET @cline = @a_dim + N' CATEGORY          GRADE  SCORE  HEALTH                 HEADLINE' + @a_reset;
-        RAISERROR(@cline, 10, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 10, 1, @cline) WITH NOWAIT;
 
         DECLARE @d_cat nvarchar(30), @d_grade varchar(2), @d_score integer, @d_head nvarchar(4000);
         DECLARE @gcolor nvarchar(12), @filled integer;
@@ -8013,19 +8016,18 @@ BEGIN
                        + @a_white + RIGHT(REPLICATE(N' ', 3) + ISNULL(CONVERT(nvarchar(3), @d_score), N'-'), 3) + @a_reset + N'  '
                        + @gcolor + REPLICATE(@full, @filled) + @a_dim + REPLICATE(@shade, 20 - @filled) + @a_reset + N'  '
                        + LEFT(@d_head, 60);
-            SET @cline = REPLACE(@cline, N'%', N'%%');
-            RAISERROR(@cline, 10, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @cline) WITH NOWAIT;
             FETCH NEXT FROM dash_cur INTO @d_cat, @d_grade, @d_score, @d_head;
         END;
         CLOSE dash_cur; DEALLOCATE dash_cur;
-        RAISERROR(@cbar, 10, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 10, 1, @cbar) WITH NOWAIT;
 
         IF EXISTS (SELECT 1 FROM #recommendations)
         BEGIN
             RAISERROR(N'', 10, 1) WITH NOWAIT;
             SET @cline = @a_hdr + N' sp_StatUpdate_Diag - Recommendations' + @a_reset;
-            RAISERROR(@cline, 10, 1) WITH NOWAIT;
-            RAISERROR(@cbar, 10, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @cline) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @cbar) WITH NOWAIT;
             DECLARE @r_sev nvarchar(20), @r_find nvarchar(4000), @r_ex nvarchar(4000);
             DECLARE @scolor nvarchar(12);
             DECLARE rec_cur CURSOR LOCAL FAST_FORWARD FOR
@@ -8038,18 +8040,16 @@ BEGIN
             BEGIN
                 SET @scolor = CASE @r_sev WHEN N'CRITICAL' THEN @a_red WHEN N'WARNING' THEN @a_yellow WHEN N'INFO' THEN @a_cyan ELSE @a_dim END;
                 SET @cline = N' ' + @scolor + CONVERT(nchar(9), @r_sev) + @a_reset + N' ' + LEFT(@r_find, 100);
-                SET @cline = REPLACE(@cline, N'%', N'%%');
-                RAISERROR(@cline, 10, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 10, 1, @cline) WITH NOWAIT;
                 IF @r_ex IS NOT NULL
                 BEGIN
                     SET @cline = N'          ' + @a_green + LEFT(@r_ex, 120) + @a_reset;
-                    SET @cline = REPLACE(@cline, N'%', N'%%');
-                    RAISERROR(@cline, 10, 1) WITH NOWAIT;
+                    RAISERROR(N'%s', 10, 1, @cline) WITH NOWAIT;
                 END;
                 FETCH NEXT FROM rec_cur INTO @r_sev, @r_find, @r_ex;
             END;
             CLOSE rec_cur; DEALLOCATE rec_cur;
-            RAISERROR(@cbar, 10, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @cbar) WITH NOWAIT;
         END;
         RAISERROR(N'', 10, 1) WITH NOWAIT;
     END;

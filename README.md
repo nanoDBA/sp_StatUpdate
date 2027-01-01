@@ -933,11 +933,12 @@ EXEC dbo.sp_StatUpdate
 
 ## Version History 📜
 
-**Current version:** `3.12.12.2027.01.01` (proc) &nbsp;·&nbsp; `2026.12.31.1` (diag)
+**Current version:** `3.12.13.2027.01.01` (proc) &nbsp;·&nbsp; `2027.01.01.1` (diag)
 
 <details>
 <summary><strong>📜 Show full changelog (60+ releases)</strong></summary>
 
+- **3.12.13.2027.01.01 / Diag 2027.01.01.1** - Before this release, assembled messages with percent signs could be interpreted as `RAISERROR` format text, causing errors or lost warnings. Both procedures now pass message text through a fixed `%s` format and format existing substitutions first. A full-log probe now confirms the log-space warning, warning code, and fail-fast stop are reported together.
 - **3.12.12.2027.01.01** - Before this release, the first failed statistic raised an error directly into the caller's `TRY/CATCH`; the run stopped before writing its END row, closing the failed statistic's log row, processing later statistics, or releasing a parallel claim. Now each failure is still printed and logged, and the procedure raises one error after finalization. A caller's `TRY/CATCH` therefore sees the error only after the run is recorded and cleanup is complete. A caller without `TRY/CATCH` receives one final error instead of one error per failed statistic. OUTPUT parameters are not returned when the caller catches that error.
 - **3.12.11.2026.12.31** - Before this release, the 15-minute no-progress timeout could release a table claim while its worker was still updating statistics there. A second worker could then update the same table, and the first worker could report `QUEUE_CLAIM_LOST`. The claim now stays with its owner while that exact table update runs, including while it is blocked; other stale claims are still released, and waiting workers report `QUEUE_HELD_BY_PEERS`.
 - **3.12.10.2026.12.31** - Mop-up discovery and parallel queue publication failures now return an error instead of appearing successful. Queue publication is atomic, so a failed insert preserves previously completed rows and leaves no partial mop-up rows. Diagnostic warning analysis recognizes the new failure codes and queue-claim errors.

@@ -36,11 +36,19 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    3.12.12.2027.01.01 (Major.Minor.Patch.YYYY.MM.DD)
+Version:    3.12.13.2027.01.01 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
 
-History:    3.12.12.2027.01.01 - Before this release, a caller TRY/CATCH
+History:    3.12.13.2027.01.01 - Before this release, assembled messages
+                            containing a percent sign could be interpreted
+                            as RAISERROR format text, causing errors or lost
+                            warnings. Both procedures now pass message text
+                            through a fixed %s format; existing substitutions
+                            are formatted before the call. The log-space guard
+                            now reports its warning, warning code and fail-fast
+                            stop when a fixed-size log exceeds its threshold.
+            3.12.12.2027.01.01 - Before this release, a caller TRY/CATCH
                             received the first statistic error before the run
                             wrote its END row, closed the failed log row,
                             updated remaining statistics, or released a
@@ -1192,7 +1200,7 @@ BEGIN
     SET CONCAT_NULL_YIELDS_NULL ON;
 
     DECLARE
-        @procedure_version varchar(20) = '3.12.12.2027.01.01',
+        @procedure_version varchar(20) = '3.12.13.2027.01.01',
         @procedure_version_date datetime = '20270101',
         @procedure_name sysname = OBJECT_NAME(@@PROCID),
         @procedure_schema sysname = OBJECT_SCHEMA_NAME(@@PROCID);
@@ -2254,7 +2262,7 @@ BEGIN
             DECLARE @commandlog_warn nvarchar(1000) =
                 N'WARNING: dbo.CommandLog schema may be incompatible. Expected columns missing: '
                 + @commandlog_missing_cols + N'. Logging may fail.';
-            RAISERROR(@commandlog_warn, 10, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @commandlog_warn) WITH NOWAIT;
         END;
 
         /*
@@ -3090,7 +3098,7 @@ BEGIN
             N'&apos;', N''''),
             N'&amp;', N'&');
 
-        RAISERROR(@all_errors, 16, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 16, 1, @all_errors) WITH NOWAIT;
         RAISERROR(N'', 10, 1) WITH NOWAIT;
         RAISERROR(N'Documentation: https://ola.hallengren.com/sql-server-index-and-statistics-maintenance.html', 10, 1) WITH NOWAIT;
 
@@ -3588,10 +3596,10 @@ BEGIN
     /*#endregion*/
 
     RAISERROR(N'', 10, 1) WITH NOWAIT;
-    RAISERROR(@bar_line, 10, 1) WITH NOWAIT;
+    RAISERROR(N'%s', 10, 1, @bar_line) WITH NOWAIT;
     SET @ansi_line = @a_hdr + N' sp_StatUpdate - Priority-Based Statistics Maintenance' + @a_reset;
-    RAISERROR(@ansi_line, 10, 1) WITH NOWAIT;
-    RAISERROR(@bar_line, 10, 1) WITH NOWAIT;
+    RAISERROR(N'%s', 10, 1, @ansi_line) WITH NOWAIT;
+    RAISERROR(N'%s', 10, 1, @bar_line) WITH NOWAIT;
     RAISERROR(N'', 10, 1) WITH NOWAIT;
     RAISERROR(N'Server:      %s', 10, 1, @server_name) WITH NOWAIT;
     RAISERROR(N'Version:     %s', 10, 1, @product_version) WITH NOWAIT;
@@ -3765,8 +3773,8 @@ BEGIN
         RAISERROR(N'  @CriticalTables          = %s', 10, 1, @CriticalTables) WITH NOWAIT;
     IF @CriticalSamplePercent IS NOT NULL
     BEGIN
-        DECLARE @ct_sample_msg nvarchar(200) = N'  @CriticalSamplePercent   = ' + CONVERT(nvarchar(10), @CriticalSamplePercent) + N'%%';
-        RAISERROR(@ct_sample_msg, 10, 1) WITH NOWAIT;
+        DECLARE @ct_sample_msg nvarchar(200) = N'  @CriticalSamplePercent   = ' + CONVERT(nvarchar(10), @CriticalSamplePercent) + N'%';
+        RAISERROR(N'%s', 10, 1, @ct_sample_msg) WITH NOWAIT;
     END;
     IF @CriticalTablesFirst = N'Y'
         RAISERROR(N'  @CriticalTablesFirst     = Y', 10, 1) WITH NOWAIT;
@@ -3960,7 +3968,7 @@ BEGIN
                    ELSE N''
               END
             + N' (#208, #247)';
-        RAISERROR(@container_warn, 10, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 10, 1, @container_warn) WITH NOWAIT;
         SET @warnings += N'CONTAINER_MEMORY: OOMKill risk -- host RAM '
             + CONVERT(nvarchar(20), @host_ram_gb) + N' GB, process RSS '
             + CONVERT(nvarchar(20), @process_rss_mb) + N' MB; configure max server memory from cgroup limit; ';
@@ -3993,24 +4001,25 @@ BEGIN
         IF LEN(@tf_warnings) > 0
         BEGIN
             SET @ansi_line = @a_hdr + N'Statistics-Relevant Trace Flags: ' + @a_reset + @a_green + N'Active' + @a_reset;
-            RAISERROR(@ansi_line, 10, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @ansi_line) WITH NOWAIT;
             SET @ansi_line = @a_green + N'  %s' + @a_reset;
-            RAISERROR(@ansi_line, 10, 1, @tf_warnings) WITH NOWAIT;
+            SET @ansi_line = FORMATMESSAGE(@ansi_line, @tf_warnings);
+            RAISERROR(N'%s', 10, 1, @ansi_line) WITH NOWAIT;
         END
         ELSE
         BEGIN
             SET @ansi_line = @a_hdr + N'Statistics-Relevant Trace Flags: ' + @a_reset + @a_dim + N'None active' + @a_reset;
-            RAISERROR(@ansi_line, 10, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @ansi_line) WITH NOWAIT;
         END;
 
         RAISERROR(N'', 10, 1) WITH NOWAIT;
         SET @ansi_line = @a_hdr + N'Environment (hardware context):' + @a_reset;
-        RAISERROR(@ansi_line, 10, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 10, 1, @ansi_line) WITH NOWAIT;
         DECLARE @hw_memory_gb bigint = @hw_memory_mb / 1024;
         SET @ansi_line = N'  CPU cores: ' + @a_white + N'%d' + @a_reset + N' (visible schedulers: ' + @a_white + N'%d' + @a_reset
             + N'), NUMA nodes: ' + @a_white + N'%d' + @a_reset + N', Uptime: ' + @a_white + N'%d' + @a_reset + N' hours (SQL Server)';
-        RAISERROR(@ansi_line, 10, 1,
-            @hw_cpu_count, @visible_schedulers, @hw_numa_nodes, @hw_uptime_hours) WITH NOWAIT;
+        SET @ansi_line = FORMATMESSAGE(@ansi_line, @hw_cpu_count, @visible_schedulers, @hw_numa_nodes, @hw_uptime_hours);
+        RAISERROR(N'%s', 10, 1, @ansi_line) WITH NOWAIT;
         DECLARE
             @proc_memory_mb bigint = @process_memory_kb / 1024,
             @proc_memory_gb bigint = @process_memory_kb / 1024 / 1024;
@@ -4099,18 +4108,20 @@ BEGIN
             IF @ag_redo_initial_mb IS NOT NULL
             BEGIN
                 SET @ansi_line = N'  AG redo queue:   ' + @a_green + N'%I64d MB' + @a_reset + N' (max across secondaries at startup)';
-                RAISERROR(@ansi_line, 10, 1, @ag_redo_initial_mb) WITH NOWAIT;
+                SET @ansi_line = FORMATMESSAGE(@ansi_line, @ag_redo_initial_mb);
+                RAISERROR(N'%s', 10, 1, @ansi_line) WITH NOWAIT;
             END
             ELSE
             BEGIN
                 SET @ansi_line = N'  AG primary:      ' + @a_green + N'Yes' + @a_reset + N' (secondaries offline or no redo data)';
-                RAISERROR(@ansi_line, 10, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 10, 1, @ansi_line) WITH NOWAIT;
             END;
         END;
         IF @tempdb_free_mb IS NOT NULL
         BEGIN
             SET @ansi_line = N'  Tempdb free:     ' + @a_green + N'%I64d MB' + @a_reset;
-            RAISERROR(@ansi_line, 10, 1, @tempdb_free_mb) WITH NOWAIT;
+            SET @ansi_line = FORMATMESSAGE(@ansi_line, @tempdb_free_mb);
+            RAISERROR(N'%s', 10, 1, @ansi_line) WITH NOWAIT;
         END;
     END;
 
@@ -4139,7 +4150,7 @@ BEGIN
                          N'] caps MAX_DOP=' + CONVERT(nvarchar(10), @effective_max_dop)
                 END +
                 N'. @MaxDOP hint will be silently capped by SQL Server.';
-            RAISERROR(@rg_warn, 10, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @rg_warn) WITH NOWAIT;
 
             SET @WarningsOut = ISNULL(@WarningsOut, N'') +
                 N'RG_MAXDOP_CAP: RG caps @MaxDOP from ' + CONVERT(nvarchar(10), @MaxDOP) +
@@ -4168,7 +4179,7 @@ BEGIN
             N'ADVISORY: LockTimeout=' + CONVERT(nvarchar(10), ISNULL(@i_lock_timeout, -1))
             + N's and MaxConsecutiveFailures=1 -- the first lock wait on any stat will '
             + N'immediately abort the entire run.  Consider raising LockTimeout or MaxConsecutiveFailures.';
-        RAISERROR(@danger_combo_msg, 10, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 10, 1, @danger_combo_msg) WITH NOWAIT;
     END;
 
     RAISERROR(N'', 10, 1) WITH NOWAIT;
@@ -4525,8 +4536,8 @@ BEGIN
             DECLARE @lr_msg nvarchar(500);
             SET @lr_msg = N'Adaptive Sampling: Found ' + CONVERT(nvarchar(10), @long_running_count) +
                           N' stats with historical duration >= ' + CONVERT(nvarchar(10), @i_long_running_threshold_min) +
-                          N' min (will use ' + CONVERT(nvarchar(10), @i_long_running_sample_pct) + N'%% sample)';
-            RAISERROR(@lr_msg, 10, 1) WITH NOWAIT;
+                          N' min (will use ' + CONVERT(nvarchar(10), @i_long_running_sample_pct) + N'% sample)';
+            RAISERROR(N'%s', 10, 1, @lr_msg) WITH NOWAIT;
             RAISERROR(N'', 10, 1) WITH NOWAIT;
         END;
     END;
@@ -4639,7 +4650,7 @@ BEGIN
                        ELSE N' (no plan_forcing_type filter -- column absent, pre-2017)'
                   END
                 + N'.';
-            RAISERROR(@fb_msg, 10, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @fb_msg) WITH NOWAIT;
         END;
 
         DECLARE fb_db_cursor CURSOR LOCAL FAST_FORWARD FOR
@@ -4687,7 +4698,7 @@ BEGIN
                         + CONVERT(nvarchar(10), @fb_rowcount)
                         + N' forced plan(s) in ['
                         + @fb_db + N'].';
-                    RAISERROR(@fb_msg, 10, 1) WITH NOWAIT;
+                    RAISERROR(N'%s', 10, 1, @fb_msg) WITH NOWAIT;
                 END;
             END TRY
             BEGIN CATCH
@@ -4697,7 +4708,7 @@ BEGIN
                 BEGIN
                     SET @fb_msg = N'  QS forced-plan baseline: skipped ['
                         + @fb_db + N'] (' + ERROR_MESSAGE() + N')';
-                    RAISERROR(@fb_msg, 10, 1) WITH NOWAIT;
+                    RAISERROR(N'%s', 10, 1, @fb_msg) WITH NOWAIT;
                 END;
             END CATCH;
 
@@ -4716,7 +4727,7 @@ BEGIN
                 + N' forced plan(s) across '
                 + CONVERT(nvarchar(10), @fb_db_count)
                 + N' database(s) (post-run delta check enabled).';
-            RAISERROR(@fb_msg, 10, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @fb_msg) WITH NOWAIT;
             RAISERROR(N'', 10, 1) WITH NOWAIT;
         END
         ELSE IF @Debug = 1
@@ -4724,7 +4735,7 @@ BEGIN
             SET @fb_msg = N'  QS forced-plan baseline: 0 forced plans found across '
                 + CONVERT(nvarchar(10), @fb_dbs_scanned)
                 + N' database(s) (delta check will be a no-op).';
-            RAISERROR(@fb_msg, 10, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @fb_msg) WITH NOWAIT;
         END;
     END;
 
@@ -4980,7 +4991,7 @@ OPTION (RECOMPILE);';
                 SET @ds_skip_msg =
                     N'  WARNING: Skipping database ' + QUOTENAME(@CurrentDatabaseName) +
                     N' - ' + ERROR_MESSAGE();
-                RAISERROR(@ds_skip_msg, 10, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 10, 1, @ds_skip_msg) WITH NOWAIT;
                 /* #204: Add per-database skip to @WarningsOut */
                 SET @warnings += N'DB_SKIPPED: ' + @CurrentDatabaseName + N'; ';
                 SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'DB_SKIPPED';
@@ -5119,7 +5130,7 @@ OPTION (RECOMPILE);';
     IF @mode = N'DISCOVERY' AND @skip_discovery = 0
     BEGIN
         SET @ansi_line = @a_dim + N'Discovering qualifying statistics via DMV...' + @a_reset;
-        RAISERROR(@ansi_line, 10, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 10, 1, @ansi_line) WITH NOWAIT;
 
         DECLARE
             @discovery_sql nvarchar(max) = N'',
@@ -5654,7 +5665,7 @@ OPTION (RECOMPILE);';
                             FOR XML PATH(N''''), TYPE
                         ).value(N''.'', N''nvarchar(4000)''), 1, 2, N'''');
                     IF @phase_loss_all IS NOT NULL
-                        RAISERROR(@phase_loss_all, 10, 1) WITH NOWAIT;
+                        RAISERROR(N''%s'', 10, 1, @phase_loss_all) WITH NOWAIT;
                 END;
 
                 /*
@@ -5844,7 +5855,7 @@ OPTION (RECOMPILE);';
                             N''    Phase 4: NEVER_UPDATED rescue qualified '' +
                             CONVERT(nvarchar(20), @fresh_qualified) +
                             N'' fresh stat(s) on populated tables (gh-550)'';
-                        RAISERROR(@fresh_msg, 10, 1) WITH NOWAIT;
+                        RAISERROR(N''%s'', 10, 1, @fresh_msg) WITH NOWAIT;
                     END;
                 END;
 
@@ -6136,7 +6147,7 @@ OPTION (RECOMPILE);';
                                 SET @qs_ro_msg += N'' -- database reached its disk size limit'';
                         END;
                         SET @qs_ro_msg += N'' -- priority data may be stale'';
-                        RAISERROR(@qs_ro_msg, 10, 1) WITH NOWAIT;
+                        RAISERROR(N''%s'', 10, 1, @qs_ro_msg) WITH NOWAIT;
                     END;
 
                     /* o2md: query_capture_mode NONE/CUSTOM silently bias which queries QS
@@ -6156,7 +6167,7 @@ OPTION (RECOMPILE);';
                         DECLARE @qs_ret_warn nvarchar(500) = N''    Warning: @i_qs_recent_hours=''
                             + CONVERT(nvarchar(10), @i_qs_recent_hours_param) + N''h exceeds QS retention ''
                             + CONVERT(nvarchar(10), @qs_retention_days * 24) + N''h -- enrichment may return no data'';
-                        RAISERROR(@qs_ret_warn, 10, 1) WITH NOWAIT;
+                        RAISERROR(N''%s'', 10, 1, @qs_ret_warn) WITH NOWAIT;
                     END;
 
                     /*
@@ -6806,7 +6817,7 @@ OPTION (RECOMPILE);';
                     BEGIN
                         DECLARE @rls_msg nvarchar(500) = N'    RLS: ' + CONVERT(nvarchar(10), @rls_table_count)
                             + N' table(s) with Row-Level Security -- histogram quality may vary by execution context';
-                        RAISERROR(@rls_msg, 10, 1) WITH NOWAIT;
+                        RAISERROR(N'%s', 10, 1, @rls_msg) WITH NOWAIT;
                         SET @warnings += N'RLS_DETECTED: ' + @CurrentDatabaseName + N'(' + CONVERT(nvarchar(10), @rls_table_count) + N' tables); ';
                         SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'RLS_DETECTED';
                     END;
@@ -6845,7 +6856,7 @@ OPTION (RECOMPILE);';
                     BEGIN
                         DECLARE @wide_msg nvarchar(500) = N'    Wide Stats: ' + CONVERT(nvarchar(10), @wide_stat_count)
                             + N' statistic(s) with >8 columns -- FULLSCAN may use significant tempdb/memory';
-                        RAISERROR(@wide_msg, 10, 1) WITH NOWAIT;
+                        RAISERROR(N'%s', 10, 1, @wide_msg) WITH NOWAIT;
                     END;
                 END TRY
                 BEGIN CATCH
@@ -6882,7 +6893,7 @@ OPTION (RECOMPILE);';
                     BEGIN
                         DECLARE @filter_msg nvarchar(500) = N'    Filter Mismatch: ' + CONVERT(nvarchar(10), @filter_mismatch_count)
                             + N' stat(s) with stale filter_definition (differs from index filter)';
-                        RAISERROR(@filter_msg, 10, 1) WITH NOWAIT;
+                        RAISERROR(N'%s', 10, 1, @filter_msg) WITH NOWAIT;
                         SET @warnings += N'FILTER_MISMATCH: ' + @CurrentDatabaseName + N'(' + CONVERT(nvarchar(10), @filter_mismatch_count) + N'); ';
                         SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'FILTER_MISMATCH';
                     END;
@@ -6916,7 +6927,7 @@ OPTION (RECOMPILE);';
                     BEGIN
                         DECLARE @cs_msg nvarchar(500) = N'    Columnstore: ' + CONVERT(nvarchar(10), @cs_table_count)
                             + N' table(s) with columnstore indexes -- modification_counter may underreport after bulk loads';
-                        RAISERROR(@cs_msg, 10, 1) WITH NOWAIT;
+                        RAISERROR(N'%s', 10, 1, @cs_msg) WITH NOWAIT;
                         SET @warnings += N'COLUMNSTORE_TABLES: ' + CONVERT(nvarchar(10), @cs_table_count) + N' table(s) with columnstore indexes; ';
                         SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'COLUMNSTORE_TABLES';
                     END;
@@ -6948,7 +6959,7 @@ OPTION (RECOMPILE);';
                     BEGIN
                         DECLARE @comp_msg nvarchar(500) = N'    Compressed: ' + CONVERT(nvarchar(10), @compressed_table_count)
                             + N' table(s) -- @i_min_page_count uses compressed page counts (actual data may be larger)';
-                        RAISERROR(@comp_msg, 10, 1) WITH NOWAIT;
+                        RAISERROR(N'%s', 10, 1, @comp_msg) WITH NOWAIT;
                         SET @warnings += N'COMPRESSED_TABLES: ' + CONVERT(nvarchar(10), @compressed_table_count) + N' table(s) with compression -- @i_min_page_count uses compressed page counts; ';
                     END;
                 END TRY
@@ -6981,7 +6992,7 @@ OPTION (RECOMPILE);';
                     BEGIN
                         DECLARE @cc_msg nvarchar(500) = N'    Computed Cols: ' + CONVERT(nvarchar(10), @cc_count)
                             + N' stat(s) on non-persisted computed columns -- higher scan cost';
-                        RAISERROR(@cc_msg, 10, 1) WITH NOWAIT;
+                        RAISERROR(N'%s', 10, 1, @cc_msg) WITH NOWAIT;
                     END;
                 END TRY
                 BEGIN CATCH
@@ -7274,7 +7285,7 @@ OPTION (RECOMPILE);';
             SET @temporal_msg = N'Temporal co-schedule: Added ' +
                 CONVERT(nvarchar(10), @temporal_coscheduled) +
                 N' history table stat(s) for consistency';
-            RAISERROR(@temporal_msg, 10, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @temporal_msg) WITH NOWAIT;
 
             /* Assign priority to co-scheduled stats -- place them right after their parent tables */
             UPDATE stp
@@ -7355,7 +7366,8 @@ OPTION (RECOMPILE);';
     BEGIN
         RAISERROR(N'', 10, 1) WITH NOWAIT;
         SET @ansi_line = N'Found ' + @a_white + N'%d' + @a_reset + N' qualifying statistics:';
-        RAISERROR(@ansi_line, 10, 1, @total_stats) WITH NOWAIT;
+        SET @ansi_line = FORMATMESSAGE(@ansi_line, @total_stats);
+        RAISERROR(N'%s', 10, 1, @ansi_line) WITH NOWAIT;
         RAISERROR(N'  - NORECOMPUTE:      %d', 10, 1, @norecompute_stats) WITH NOWAIT;
         RAISERROR(N'  - Incremental:      %d', 10, 1, @incremental_stats) WITH NOWAIT;
         RAISERROR(N'  - On heaps:         %d', 10, 1, @heap_stats) WITH NOWAIT;
@@ -7366,7 +7378,7 @@ OPTION (RECOMPILE);';
         BEGIN
             DECLARE @critical_count int = (SELECT COUNT_BIG(*) FROM #stats_to_process WHERE is_critical = 1);
             DECLARE @critical_msg nvarchar(200) = N'  Critical table stats: ' + CONVERT(nvarchar(10), @critical_count) + N' of ' + CONVERT(nvarchar(10), @total_stats) + N' stats matched @CriticalTables';
-            RAISERROR(@critical_msg, 10, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @critical_msg) WITH NOWAIT;
         END;
     END;
 
@@ -7554,7 +7566,7 @@ OPTION (RECOMPILE);';
                     N'WARNING: ' + CONVERT(nvarchar(10), @orphan_qs_count)
                     + N' orphan QueueStatistic row(s) detected (started >24h ago, session gone). '
                     + N' The leader will sweep these on queue claim. (gh-428)';
-                RAISERROR(@orphan_warn, 10, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 10, 1, @orphan_warn) WITH NOWAIT;
                 SET @WarningsOut = ISNULL(@WarningsOut, N'') + N'PARALLEL_ORPHAN_BACKLOG: '
                     + CONVERT(nvarchar(10), @orphan_qs_count) + N' orphan row(s); ';
                 SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'PARALLEL_ORPHAN_BACKLOG';
@@ -7790,7 +7802,7 @@ OPTION (RECOMPILE);';
                     SET @mw_msg = N'Max parallel workers reached (' +
                         CONVERT(nvarchar(10), @active_worker_count) + N' active, limit ' +
                         CONVERT(nvarchar(10), @i_max_workers) + N'). Exiting cleanly.';
-                    RAISERROR(@mw_msg, 10, 1) WITH NOWAIT;
+                    RAISERROR(N'%s', 10, 1, @mw_msg) WITH NOWAIT;
 
                     /* gh-451: populate OUTPUT params + summary result set on early return */
                     SET @StopReasonOut = N'MAX_WORKERS';
@@ -7871,7 +7883,7 @@ OPTION (RECOMPILE);';
                     DECLARE @mw_debug nvarchar(200);
                     SET @mw_debug = N'  Active workers: ' + CONVERT(nvarchar(10), @active_worker_count) +
                         N' / ' + CONVERT(nvarchar(10), @i_max_workers) + N' max';
-                    RAISERROR(@mw_debug, 10, 1) WITH NOWAIT;
+                    RAISERROR(N'%s', 10, 1, @mw_debug) WITH NOWAIT;
                 END;
             END;
 
@@ -8011,7 +8023,7 @@ OPTION (RECOMPILE);';
                     DECLARE @sweep_msg nvarchar(200);
                     SET @sweep_msg = N'  gh-425: Removed ' + CONVERT(nvarchar(10), @stale_queue_sweep_count)
                         + N' stale QueueStatistic row(s) from orphaned prior runs.';
-                    RAISERROR(@sweep_msg, 10, 1) WITH NOWAIT;
+                    RAISERROR(N'%s', 10, 1, @sweep_msg) WITH NOWAIT;
                     SET @warnings += N'STALE_QUEUE_SWEEP: ' + CONVERT(nvarchar(10), @stale_queue_sweep_count) + N' row(s) removed; ';
                     SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'STALE_QUEUE_SWEEP';
                 END;
@@ -8355,9 +8367,9 @@ OPTION (RECOMPILE);';
     PROCESS STATISTICS
     ============================================================================
     */
-    RAISERROR(@bar_line, 10, 1) WITH NOWAIT;
+    RAISERROR(N'%s', 10, 1, @bar_line) WITH NOWAIT;
     RAISERROR(N' Processing Statistics', 10, 1) WITH NOWAIT;
-    RAISERROR(@bar_line, 10, 1) WITH NOWAIT;
+    RAISERROR(N'%s', 10, 1, @bar_line) WITH NOWAIT;
     RAISERROR(N'', 10, 1) WITH NOWAIT;
 
     /*
@@ -8486,7 +8498,7 @@ OPTION (RECOMPILE);';
                         N'  AG redo queue: ' + CONVERT(nvarchar(20), @ag_redo_queue_mb) +
                         N' MB (threshold: ' + CONVERT(nvarchar(20), @i_max_ag_redo_queue_mb) +
                         N' MB) -- waiting 30s...';
-                    RAISERROR(@ag_wait_msg, 10, 1) WITH NOWAIT;
+                    RAISERROR(N'%s', 10, 1, @ag_wait_msg) WITH NOWAIT;
 
                     SET @wait_bracket_start = SYSDATETIME();
                     WAITFOR DELAY '00:00:30';
@@ -8530,7 +8542,7 @@ OPTION (RECOMPILE);';
                         N'  AG redo queue drained to ' + CONVERT(nvarchar(20), @ag_redo_queue_mb) +
                         N' MB (threshold: ' + CONVERT(nvarchar(20), @i_max_ag_redo_queue_mb) +
                         N' MB). Resuming.';
-                    RAISERROR(@ag_recovered_msg, 10, 1) WITH NOWAIT;
+                    RAISERROR(N'%s', 10, 1, @ag_recovered_msg) WITH NOWAIT;
                 END;
             END;
         END;
@@ -8559,7 +8571,7 @@ OPTION (RECOMPILE);';
                 IF @FailFast = 1
                 BEGIN
                     RAISERROR(N'', 10, 1) WITH NOWAIT;
-                    RAISERROR(@tempdb_msg, 10, 1) WITH NOWAIT;
+                    RAISERROR(N'%s', 10, 1, @tempdb_msg) WITH NOWAIT;
                     RAISERROR(N'Tempdb pressure detected with @FailFast=1. Stopping.', 10, 1) WITH NOWAIT;
                     SELECT @stop_reason = N'TEMPDB_PRESSURE';
                     SET @WarningsOut = ISNULL(@WarningsOut, N'') +
@@ -8569,7 +8581,7 @@ OPTION (RECOMPILE);';
                 END;
                 ELSE
                 BEGIN
-                    RAISERROR(@tempdb_msg, 10, 1) WITH NOWAIT;
+                    RAISERROR(N'%s', 10, 1, @tempdb_msg) WITH NOWAIT;
                     RAISERROR(N'  WARNING: Tempdb below threshold. Continuing (use @FailFast=1 to abort).', 10, 1) WITH NOWAIT;
                     SET @WarningsOut = ISNULL(@WarningsOut, N'') +
                         N'TEMPDB_LOW: ' + CONVERT(nvarchar(20), @tempdb_free_mb) +
@@ -8623,7 +8635,7 @@ OPTION (RECOMPILE);';
                         DECLARE @log_msg nvarchar(500) = N'  WARNING: Transaction log ' + @log_check_db
                             + N' is ' + CONVERT(nvarchar(10), CONVERT(int, @log_used_pct))
                             + N'% full. FULLSCAN may cause log growth.';
-                        RAISERROR(@log_msg, 10, 1) WITH NOWAIT;
+                        RAISERROR(N'%s', 10, 1, @log_msg) WITH NOWAIT;
                         SET @warnings += N'LOG_SPACE_HIGH: ' + @log_check_db + N'('
                             + CONVERT(nvarchar(10), CONVERT(int, @log_used_pct)) + N'%); ';
                         SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'LOG_SPACE_HIGH';
@@ -9408,7 +9420,7 @@ OPTION (RECOMPILE);';
                     QUOTENAME(@current_table_name) + N'.' + QUOTENAME(@current_stat_name) +
                     N' -- estimated ' + CONVERT(nvarchar(10), @p2c_estimated_seconds) +
                     N's, remaining ' + CONVERT(nvarchar(10), @p2c_remaining_seconds) + N's';
-                RAISERROR(@p2c_skip_msg, 10, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 10, 1, @p2c_skip_msg) WITH NOWAIT;
                 SET @stats_skipped += 1;
                 CONTINUE; /* Already marked processed=1 above; skip execution */
             END;
@@ -9495,9 +9507,9 @@ OPTION (RECOMPILE);';
                 DECLARE @ct_msg nvarchar(500);
                 SET @ct_msg =
                     N'  Critical Table: forcing ' + CONVERT(nvarchar(10), @CriticalSamplePercent)
-                    + N'%% sample on [' + @current_schema_name + N'].[' + @current_table_name
+                    + N'% sample on [' + @current_schema_name + N'].[' + @current_table_name
                     + N'].[' + @current_stat_name + N']';
-                RAISERROR(@ct_msg, 10, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 10, 1, @ct_msg) WITH NOWAIT;
             END;
         END;
 
@@ -9548,8 +9560,8 @@ OPTION (RECOMPILE);';
             SET @ftc_msg =
                 N'  First-Time Cap: ' + @current_stat_name +
                 N' (row_count=' + CONVERT(nvarchar(20), @current_row_count) +
-                N', no history, forcing ' + CONVERT(nvarchar(10), @effective_sample_percent) + N'%% sample)';
-            RAISERROR(@ftc_msg, 10, 1) WITH NOWAIT;
+                N', no history, forcing ' + CONVERT(nvarchar(10), @effective_sample_percent) + N'% sample)';
+            RAISERROR(N'%s', 10, 1, @ftc_msg) WITH NOWAIT;
         END;
 
         /*
@@ -9604,13 +9616,13 @@ OPTION (RECOMPILE);';
                 DECLARE @lr_hist_msg nvarchar(500);
                 SELECT @lr_hist_msg =
                     N'  Adaptive Sampling: ' + @current_stat_name +
-                    N' (historically slow, forcing ' + CONVERT(nvarchar(10), @effective_sample_percent) + N'%% sample' +
+                    N' (historically slow, forcing ' + CONVERT(nvarchar(10), @effective_sample_percent) + N'% sample' +
                     CASE
                         WHEN @effective_sample_percent < @i_long_running_sample_pct
-                        THEN N', capped from ' + CONVERT(nvarchar(10), @i_long_running_sample_pct) + N'%%'
+                        THEN N', capped from ' + CONVERT(nvarchar(10), @i_long_running_sample_pct) + N'%'
                         ELSE N''
                     END + N')';
-                RAISERROR(@lr_hist_msg, 10, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 10, 1, @lr_hist_msg) WITH NOWAIT;
             END;
         END;
 
@@ -9733,9 +9745,9 @@ OPTION (RECOMPILE);';
             DECLARE @ftc_persist_msg nvarchar(500);
             SET @ftc_persist_msg =
                 N'  First-Time Cap: ' + @current_stat_name +
-                N' (persisted 100%% sample, row_count=' + CONVERT(nvarchar(20), @current_row_count) +
-                N', no history, forcing ' + CONVERT(nvarchar(10), @effective_sample_percent) + N'%% sample instead of RESAMPLE)';
-            RAISERROR(@ftc_persist_msg, 10, 1) WITH NOWAIT;
+                N' (persisted 100% sample, row_count=' + CONVERT(nvarchar(20), @current_row_count) +
+                N', no history, forcing ' + CONVERT(nvarchar(10), @effective_sample_percent) + N'% sample instead of RESAMPLE)';
+            RAISERROR(N'%s', 10, 1, @ftc_persist_msg) WITH NOWAIT;
         END
         /*
         RESPECT PERSISTED SAMPLE PERCENT
@@ -9776,7 +9788,7 @@ OPTION (RECOMPILE);';
                 + N'%% yields ~' + CONVERT(nvarchar(20), @absolute_sampled_rows)
                 + N' rows (below @i_persist_sample_min_rows=' + CONVERT(nvarchar(20), @i_persist_sample_min_rows)
                 + N'). RESAMPLE skipped -- using SQL Server auto-sample instead. (#246)';
-            RAISERROR(@p246_msg, 10, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @p246_msg) WITH NOWAIT;
             SET @warnings += N'PERSIST_SAMPLE_INADEQUATE: [' + @current_schema_name + N'].[' + @current_table_name + N'].[' + @current_stat_name
                 + N'] persisted ' + CONVERT(nvarchar(10), @p246_pct) + N'% yields ' + CONVERT(nvarchar(20), @absolute_sampled_rows) + N' rows; ';
             SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'PERSIST_SAMPLE_INADEQUATE';
@@ -9799,7 +9811,7 @@ OPTION (RECOMPILE);';
                 + N'.' + QUOTENAME(@current_stat_name)
                 + N' yields ~' + CONVERT(nvarchar(20), @p281_sampled_rows)
                 + N' rows -- may be too few for meaningful histogram.  Consider higher sample or FULLSCAN. (#281)';
-            RAISERROR(@p281_msg, 10, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @p281_msg) WITH NOWAIT;
         END;
 
         /*
@@ -10272,7 +10284,7 @@ OPTION (RECOMPILE);';
                     DECLARE @toctou_msg nvarchar(2000) =
                         N'  Skipping ' + QUOTENAME(@current_schema_name) + N'.' + QUOTENAME(@current_table_name) + N'.' + QUOTENAME(@current_stat_name)
                         + N': object no longer exists (dropped or renamed between discovery and execution)';
-                    RAISERROR(@toctou_msg, 10, 1) WITH NOWAIT;
+                    RAISERROR(N'%s', 10, 1, @toctou_msg) WITH NOWAIT;
                 END
                 ELSE
                 BEGIN
@@ -11357,7 +11369,7 @@ OPTION (RECOMPILE);';
                 DECLARE @mop_tempdb_msg nvarchar(200) =
                     N'Mop-up skipped: tempdb free space ' + CONVERT(nvarchar(20), CONVERT(int, @mop_tempdb_free_mb)) +
                     N' MB below threshold ' + CONVERT(nvarchar(20), @i_min_tempdb_free_mb) + N' MB.';
-                RAISERROR(@mop_tempdb_msg, 10, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 10, 1, @mop_tempdb_msg) WITH NOWAIT;
                 GOTO SkipMopUp;
             END;
         END;
@@ -11380,7 +11392,7 @@ OPTION (RECOMPILE);';
                 DECLARE @mop_ag_msg nvarchar(200) =
                     N'Mop-up skipped: AG sync redo queue ' + CONVERT(nvarchar(20), CONVERT(int, @mop_ag_redo_mb)) +
                     N' MB exceeds threshold ' + CONVERT(nvarchar(20), @i_max_ag_redo_queue_mb) + N' MB.';
-                RAISERROR(@mop_ag_msg, 10, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 10, 1, @mop_ag_msg) WITH NOWAIT;
                 GOTO SkipMopUp;
             END;
         END;
@@ -11405,9 +11417,9 @@ OPTION (RECOMPILE);';
             BEGIN
                 /* WE ARE THE MOP-UP LEADER -- run full discovery */
                 RAISERROR(N'', 10, 1) WITH NOWAIT;
-                RAISERROR(@bar_line, 10, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 10, 1, @bar_line) WITH NOWAIT;
                 RAISERROR(N' Mop-Up Pass (parallel leader): %d seconds remaining', 10, 1, @mop_up_remaining_seconds) WITH NOWAIT;
-                RAISERROR(@bar_line, 10, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 10, 1, @bar_line) WITH NOWAIT;
                 RAISERROR(N'', 10, 1) WITH NOWAIT;
 
                 DECLARE @mop_up_db_list TABLE (idx int IDENTITY(1,1) PRIMARY KEY, database_name sysname NOT NULL);
@@ -11806,9 +11818,9 @@ OPTION (RECOMPILE);';
 
                         RAISERROR(N'Mop-up: found %d stats across %d tables -- queued for parallel processing', 10, 1, @mop_up_found, @mop_tables_queued) WITH NOWAIT;
                         RAISERROR(N'', 10, 1) WITH NOWAIT;
-                        RAISERROR(@bar_line, 10, 1) WITH NOWAIT;
+                        RAISERROR(N'%s', 10, 1, @bar_line) WITH NOWAIT;
                         RAISERROR(N' Processing Mop-Up Statistics (parallel)', 10, 1) WITH NOWAIT;
-                        RAISERROR(@bar_line, 10, 1) WITH NOWAIT;
+                        RAISERROR(N'%s', 10, 1, @bar_line) WITH NOWAIT;
                         RAISERROR(N'', 10, 1) WITH NOWAIT;
 
                         SET @total_stats = @total_stats + @mop_up_found;
@@ -11863,9 +11875,9 @@ OPTION (RECOMPILE);';
                 BEGIN
                     RAISERROR(N'Mop-up: joining mop-up pass (%d tables unclaimed)', 10, 1, @mop_up_queued) WITH NOWAIT;
                     RAISERROR(N'', 10, 1) WITH NOWAIT;
-                    RAISERROR(@bar_line, 10, 1) WITH NOWAIT;
+                    RAISERROR(N'%s', 10, 1, @bar_line) WITH NOWAIT;
                     RAISERROR(N' Processing Mop-Up Statistics (parallel follower)', 10, 1) WITH NOWAIT;
-                    RAISERROR(@bar_line, 10, 1) WITH NOWAIT;
+                    RAISERROR(N'%s', 10, 1, @bar_line) WITH NOWAIT;
                     RAISERROR(N'', 10, 1) WITH NOWAIT;
 
                     SET @stop_reason = NULL;
@@ -11903,9 +11915,9 @@ OPTION (RECOMPILE);';
             ====================================================================
             */
             RAISERROR(N'', 10, 1) WITH NOWAIT;
-            RAISERROR(@bar_line, 10, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @bar_line) WITH NOWAIT;
             RAISERROR(N' Mop-Up Pass: %d seconds remaining -- broad sweep of modified stats', 10, 1, @mop_up_remaining_seconds) WITH NOWAIT;
-            RAISERROR(@bar_line, 10, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @bar_line) WITH NOWAIT;
             RAISERROR(N'', 10, 1) WITH NOWAIT;
 
             DECLARE @mop_up_db_list_s TABLE (idx int IDENTITY(1,1) PRIMARY KEY, database_name sysname NOT NULL);
@@ -12224,9 +12236,9 @@ OPTION (RECOMPILE);';
 
                 RAISERROR(N'Mop-up: found %d additional stats with modifications (ordered by modification_counter DESC)', 10, 1, @mop_up_found) WITH NOWAIT;
                 RAISERROR(N'', 10, 1) WITH NOWAIT;
-                RAISERROR(@bar_line, 10, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 10, 1, @bar_line) WITH NOWAIT;
                 RAISERROR(N' Processing Mop-Up Statistics', 10, 1) WITH NOWAIT;
-                RAISERROR(@bar_line, 10, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 10, 1, @bar_line) WITH NOWAIT;
                 RAISERROR(N'', 10, 1) WITH NOWAIT;
 
                 GOTO ProcessLoop;
@@ -12252,7 +12264,7 @@ OPTION (RECOMPILE);';
         DECLARE @p6_msg nvarchar(300) = N'WARNING: Priority pass qualified 0 stat(s) but mop-up found '
             + CONVERT(nvarchar(10), @mop_up_stats_found)
             + N'.  This inversion is never legitimate -- check the priority-pass qualification thresholds/logic, not just mop-up.';
-        RAISERROR(@p6_msg, 10, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 10, 1, @p6_msg) WITH NOWAIT;
         SET @warnings = ISNULL(@warnings, N'') + N'PRIORITY_PASS_ZERO_MOPUP_FOUND: ' + CONVERT(nvarchar(10), @mop_up_stats_found) + N' stat(s); ';
         SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'PRIORITY_PASS_ZERO_MOPUP_FOUND';
     END;
@@ -12629,9 +12641,9 @@ OPTION (RECOMPILE);';
             @stop_reason = N'NATURAL_END';
     END;
     RAISERROR(N'', 10, 1) WITH NOWAIT;
-    RAISERROR(@bar_line, 10, 1) WITH NOWAIT;
+    RAISERROR(N'%s', 10, 1, @bar_line) WITH NOWAIT;
     RAISERROR(N' Summary', 10, 1) WITH NOWAIT;
-    RAISERROR(@bar_line, 10, 1) WITH NOWAIT;
+    RAISERROR(N'%s', 10, 1, @bar_line) WITH NOWAIT;
     RAISERROR(N'', 10, 1) WITH NOWAIT;
     RAISERROR(N'End time:        %s', 10, 1, @end_time_display) WITH NOWAIT;
     /* Sub-second duration display: show decimal seconds (e.g., 0.9s not 0s) */
@@ -12642,14 +12654,17 @@ OPTION (RECOMPILE);';
     RAISERROR(N'', 10, 1) WITH NOWAIT;
     RAISERROR(N'Stats processed: %d / %d', 10, 1, @stats_processed, @total_stats) WITH NOWAIT;
     SET @ansi_line = N'  Succeeded:     ' + @a_green + N'%d' + @a_reset;
-    RAISERROR(@ansi_line, 10, 1, @stats_succeeded) WITH NOWAIT;
+    SET @ansi_line = FORMATMESSAGE(@ansi_line, @stats_succeeded);
+    RAISERROR(N'%s', 10, 1, @ansi_line) WITH NOWAIT;
     SET @ansi_line = N'  Failed:        ' + CASE WHEN @stats_failed > 0 THEN @a_red ELSE @a_green END + N'%d' + @a_reset;
-    RAISERROR(@ansi_line, 10, 1, @stats_failed) WITH NOWAIT;
+    SET @ansi_line = FORMATMESSAGE(@ansi_line, @stats_failed);
+    RAISERROR(N'%s', 10, 1, @ansi_line) WITH NOWAIT;
     IF @stats_toctou > 0
         RAISERROR(N'  TOCTOU skips:  %d (dropped objects)', 10, 1, @stats_toctou) WITH NOWAIT;
     RAISERROR(N'  Skipped:       %d (dry run)', 10, 1, @stats_skipped) WITH NOWAIT;
     SET @ansi_line = N'  Remaining:     ' + CASE WHEN @remaining_stats > 0 THEN @a_yellow ELSE @a_green END + N'%d' + @a_reset;
-    RAISERROR(@ansi_line, 10, 1, @remaining_stats) WITH NOWAIT;
+    SET @ansi_line = FORMATMESSAGE(@ansi_line, @remaining_stats);
+    RAISERROR(N'%s', 10, 1, @ansi_line) WITH NOWAIT;
     IF @total_pages_processed > 0
     BEGIN
         DECLARE @volume_gb nvarchar(20) = CONVERT(nvarchar(20), CONVERT(decimal(10, 2), @total_pages_processed * 8.0 / 1024.0 / 1024.0));
@@ -12660,7 +12675,7 @@ OPTION (RECOMPILE);';
                 (@total_pages_processed * 8.0 / 1024.0 / 1024.0) / (@duration_ms_total / 60000.0)));
             SET @volume_msg += N' (' + @gb_per_min + N' GB/min)';
         END;
-        RAISERROR(@volume_msg, 10, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 10, 1, @volume_msg) WITH NOWAIT;
     END;
     RAISERROR(N'', 10, 1) WITH NOWAIT;
 
@@ -12693,13 +12708,13 @@ OPTION (RECOMPILE);';
                 N'WARNING: Run exceeded @StopByTime (' + @StopByTime + N') by '
                 + CONVERT(nvarchar(10), @p333_overshoot_sec) + N' seconds. '
                 + N'Consider setting @StopByTime earlier to reduce large-table overshoot. (#333)';
-            RAISERROR(@p333_msg, 10, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @p333_msg) WITH NOWAIT;
             SET @warnings += N'STOPBYTIME_OVERSHOOT: ' + CONVERT(nvarchar(10), @p333_overshoot_sec) + N's past ' + @StopByTime + N'; ';
             SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'STOPBYTIME_OVERSHOOT';
         END;
     END;
 
-    RAISERROR(@bar_line, 10, 1) WITH NOWAIT;
+    RAISERROR(N'%s', 10, 1, @bar_line) WITH NOWAIT;
 
     /*
     ============================================================================
@@ -13022,7 +13037,7 @@ OPTION (RECOMPILE);';
                 + CONVERT(nvarchar(20), @qs_forced_failure_delta_total)
                 + N' failures (' + RTRIM(@qs_delta_details) + N'); ';
             RAISERROR(N'', 10, 1) WITH NOWAIT;
-            RAISERROR(@qs_delta_msg, 10, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 10, 1, @qs_delta_msg) WITH NOWAIT;
             /* o2md (QuickieStore comparison): show a sampled reason directly instead of
                only pointing at the DMV -- last_force_failure_reason_desc is a built-in
                description column, no manual enum decode needed. */
@@ -13109,7 +13124,7 @@ OPTION (RECOMPILE);';
             + N' (threshold = '
             + ISNULL(CONVERT(nvarchar(10), @i_max_consecutive_failures), N'none')
             + N').  Investigate error causes even though the run completed.';
-        RAISERROR(@cfe_msg, 10, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 10, 1, @cfe_msg) WITH NOWAIT;
         SET @warnings = @warnings + N'CONSECUTIVE_FAILURES_ELEVATED: peak '
             + CONVERT(nvarchar(10), @max_consecutive_failures_seen) + N' consecutive failure(s); ';
         SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'CONSECUTIVE_FAILURES_ELEVATED';

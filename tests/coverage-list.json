@@ -1008,7 +1008,7 @@
       "proving_checks": [
         {
           "suite": "StopReasonsCoverage",
-          "check": "StopReason=LOG_SPACE_HIGH:*"
+          "check": "SC12: LOG_SPACE_HIGH warning and fail-fast stop"
         }
       ],
       "note": "Stop-reason behavior needs an explicit result check."

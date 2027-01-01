@@ -23,6 +23,8 @@
             threshold; proc sets NATURAL_END to enter mop-up path.
       SC10: PARAMETER_ERROR -- invalid parameter value triggers validation failure.
       SC11: ALREADY_RUNNING -- a second call observes a synthetic live lock-holder row.
+      SC12: LOG_SPACE_HIGH -- a held transaction fills a fixed-size log past 90 percent.
+      SC13: percent in an object name -- debug output preserves the name as text.
 
     Stop reasons NOT tested here (infrastructure not available on standalone Docker):
       AG_SECONDARY      -- requires Availability Group replica
@@ -30,7 +32,6 @@
       IO_CORRUPTION     -- requires errors 823/824/825 from disk subsystem
       PARALLEL_COMPLETE -- requires @StatsInParallel=Y and queue infrastructure
       FINGERPRINT_CONFLICT / MAX_WORKERS / QUEUE_INIT_ERROR -- parallel-mode only
-      LOG_SPACE_HIGH    -- requires transaction log at >90% capacity with @FailFast=1
 
     FINDING (documented, not fixed here):
       @MaxConsecutiveFailures is NOT a public parameter in v3 -- it is the internal
@@ -157,7 +158,7 @@ function Add-Result {
 # =====================================================================
 Write-Host ""
 Write-Host ("=" * 70) -ForegroundColor Cyan
-Write-Host " sp_StatUpdate Stop-Reason Extended Coverage (SC01-SC11)" -ForegroundColor Cyan
+Write-Host " sp_StatUpdate Stop-Reason Extended Coverage (SC01-SC13)" -ForegroundColor Cyan
 Write-Host ("=" * 70) -ForegroundColor Cyan
 Write-Host ""
 Write-Host "  Server:   ${Server}:${Port}"
@@ -898,6 +899,201 @@ if ($r2.ExitCode -ne 0) {
     }
 }
 
+# ------------------------------------------------------------------
+# SC12: LOG_SPACE_HIGH
+#       A held transaction fills a small, fixed-size log past 90 percent.
+#       The procedure must report the warning, output code, and fail-fast stop.
+# ------------------------------------------------------------------
+Write-Host '  SC12: LOG_SPACE_HIGH warning and fail-fast stop' -ForegroundColor DarkGray
+$logDb = 'LogSpaceProbe_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+$holderConn = $null
+$logDbState = 'not-checked'
+try {
+    Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query "CREATE DATABASE [$logDb];" -Timeout 120 | Out-Null
+    $configureLog = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query @"
+DECLARE @logical_name sysname;
+SELECT @logical_name = name
+FROM sys.master_files
+WHERE database_id = DB_ID(N'$logDb') AND type_desc = N'LOG';
+IF @logical_name IS NULL THROW 50000, 'Could not locate the new database log file.', 1;
+DECLARE @sql nvarchar(max) = N'ALTER DATABASE [$logDb] MODIFY FILE (NAME=' +
+    QUOTENAME(@logical_name, N'''') + N', FILEGROWTH=0);';
+EXEC (@sql);
+SET @sql = N'ALTER DATABASE [$logDb] MODIFY FILE (NAME=' +
+    QUOTENAME(@logical_name, N'''') + N', SIZE=32MB, MAXSIZE=32MB);';
+EXEC (@sql);
+ALTER DATABASE [$logDb] SET RECOVERY SIMPLE;
+"@ -Timeout 120
+    $setupErrors = @($configureLog.Output | Where-Object { [string]$_ -match '(?i)error|failed|incorrect syntax|cannot|not found' })
+    if ($configureLog.ExitCode -ne 0 -or $setupErrors.Count) {
+        $detail = if ($setupErrors.Count) { $setupErrors[0] } else { ($configureLog.Output | Select-Object -First 1) }
+        throw "log database setup failed: $detail"
+    }
+    $seed = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Db $logDb -Query @"
+CREATE TABLE dbo.LogFill (payload varchar(max) NOT NULL);
+CREATE TABLE dbo.LogPressureProbe (id int NOT NULL, payload char(100) NOT NULL);
+INSERT dbo.LogPressureProbe (id, payload)
+SELECT TOP (2000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), 'initial'
+FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b;
+CREATE STATISTICS st_LogPressure ON dbo.LogPressureProbe (id);
+UPDATE STATISTICS dbo.LogPressureProbe WITH FULLSCAN;
+INSERT dbo.LogPressureProbe (id, payload)
+SELECT TOP (4000) 2000 + ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), 'changed'
+FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b;
+"@ -Timeout 120
+    if ($seed.ExitCode -ne 0) { throw "log database seed failed: $($seed.Output | Select-Object -First 1)" }
+    $stateProbe = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query "SELECT state_desc FROM sys.databases WHERE name = N'$logDb';"
+    if ($stateProbe.DataSet.Tables.Count -and $stateProbe.DataSet.Tables[0].Rows.Count) {
+        $logDbState = [string]$stateProbe.DataSet.Tables[0].Rows[0]['state_desc']
+    } else {
+        $logDbState = 'missing'
+    }
+    if ($logDbState -ne 'ONLINE') { throw "log database state is $logDbState" }
+
+    Add-Type -AssemblyName System.Data
+    $holderConnString = "Server=$Server,$Port;Database=$logDb;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
+    $holderConn = [System.Data.SqlClient.SqlConnection]::new($holderConnString)
+    $holderConn.Open()
+    $fillCmd = $holderConn.CreateCommand()
+    $fillCmd.CommandTimeout = 120
+    $fillCmd.CommandText = @"
+SET NOCOUNT ON;
+BEGIN TRANSACTION;
+DECLARE @used float = 0, @rows int = 0;
+WHILE @used <= 92.0 AND @rows < 10000
+BEGIN
+    INSERT dbo.LogFill (payload) VALUES (REPLICATE(CONVERT(varchar(max), 'x'), 7000));
+    SET @rows += 1;
+    SELECT @used = used_log_space_in_percent FROM sys.dm_db_log_space_usage;
+END;
+SELECT @used AS UsedLogPercent, @rows AS RowsInserted;
+"@
+    $fillReader = $fillCmd.ExecuteReader()
+    if (-not $fillReader.Read()) { throw 'log fill returned no measurement' }
+    $usedLogPercent = [double]$fillReader['UsedLogPercent']
+    $fillReader.Close()
+    $fillCmd.Dispose()
+    if ($usedLogPercent -le 90.0) { throw "log fill stopped at $usedLogPercent percent" }
+
+    $logPressureRun = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query @"
+DECLARE @sr nvarchar(50), @codes nvarchar(max), @warnings nvarchar(max);
+EXEC dbo.sp_StatUpdate
+    @Databases = N'$logDb',
+    @Statistics = N'dbo.LogPressureProbe.st_LogPressure',
+    @StatisticsSample = 100,
+    @ModificationThreshold = 1,
+    @StaleHours = 0,
+    @FailFast = 1,
+    @Debug = 1,
+    @Execute = N'Y',
+    @WarningsOut = @warnings OUTPUT,
+    @WarningsCodesOut = @codes OUTPUT,
+    @StopReasonOut = @sr OUTPUT;
+SELECT @sr AS StopReason, @codes AS WarningCodes, @warnings AS Warnings;
+"@ -Timeout 120
+    if ($logPressureRun.ExitCode -ne 0) { throw "log-pressure call failed: $($logPressureRun.Output | Select-Object -First 1)" }
+    $last = $logPressureRun.DataSet.Tables[$logPressureRun.DataSet.Tables.Count - 1]
+    $sr = [string]$last.Rows[0]['StopReason']
+    $codes = [string]$last.Rows[0]['WarningCodes']
+    $warnings = [string]$last.Rows[0]['Warnings']
+    $messages = [string]::Join("`n", [string[]]@($logPressureRun.Output | ForEach-Object { [string]$_ }))
+    $hasWarningText = $messages -match 'WARNING: Transaction log .* is \d+% full\. FULLSCAN may cause log growth\.'
+    if ($sr -eq 'LOG_SPACE_HIGH' -and $codes -match '(^|\|)LOG_SPACE_HIGH($|\|)' -and
+        $warnings -match 'LOG_SPACE_HIGH:' -and $hasWarningText) {
+        Add-Result 'SC12: LOG_SPACE_HIGH warning and fail-fast stop' 'PASS' "log used=$usedLogPercent percent; warning, code, and StopReason observed"
+    } else {
+        Add-Result 'SC12: LOG_SPACE_HIGH warning and fail-fast stop' 'FAIL' "log used=$usedLogPercent percent; StopReason=$sr; WarningCodes=$codes; warning_text=$hasWarningText"
+    }
+} catch {
+    $reason = $_.Exception.Message.Replace($Password, '[redacted]')
+    Add-Result 'SC12: LOG_SPACE_HIGH warning and fail-fast stop' 'FAIL' "database_state=$logDbState; setup or call failed: $reason"
+} finally {
+    if ($holderConn) {
+        try {
+            if ($holderConn.State -eq [System.Data.ConnectionState]::Open) {
+                $rollback = $holderConn.CreateCommand()
+                $rollback.CommandText = 'IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;'
+                $rollback.ExecuteNonQuery() | Out-Null
+                $rollback.Dispose()
+            }
+        } catch { }
+        $holderConn.Dispose()
+    }
+    try {
+        Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query @"
+IF DB_ID(N'$logDb') IS NOT NULL
+BEGIN
+    ALTER DATABASE [$logDb] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE [$logDb];
+END;
+"@ -Timeout 60 | Out-Null
+    } catch { }
+}
+
+# ------------------------------------------------------------------
+# SC13: A percent sign in an object name remains ordinary message text.
+# ------------------------------------------------------------------
+Write-Host '  SC13: percent sign in object name' -ForegroundColor DarkGray
+$percentDb = 'PercentNameProbe_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+$percentTable = 'Percent%Name_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+$percentStat = 'StatisticName_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+try {
+    $createPercentDb = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query "CREATE DATABASE [$percentDb];" -Timeout 120
+    $createPercentErrors = @($createPercentDb.Output | Where-Object { [string]$_ -match '(?i)error|failed|incorrect syntax|cannot|not found' })
+    if ($createPercentDb.ExitCode -ne 0 -or $createPercentErrors.Count) { throw "database creation failed: $($createPercentErrors | Select-Object -First 1)" }
+    $seedPercentDb = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Db $percentDb -Query @"
+CREATE TABLE dbo.[$percentTable] (id int NOT NULL, payload char(100) NOT NULL);
+INSERT dbo.[$percentTable] (id, payload)
+SELECT TOP (2000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), 'initial'
+FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b;
+CREATE STATISTICS [$percentStat] ON dbo.[$percentTable] (id);
+UPDATE STATISTICS dbo.[$percentTable] WITH FULLSCAN;
+INSERT dbo.[$percentTable] (id, payload)
+SELECT TOP (4000) 2000 + ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), 'changed'
+FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b;
+"@ -Timeout 120
+    $seedPercentErrors = @($seedPercentDb.Output | Where-Object { [string]$_ -match '(?i)error|failed|incorrect syntax|cannot|not found' })
+    if ($seedPercentDb.ExitCode -ne 0 -or $seedPercentErrors.Count) { throw "database seed failed: $($seedPercentErrors | Select-Object -First 1)" }
+    $fixtureProbe = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Db $percentDb -Query @"
+SELECT t.object_id, s.stats_id, p.modification_counter, p.rows
+FROM sys.tables AS t
+JOIN sys.stats AS s ON s.object_id = t.object_id
+CROSS APPLY sys.dm_db_stats_properties(s.object_id, s.stats_id) AS p
+WHERE t.name = N'$percentTable' AND s.name = N'$percentStat';
+"@
+    if ($fixtureProbe.ExitCode -ne 0 -or -not $fixtureProbe.DataSet.Tables[0].Rows.Count) {
+        throw "percent-name fixture missing: $($fixtureProbe.Output | Select-Object -First 1)"
+    }
+    $fixtureMods = [long]$fixtureProbe.DataSet.Tables[0].Rows[0]['modification_counter']
+    $percentRun = Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query @"
+DECLARE @sr nvarchar(50);
+EXEC dbo.sp_StatUpdate
+    @Databases = N'$percentDb',
+    @ModificationThreshold = 1,
+    @StaleHours = 0,
+    @StatisticsSample = 100,
+    @Debug = 1,
+    @Execute = N'Y',
+    @StopReasonOut = @sr OUTPUT;
+SELECT @sr AS StopReason;
+"@ -Timeout 180
+    $messages = [string]::Join("`n", [string[]]@($percentRun.Output | ForEach-Object { [string]$_ }))
+    $stopReason = Get-StopReason -DataSet $percentRun.DataSet
+    $badMessage = $messages -match '(?im)^(?:Msg \d+|.*invalid format specifier|.*format conversion failed)'
+    $messageTail = (($messages -split "`r?`n" | Select-Object -Last 10) -join ' | ')
+    $oneUpdated = $messages -match '(?im)^Stats processed:\s+1\s*/\s*1\s*$'
+    if ($percentRun.ExitCode -eq 0 -and $stopReason -eq 'COMPLETED' -and $oneUpdated -and $messages.Contains($percentTable) -and -not $badMessage) {
+        Add-Result 'SC13: percent sign in object name' 'PASS' 'one statistic updated; debug output preserved the percent sign in the table name'
+    } else {
+        Add-Result 'SC13: percent sign in object name' 'FAIL' "exit=$($percentRun.ExitCode); StopReason=$stopReason; one_stat_updated=$oneUpdated; fixture_modifications=$fixtureMods; name_reported=$($messages.Contains($percentTable)); format_error=$badMessage; output=$messageTail"
+    }
+} catch {
+    $reason = $_.Exception.Message.Replace($Password, '[redacted]')
+    Add-Result 'SC13: percent sign in object name' 'FAIL' "setup or call failed: $reason"
+} finally {
+    try { Invoke-Sql -ServerAddr $Server -Port $Port -Pwd $Password -Query "IF DB_ID(N'$percentDb') IS NOT NULL BEGIN ALTER DATABASE [$percentDb] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$percentDb]; END;" -Timeout 60 | Out-Null } catch { }
+}
+
 # =====================================================================
 # SUMMARY
 # =====================================================================
@@ -930,7 +1126,7 @@ if ($ResultsPath) {
     $commit = (& git -C $RepoRoot rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-fA-F]{40}$') { throw 'Could not resolve the tested source commit.' }
     Write-StructuredLegacyResults -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $sqlStatus.Build `
-        -ServerAliveAtEnd $sqlStatus.Alive -Suite 'StopReasonsCoverage' -ExpectedCount 11 `
+        -ServerAliveAtEnd $sqlStatus.Alive -Suite 'StopReasonsCoverage' -ExpectedCount 13 `
         -Results @($results) -StartedAt $startedAt -EndedAt (Get-Date)
 }
 
