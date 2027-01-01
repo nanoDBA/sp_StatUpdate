@@ -8,6 +8,47 @@ function New-SpStatUpdatePassword {
     ([Convert]::ToBase64String($bytes) + 'Aa1!')
 }
 
+function Set-SpStatUpdateSqlMemoryLimit {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Environment)
+
+    $connection = [System.Data.SqlClient.SqlConnection]::new(
+        "Server=$($Environment.Server),$($Environment.Port);Database=master;User Id=sa;Password=$($Environment.Password);Encrypt=false;TrustServerCertificate=true;Connection Timeout=5;Pooling=false"
+    )
+    try {
+        $connection.Open()
+        $command = $connection.CreateCommand()
+        try {
+            $command.CommandTimeout = 30
+            $command.CommandText = @'
+DECLARE @advanced int = CONVERT(int, (
+    SELECT value_in_use FROM sys.configurations WHERE name = N'show advanced options'
+));
+IF @advanced = 0
+BEGIN
+    EXEC sys.sp_configure N'show advanced options', 1;
+    RECONFIGURE;
+END;
+EXEC sys.sp_configure N'max server memory (MB)', 2048;
+RECONFIGURE;
+IF @advanced = 0
+BEGIN
+    EXEC sys.sp_configure N'show advanced options', 0;
+    RECONFIGURE;
+END;
+IF NOT EXISTS (
+    SELECT 1 FROM sys.configurations
+    WHERE name = N'max server memory (MB)' AND CONVERT(int, value_in_use) = 2048
+)
+    THROW 51000, N'Memory cap verification failed', 1;
+'@
+            [void]$command.ExecuteNonQuery()
+        } finally { $command.Dispose() }
+    } catch {
+        throw "SQL Server $($Environment.Version) memory configuration failed."
+    } finally { $connection.Dispose() }
+}
+
 function Start-SpStatUpdateSqlTestEnvironment {
     [CmdletBinding()]
     param(
@@ -31,7 +72,7 @@ function Start-SpStatUpdateSqlTestEnvironment {
         '--cpus', '2',
         '--env', 'ACCEPT_EULA=Y',
         '--env', 'MSSQL_AGENT_ENABLED=true',
-        '--env', 'MSSQL_MEMORY_LIMIT_MB=2048',
+        '--env', 'MSSQL_MEMORY_LIMIT_MB=2560',
         '--env', "MSSQL_SA_PASSWORD=$Password",
         '--publish', ("127.0.0.1:{0}:1433" -f $port),
         $image
@@ -82,6 +123,7 @@ function Start-SpStatUpdateSqlTestEnvironment {
             $diagnostic = (($details | ForEach-Object { [string]$_ }) -join [Environment]::NewLine).Replace($Password, '***')
             throw "SQL Server $Version did not accept logins within $ReadyTimeoutSec seconds.`nContainer startup diagnostics:`n$diagnostic"
         }
+        Set-SpStatUpdateSqlMemoryLimit -Environment $environment
         Write-Host "sql_provider=docker version=$Version image=$image endpoint=127.0.0.1,$port"
         return $environment
     } catch {
