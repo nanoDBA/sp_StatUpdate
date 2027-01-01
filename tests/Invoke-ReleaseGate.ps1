@@ -26,6 +26,8 @@ $tempEnvReadCheck = Join-Path $repoRoot '.github/scripts/check_no_temp_env_reads
 $tempEnvReadTests = Join-Path $repoRoot '.github/scripts/test_check_no_temp_env_reads.py'
 $diagContractCheck = Join-Path $scriptDir 'diag_commandlog_contract.py'
 $diagContractTests = Join-Path $scriptDir 'test_diag_commandlog_contract.py'
+$healthModule = Join-Path $scriptDir 'ReleaseGateHealth.psm1'
+$healthTests = Join-Path $scriptDir 'Test-ReleaseGateHealth.ps1'
 $toolingFingerprint = (& $python (Join-Path $scriptDir 'tooling_fingerprint.py')).Trim()
 if ($LASTEXITCODE -ne 0 -or $toolingFingerprint -notmatch '^[0-9a-f]{64}$') { throw 'Could not fingerprint the test tooling at run start.' }
 $runId = [guid]::NewGuid().ToString('N')
@@ -138,6 +140,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'CommandLog contract checker regression tests failed.' }
         & $python $diagContractCheck
         if ($LASTEXITCODE -ne 0) { throw 'CommandLog writer, Diag reader, and synthetic history contracts differ.' }
+        & pwsh -NoProfile -File $healthTests
+        if ($LASTEXITCODE -ne 0) { throw 'Release-gate health check regression tests failed.' }
     } finally { Pop-Location }
 
     $readinessCommand = Get-Command Test-SpStatUpdateMaintainerReadiness -ErrorAction SilentlyContinue
@@ -161,35 +165,53 @@ try {
     $Password = [string]$environment.Password
     $env:SPSTATUPDATE_TEST_SQL_PASSWORD = $Password
 
-    $agentStatus = $null
-    $agentDeadline = [DateTime]::UtcNow.AddSeconds(60)
-    do {
-        $agentConnection = [System.Data.SqlClient.SqlConnection]::new(
+    Import-Module -Name $healthModule -Force
+    $probe = {
+        $probeClock = [System.Diagnostics.Stopwatch]::StartNew()
+        $probeConnection = [System.Data.SqlClient.SqlConnection]::new(
             "Server=$Server,$Port;Database=master;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Connection Timeout=5;Pooling=false"
         )
         try {
-            $agentConnection.Open()
-            $agentCommand = $agentConnection.CreateCommand()
+            $probeConnection.Open()
+            $probeCommand = $probeConnection.CreateCommand()
             try {
-                $agentCommand.CommandTimeout = 5
-                $agentCommand.CommandText = @'
-SELECT status_desc
-FROM sys.dm_server_services
-WHERE servicename LIKE N'SQL Server Agent%';
+                $probeCommand.CommandTimeout = 5
+                $probeCommand.CommandText = @'
+SELECT CONVERT(bit, 1) AS QuerySucceeded;
+SELECT
+    AgentRunning = CONVERT(bit, CASE WHEN EXISTS (
+        SELECT 1 FROM sys.dm_server_services
+        WHERE servicename LIKE N'SQL Server Agent%' AND status_desc = N'Running'
+    ) THEN 1 ELSE 0 END),
+    MaxServerMemoryMb = CONVERT(int, (
+        SELECT value_in_use FROM sys.configurations WHERE name = N'max server memory (MB)'
+    )),
+    MasterOnline = CONVERT(bit, CASE WHEN EXISTS (
+        SELECT 1 FROM sys.databases WHERE database_id = 1 AND state_desc = N'ONLINE'
+    ) THEN 1 ELSE 0 END);
 '@
-                $agentStatus = [string]$agentCommand.ExecuteScalar()
-            } finally {
-                $agentCommand.Dispose()
-            }
-        } finally {
-            $agentConnection.Dispose()
-        }
-        if ($agentStatus -cne 'Running' -and [DateTime]::UtcNow -lt $agentDeadline) {
-            Start-Sleep -Seconds ([Math]::Min(2, [Math]::Max(0, ($agentDeadline - [DateTime]::UtcNow).TotalSeconds)))
-        }
-    } while ($agentStatus -cne 'Running' -and [DateTime]::UtcNow -lt $agentDeadline)
-    if ($agentStatus -cne 'Running') {
-        throw 'SQL Server Agent is not running; suites were not started.'
+                $probeReader = $probeCommand.ExecuteReader()
+                try {
+                    if (-not $probeReader.Read()) { throw 'Trivial query returned no row.' }
+                    $querySucceeded = [bool]$probeReader['QuerySucceeded']
+                    if (-not $probeReader.NextResult() -or -not $probeReader.Read()) { throw 'Health detail query returned no row.' }
+                    return [pscustomobject]@{
+                        QuerySucceeded = $querySucceeded
+                        QueryDurationMs = $probeClock.ElapsedMilliseconds
+                        AgentRunning = [bool]$probeReader['AgentRunning']
+                        MaxServerMemoryMb = [int]$probeReader['MaxServerMemoryMb']
+                        MasterOnline = [bool]$probeReader['MasterOnline']
+                    }
+                } finally { $probeReader.Dispose() }
+            } finally { $probeCommand.Dispose() }
+        } finally { $probeConnection.Dispose() }
+    }.GetNewClosure()
+    $readiness = Wait-ReleaseGateReadiness -Probe $probe -TimeoutSeconds 60 -PollSeconds 2 -QueryTimeoutSeconds 5
+    if (-not $readiness.Passed) {
+        $stopPath = Join-Path $resultDirectory 'infrastructure-stop.json'
+        [ordered]@{ kind = 'readiness'; reason = $readiness.Reason; before_any_suite = $true; at = [DateTimeOffset]::Now.ToString('o') } |
+            ConvertTo-Json -Compress | Set-Content -LiteralPath $stopPath -Encoding utf8
+        throw "Readiness stop: $($readiness.Reason)"
     }
 
     $ssmsResult = $null
@@ -201,6 +223,7 @@ WHERE servicename LIKE N'SQL Server Agent%';
     }
 
     $resultFiles = [System.Collections.Generic.List[string]]::new()
+    $runHasFailedChecks = $false
     $suiteNames = @($suiteScripts.Keys)
     $shuffledOrder = @($suiteNames | Sort-Object { Get-Random })
     if ($suiteNames.Count -gt 1 -and [string]::Join('|', $shuffledOrder) -eq [string]::Join('|', $suiteNames)) {
@@ -256,6 +279,36 @@ WHERE servicename LIKE N'SQL Server Agent%';
             }
         }
         $resultFiles.Add($outputPath)
+        $suiteRecord = Get-Content -LiteralPath $outputPath -Raw | ConvertFrom-Json
+        if (@($suiteRecord.suites | ForEach-Object { $_.checks } | Where-Object result -eq 'FAIL').Count -gt 0) {
+            $runHasFailedChecks = $true
+        }
+        if ($suiteName -ne $shuffledOrder[-1]) {
+            try {
+                $healthSnapshot = & $probe
+                $healthFailure = Get-ReleaseGateProbeFailure -Snapshot $healthSnapshot -Check Health -QueryTimeoutSeconds 5
+            } catch {
+                $healthFailure = "SQL health query failed ($($_.Exception.GetType().Name))."
+            }
+            if ($healthFailure) {
+                if (-not $runHasFailedChecks) {
+                    $stopPath = Join-Path $resultDirectory 'infrastructure-stop.json'
+                    [ordered]@{ kind = 'health'; reason = $healthFailure; before_any_suite_failure = $true; after_suite = $suiteName; at = [DateTimeOffset]::Now.ToString('o') } |
+                        ConvertTo-Json -Compress | Set-Content -LiteralPath $stopPath -Encoding utf8
+                    throw "Health stop: $healthFailure"
+                }
+                Write-Warning "Health probe failed after an earlier suite failure; recording the failing run and marking the remaining suites skipped: $healthFailure"
+                $stopAt = [DateTimeOffset]::Now.ToString('o')
+                $currentIndex = [Array]::IndexOf([string[]]$shuffledOrder, [string]$suiteName)
+                for ($pendingIndex = $currentIndex + 1; $pendingIndex -lt $shuffledOrder.Count; $pendingIndex++) {
+                    $pendingSuite = [string]$shuffledOrder[$pendingIndex]
+                    $pendingPath = Join-Path $resultDirectory "1-$pendingSuite.json"
+                    $pendingRecord = New-ReleaseGateHealthSkippedSuite -SuiteName $pendingSuite -Commit $commit -Version $Version -SqlBuild $suiteRecord.sql_build -At $stopAt
+                    $resultFiles.Add($pendingPath)
+                }
+                break
+            }
+        }
     }
     if ($resultFiles.Count -ne $shuffledOrder.Count) { throw 'A selected suite did not produce its result file.' }
     foreach ($suiteName in $shuffledOrder) {
