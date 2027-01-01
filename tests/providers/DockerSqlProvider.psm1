@@ -8,6 +8,47 @@ function New-SpStatUpdatePassword {
     ([Convert]::ToBase64String($bytes) + 'Aa1!')
 }
 
+function Set-SpStatUpdateSqlMemoryLimit {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Environment)
+
+    $connection = [System.Data.SqlClient.SqlConnection]::new(
+        "Server=$($Environment.Server),$($Environment.Port);Database=master;User Id=sa;Password=$($Environment.Password);Encrypt=false;TrustServerCertificate=true;Connection Timeout=5;Pooling=false"
+    )
+    try {
+        $connection.Open()
+        $command = $connection.CreateCommand()
+        try {
+            $command.CommandTimeout = 30
+            $command.CommandText = @'
+DECLARE @advanced int = CONVERT(int, (
+    SELECT value_in_use FROM sys.configurations WHERE name = N'show advanced options'
+));
+IF @advanced = 0
+BEGIN
+    EXEC sys.sp_configure N'show advanced options', 1;
+    RECONFIGURE;
+END;
+EXEC sys.sp_configure N'max server memory (MB)', 2048;
+RECONFIGURE;
+IF @advanced = 0
+BEGIN
+    EXEC sys.sp_configure N'show advanced options', 0;
+    RECONFIGURE;
+END;
+IF NOT EXISTS (
+    SELECT 1 FROM sys.configurations
+    WHERE name = N'max server memory (MB)' AND CONVERT(int, value_in_use) = 2048
+)
+    THROW 51000, N'Memory cap verification failed', 1;
+'@
+            [void]$command.ExecuteNonQuery()
+        } finally { $command.Dispose() }
+    } catch {
+        throw "SQL Server $($Environment.Version) memory configuration failed."
+    } finally { $connection.Dispose() }
+}
+
 function Start-SpStatUpdateSqlTestEnvironment {
     [CmdletBinding()]
     param(
@@ -31,7 +72,6 @@ function Start-SpStatUpdateSqlTestEnvironment {
         '--cpus', '2',
         '--env', 'ACCEPT_EULA=Y',
         '--env', 'MSSQL_AGENT_ENABLED=true',
-        '--env', 'MSSQL_MEMORY_LIMIT_MB=2048',
         '--env', "MSSQL_SA_PASSWORD=$Password",
         '--publish', ("127.0.0.1:{0}:1433" -f $port),
         $image
@@ -51,6 +91,7 @@ function Start-SpStatUpdateSqlTestEnvironment {
         Port = $port
         Password = $Password
         Image = $image
+        MaxServerMemoryMb = 2048
     }
 
     try {
@@ -82,6 +123,7 @@ function Start-SpStatUpdateSqlTestEnvironment {
             $diagnostic = (($details | ForEach-Object { [string]$_ }) -join [Environment]::NewLine).Replace($Password, '***')
             throw "SQL Server $Version did not accept logins within $ReadyTimeoutSec seconds.`nContainer startup diagnostics:`n$diagnostic"
         }
+        Set-SpStatUpdateSqlMemoryLimit -Environment $environment
         Write-Host "sql_provider=docker version=$Version image=$image endpoint=127.0.0.1,$port"
         return $environment
     } catch {
@@ -107,4 +149,28 @@ function Stop-SpStatUpdateSqlTestEnvironment {
     Write-Host "sql_provider_cleanup=complete run=$($Environment.RunId)"
 }
 
-Export-ModuleMember -Function Start-SpStatUpdateSqlTestEnvironment,Stop-SpStatUpdateSqlTestEnvironment
+function Get-SpStatUpdateSqlDiagnostics {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Environment)
+
+    $docker = Get-Command docker -ErrorAction Stop
+    $containerLog = @(& $docker.Source logs --tail 100 $Environment.ContainerId 2>&1)
+    $containerLogExitCode = $LASTEXITCODE
+    $agentLogCommand = 'for f in /var/opt/mssql/log/sqlagent.out /var/opt/mssql/log/SQLAGENT.OUT; do if [ -r "$f" ]; then echo "file=$f"; tail -n 100 "$f"; exit 0; fi; done; echo "SQL Server Agent log file unavailable"; exit 0'
+    $agentLog = @(& $docker.Source exec $Environment.ContainerId /bin/sh -c $agentLogCommand 2>&1)
+    $agentLogExitCode = $LASTEXITCODE
+    $containerText = if ($containerLogExitCode -eq 0) { ($containerLog | ForEach-Object { [string]$_ }) -join [Environment]::NewLine } else { "docker logs failed (exit $containerLogExitCode)." }
+    $agentText = if ($agentLogExitCode -eq 0) { ($agentLog | ForEach-Object { [string]$_ }) -join [Environment]::NewLine } else { "Agent log read failed (docker exec exit $agentLogExitCode)." }
+    if ($Environment.Password) {
+        $containerText = $containerText.Replace([string]$Environment.Password, '***')
+        $agentText = $agentText.Replace([string]$Environment.Password, '***')
+    }
+    [pscustomobject]@{
+        ContainerLogTail = $containerText
+        AgentLogTail = $agentText
+        ContainerLogExitCode = $containerLogExitCode
+        AgentLogExitCode = $agentLogExitCode
+    }
+}
+
+Export-ModuleMember -Function Start-SpStatUpdateSqlTestEnvironment,Stop-SpStatUpdateSqlTestEnvironment,Get-SpStatUpdateSqlDiagnostics
