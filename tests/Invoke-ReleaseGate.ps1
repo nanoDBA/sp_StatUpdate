@@ -159,14 +159,9 @@ try {
     $Password = [string]$environment.Password
     $env:SPSTATUPDATE_TEST_SQL_PASSWORD = $Password
 
-    $agentConnectionString = [System.Data.SqlClient.SqlConnectionStringBuilder]::new()
-    $agentConnectionString.DataSource = "$Server,$Port"
-    $agentConnectionString.InitialCatalog = 'master'
-    $agentConnectionString.UserID = 'sa'
-    $agentConnectionString.Password = $Password
-    $agentConnectionString.Encrypt = $false
-    $agentConnectionString.TrustServerCertificate = $true
-    $agentConnection = [System.Data.SqlClient.SqlConnection]::new($agentConnectionString.ConnectionString)
+    $agentConnection = [System.Data.SqlClient.SqlConnection]::new(
+        "Server=$Server,$Port;Database=master;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Connection Timeout=30;Pooling=false"
+    )
     try {
         $agentConnection.Open()
         $agentCommand = $agentConnection.CreateCommand()
