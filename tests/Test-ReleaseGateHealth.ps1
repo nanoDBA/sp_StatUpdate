@@ -61,7 +61,8 @@ try {
 }
 
 $diagnosticPath = Join-Path ([System.IO.Path]::GetTempPath()) ("spstat-health-diag-{0}.json" -f [guid]::NewGuid().ToString('N'))
-$diagnosticEnvironment = [pscustomobject]@{ Password = 'secret-value' }
+$diagnosticPassword = 'unit-' + [guid]::NewGuid().ToString('N')
+$diagnosticEnvironment = [pscustomobject]@{ Password = $diagnosticPassword }
 function Get-TestProviderDiagnostics {
     param($Environment)
     [pscustomobject]@{ ContainerLog = "Agent failed with $($Environment.Password)"; AgentLog = 'service stopped' }
@@ -71,7 +72,7 @@ try {
     $savedDiagnostics = Get-Content -LiteralPath $diagnosticPath -Raw | ConvertFrom-Json
     Assert-Equal 'provider diagnostics saved' $true $savedDiagnostics.available
     Assert-Equal 'provider diagnostics keep Agent log' 'service stopped' $savedDiagnostics.details.AgentLog
-    if ((Get-Content -LiteralPath $diagnosticPath -Raw).Contains('secret-value')) { throw 'provider diagnostics leaked the SQL password.' }
+    if ((Get-Content -LiteralPath $diagnosticPath -Raw).Contains($diagnosticPassword)) { throw 'provider diagnostics leaked the SQL password.' }
 } finally {
     Remove-Item -LiteralPath $diagnosticPath -Force -ErrorAction SilentlyContinue
 }
