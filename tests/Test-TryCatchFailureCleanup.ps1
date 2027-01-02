@@ -235,7 +235,7 @@ SELECT TOP(1) @label=ExtendedInfo.value(N'(/Parameters/RunLabel)[1]',N'nvarchar(
 FROM dbo.CommandLog WHERE ID>@before AND CommandType=N'SP_STATUPDATE_START' ORDER BY ID DESC;
 SELECT Caught=@caught, CaughtSeverity=@caughtSeverity,
        EndCount=(SELECT COUNT_BIG(*) FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_END' AND ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=@label),
-       Status=(SELECT TOP(1) ExtendedInfo.value(N'(/Summary/Status)[1]',N'nvarchar(10)') FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_END' AND ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=@label),
+       Status=(SELECT TOP(1) JSON_VALUE(ExtendedInfo.value(N'(/Summary/JsonSummary)[1]',N'nvarchar(500)'),N'$.status') FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_END' AND ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=@label),
        Found=(SELECT TOP(1) ExtendedInfo.value(N'(/Summary/StatsFound)[1]',N'int') FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_END' AND ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=@label),
        Processed=(SELECT TOP(1) ExtendedInfo.value(N'(/Summary/StatsProcessed)[1]',N'int') FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_END' AND ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=@label);
 "@ -Timeout 180 -FireInfoMessageEventOnUserErrors $false
@@ -252,7 +252,7 @@ EXEC dbo.sp_StatUpdate @Databases=N'$db', @Tables=N'dbo.GoodTarget', @Modificati
 "@ -Timeout 180 -FireInfoMessageEventOnUserErrors $false
     $plainSilentState = Invoke-Sql -Query @"
 SELECT TOP(1) EndCount=(SELECT COUNT_BIG(*) FROM dbo.CommandLog AS e WHERE e.CommandType=N'SP_STATUPDATE_END' AND e.ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=s.ExtendedInfo.value(N'(/Parameters/RunLabel)[1]',N'nvarchar(100)')),
-       Status=(SELECT TOP(1) e.ExtendedInfo.value(N'(/Summary/Status)[1]',N'nvarchar(10)') FROM dbo.CommandLog AS e WHERE e.CommandType=N'SP_STATUPDATE_END' AND e.ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=s.ExtendedInfo.value(N'(/Parameters/RunLabel)[1]',N'nvarchar(100)'))
+       Status=(SELECT TOP(1) JSON_VALUE(e.ExtendedInfo.value(N'(/Summary/JsonSummary)[1]',N'nvarchar(500)'),N'$.status') FROM dbo.CommandLog AS e WHERE e.CommandType=N'SP_STATUPDATE_END' AND e.ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=s.ExtendedInfo.value(N'(/Parameters/RunLabel)[1]',N'nvarchar(100)'))
 FROM dbo.CommandLog AS s WHERE s.CommandType=N'SP_STATUPDATE_START' ORDER BY s.ID DESC;
 "@
     $plainSilentRow = Get-LastRow $plainSilentState
