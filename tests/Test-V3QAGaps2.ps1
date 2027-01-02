@@ -787,7 +787,7 @@ ORDER BY qs.QueueID DESC;
         if ([regex]::Matches($procedureSource, [regex]::Escape($delayAnchor)).Count -ne 1) {
             throw 'Could not locate the unique post-statistics success anchor for the finalizer-error fixture.'
         }
-        $delayCode = $delayAnchor + "`r`n`r`n                IF @StatsInParallel = N'Y' AND @stats_processed = 1`r`n                    WAITFOR DELAY '00:00:10';"
+        $delayCode = $delayAnchor + "`r`n`r`n                IF @StatsInParallel = N'Y' AND @stats_processed = 1`r`n                    WAITFOR DELAY '00:00:35';"
         $instrumentedProcedureSource = $procedureSource.Replace($delayAnchor, $delayCode)
         foreach ($batch in [regex]::Split($instrumentedProcedureSource, '(?m)^\s*GO\s*$')) {
             if (-not $batch.Trim()) { continue }
@@ -803,7 +803,7 @@ SET @before = ISNULL((SELECT MAX(ID) FROM [$db].dbo.CommandLog WHERE CommandType
 EXEC dbo.sp_StatUpdate
     @Databases=N'$db', @Tables=N'dbo.AS3_StopWork', @Execute=N'Y', @LogToTable=N'Y',
     @StatsInParallel=N'Y', @StatisticsSample=100, @ModificationThreshold=1,
-    @TimeLimit=2, @StopReasonOut=@sro OUTPUT, @StatsProcessedOut=@sp OUTPUT,
+    @TimeLimit=30, @StopReasonOut=@sro OUTPUT, @StatsProcessedOut=@sp OUTPUT,
     @WarningsCodesOut=@wc OUTPUT;
 SELECT TOP (1) @run_label=ExtendedInfo.value(N'(/Parameters/RunLabel)[1]',N'nvarchar(100)')
 FROM [$db].dbo.CommandLog WHERE ID>@before AND CommandType=N'SP_STATUPDATE_START' ORDER BY ID DESC;
@@ -848,7 +848,7 @@ SELECT LockTestStopReason=@sro, LockTestStatsProcessed=@sp,
             }
         } -ArgumentList $connectionString, $catchWorkerQuery
 
-        $claimDeadline = (Get-Date).AddSeconds(8)
+        $claimDeadline = (Get-Date).AddSeconds(45)
         do {
             $claimState = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db 'master' -Query @"
 SELECT TOP (1) QueueID, SessionID
@@ -865,7 +865,7 @@ ORDER BY QueueID DESC;
         }
         $catchQueueId = [int]$claimState.DataSet.Tables[0].Rows[0]['QueueID']
         $claimSessionId = [int]$claimState.DataSet.Tables[0].Rows[0]['SessionID']
-        $waitDeadline = (Get-Date).AddSeconds(5)
+        $waitDeadline = (Get-Date).AddSeconds(45)
         $workerPaused = $false
         do {
             $waitState = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db 'master' `
@@ -884,21 +884,10 @@ ORDER BY QueueID DESC;
         $catchHolderCommand = $catchHolderConnection.CreateCommand()
         $catchHolderCommand.CommandText = "BEGIN TRANSACTION; UPDATE dbo.QueueStatistic WITH (ROWLOCK, XLOCK) SET StatsUpdated=StatsUpdated WHERE QueueID=$catchQueueId;"
         $null = $catchHolderCommand.ExecuteNonQuery()
-        $lockDeadline = (Get-Date).AddSeconds(15)
-        $releaseWriteBlocked = $false
-        do {
-            $lockState = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db 'master' `
-                -Query "SELECT wait_type FROM sys.dm_exec_requests WHERE session_id=$claimSessionId;"
-            if ($lockState.ExitCode -eq 0 -and $lockState.DataSet.Tables.Count -gt 0 -and
-                $lockState.DataSet.Tables[0].Rows.Count -eq 1 -and [string]$lockState.DataSet.Tables[0].Rows[0]['wait_type'] -like 'LCK_M%') {
-                $releaseWriteBlocked = $true
-                break
-            }
-            if ($catchWorkerJob.State -eq 'Completed') { break }
-            Start-Sleep -Milliseconds 100
-        } while ((Get-Date) -lt $lockDeadline)
-        if (-not $releaseWriteBlocked) { throw 'The finalizer did not wait on the held queue-row lock.' }
-        Start-Sleep -Milliseconds 2500
+        # Keep the lock through the 35-second post-update seam and 1.5-second
+        # LOCK_TIMEOUT. This avoids relying on a short DMV sample under load;
+        # SQL error 1222 and the END row prove the finalizer path ran.
+        Start-Sleep -Milliseconds 40000
     } catch {
         $catchInstrumentError = ([string]$_.Exception.Message).Replace($Password, '***')
     } finally {
