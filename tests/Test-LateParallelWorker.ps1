@@ -350,8 +350,8 @@ SELECT changed=@@ROWCOUNT;
     if($r.ExitCode -or [int]$r.DataSet.Tables[$r.DataSet.Tables.Count-1].Rows[0]['changed'] -ne $ExpectedRows){throw "Could not reset all $ExpectedRows queue claims for a worker-state case."}
 }
 function Set-DeadQueueOwner {
-    param([int]$QueueId)
-    $r=Invoke-Sql -Db $maintenanceName -Query @"
+    param([int]$QueueId,[int]$ExpectedRows=3,[string]$MaintenanceDatabase=$maintenanceName)
+    $r=Invoke-Sql -Db $MaintenanceDatabase -Query @"
 SET NOCOUNT ON;
 DECLARE @dead_session_id smallint;
 SELECT TOP (1) @dead_session_id = candidate.session_id
@@ -372,7 +372,7 @@ WHERE QueueID=$QueueId;
 SELECT dead_session_id=CONVERT(int,@dead_session_id),queue_rows=COUNT(*)
 FROM dbo.QueueStatistic WHERE QueueID=$QueueId;
 "@
-    if($r.ExitCode -or $r.DataSet.Tables[$r.DataSet.Tables.Count-1].Rows.Count -ne 1 -or [int]$r.DataSet.Tables[$r.DataSet.Tables.Count-1].Rows[0]['queue_rows'] -ne 3){throw 'Could not create three unfinished rows owned by a gone session.'}
+    if($r.ExitCode -or $r.DataSet.Tables[$r.DataSet.Tables.Count-1].Rows.Count -ne 1 -or [int]$r.DataSet.Tables[$r.DataSet.Tables.Count-1].Rows[0]['queue_rows'] -ne $ExpectedRows){throw "Could not create $ExpectedRows unfinished rows owned by a gone session."}
     return [int]$r.DataSet.Tables[$r.DataSet.Tables.Count-1].Rows[0]['dead_session_id']
 }
 function Ensure-CompletedQueue {
@@ -1129,22 +1129,38 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
         Add-Result 'Time limit mid-table keeps the remaining-stat log exact' 'FAIL' $_.Exception.Message.Replace($Password,'***')
     }
 
+    $batchDatabaseName='ParallelBatchRemaining_'+[guid]::NewGuid().ToString('N').Substring(0,8)
     $batchMaintenanceName='ParallelBatchRemainingHarness_'+[guid]::NewGuid().ToString('N').Substring(0,8)
-    $batchMaintenanceCreated=$false
+    $batchDatabaseCreated=$false;$batchMaintenanceCreated=$false
     try {
+        $createBatchDb=Invoke-Sql -Query "CREATE DATABASE [$batchDatabaseName]; ALTER DATABASE [$batchDatabaseName] SET AUTO_UPDATE_STATISTICS OFF; ALTER DATABASE [$batchDatabaseName] SET AUTO_CREATE_STATISTICS OFF;"
+        if($createBatchDb.ExitCode){throw "Could not create isolated batch-count database: $($createBatchDb.Error)"}
+        $batchDatabaseCreated=$true
         New-MaintenanceDatabase $batchMaintenanceName;$batchMaintenanceCreated=$true
-        Set-StatsStale $databaseName
-        $seed=Invoke-Worker -Database $databaseName -BatchLimit 1 -Preset 'OLTP_LIGHT' -Tables 'dbo.Orders,dbo.Customers,dbo.OrderArchive' -MaintenanceDatabase $batchMaintenanceName
+        $batchColumnDdl=(1..12|ForEach-Object{',c{0:D2} int NOT NULL' -f $_}) -join ''
+        $batchStatsDdl=(1..12|ForEach-Object{"CREATE STATISTICS st_Batch_{0:D2} ON dbo.BatchWork(c{0:D2});" -f $_}) -join "`n"
+        $batchModifyDml=(1..12|ForEach-Object{'c{0:D2}=c{0:D2}+1' -f $_}) -join ','
+        $batchStage=Invoke-Sql -Db $batchDatabaseName -Query @"
+CREATE TABLE dbo.BatchWork(id int NOT NULL$batchColumnDdl);
+INSERT dbo.BatchWork(id$((1..12|ForEach-Object{',c{0:D2}' -f $_}) -join ''))
+SELECT TOP(5000) CONVERT(int,ROW_NUMBER() OVER(ORDER BY (SELECT NULL)))$((1..12|ForEach-Object{',1' }) -join '')
+FROM sys.all_objects AS x CROSS JOIN sys.all_objects AS y;
+$batchStatsDdl
+UPDATE dbo.BatchWork SET $batchModifyDml WHERE id<=1000;
+"@
+        if($batchStage.ExitCode){throw "Could not stage the exact 12-statistic batch fixture: $($batchStage.Error)"}
+        $seed=Invoke-Worker -Database $batchDatabaseName -BatchLimit 1 -Preset 'OLTP_LIGHT' -Tables 'dbo.BatchWork' -MaintenanceDatabase $batchMaintenanceName
         if([int]$seed.Summary.StatsProcessed -ne 1){throw "The batch-count setup did not seed a partial queue: status=$($seed.Summary.Status), processed=$($seed.Summary.StatsProcessed), remaining=$($seed.Summary.StatsRemaining)."}
-        $queueResult=Invoke-Sql -Db $batchMaintenanceName -Query "SELECT TOP(1) QueueID FROM dbo.Queue WHERE Parameters LIKE N'%$databaseName%' AND Parameters LIKE N'%@Tables=dbo.Orders,dbo.Customers,dbo.OrderArchive%' ORDER BY QueueID DESC;"
+        $queueResult=Invoke-Sql -Db $batchMaintenanceName -Query "SELECT TOP(1) QueueID FROM dbo.Queue WHERE Parameters LIKE N'%$batchDatabaseName%' AND Parameters LIKE N'%@Tables=dbo.BatchWork%' ORDER BY QueueID DESC;"
         if($queueResult.ExitCode -or $queueResult.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not identify the seeded batch-count queue.'}
         $batchQueueId=[int]$queueResult.DataSet.Tables[0].Rows[0]['QueueID']
-        Reset-QueueClaims $batchQueueId -MaintenanceDatabase $batchMaintenanceName
-        Set-StatsStale $databaseName
+        Reset-QueueClaims $batchQueueId -ExpectedRows 1 -MaintenanceDatabase $batchMaintenanceName
+        $null=Set-DeadQueueOwner $batchQueueId -ExpectedRows 1 -MaintenanceDatabase $batchMaintenanceName
+        $null=Invoke-Sql -Db $batchDatabaseName -Query 'UPDATE dbo.BatchWork SET c01=c01+1,c02=c02+1,c03=c03+1,c04=c04+1,c05=c05+1,c06=c06+1,c07=c07+1,c08=c08+1,c09=c09+1,c10=c10+1,c11=c11+1,c12=c12+1 WHERE id<=1000;'
         $markResult=Invoke-Sql -Db $batchMaintenanceName -Query 'SELECT mark=ISNULL(MAX(ID),0) FROM dbo.CommandLog;'
         if($markResult.ExitCode){throw 'Could not mark the batch-count CommandLog.'}
         $mark=[long]$markResult.DataSet.Tables[0].Rows[0]['mark']
-        $worker=Invoke-Worker -Database $databaseName -BatchLimit 2 -Preset 'OLTP_LIGHT' -Tables 'dbo.Orders,dbo.Customers,dbo.OrderArchive' -MaintenanceDatabase $batchMaintenanceName
+        $worker=Invoke-Worker -Database $batchDatabaseName -BatchLimit 2 -Preset 'OLTP_LIGHT' -Tables 'dbo.BatchWork' -MaintenanceDatabase $batchMaintenanceName
         $end=Get-EndSummary $mark $batchMaintenanceName
         $expectedRemaining=[int]$worker.Summary.StatsFound - [int]$worker.Summary.StatsProcessed - [int]$worker.Summary.StatsFailed - [int]$worker.Summary.StatsSkipped
         $outputRemaining=$worker.Output.StatsRemainingOut
@@ -1157,26 +1173,32 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
     } catch {
         Add-Result 'Batch-limited queue joiner reports only unfinished statistics' 'FAIL' $_.Exception.Message.Replace($Password,'***')
     } finally {
+        if($batchDatabaseCreated){$null=Invoke-Sql -Query "IF DB_ID(N'$batchDatabaseName') IS NOT NULL BEGIN ALTER DATABASE [$batchDatabaseName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$batchDatabaseName]; END;"}
         if($batchMaintenanceCreated){Remove-MaintenanceDatabase $batchMaintenanceName}
     }
 
+    $skipDatabaseName='ParallelSkipMopUp_'+[guid]::NewGuid().ToString('N').Substring(0,8)
     $skipTriggerName='trg_ParallelSkipMopUp_'+[guid]::NewGuid().ToString('N').Substring(0,8)
     $skipMaintenanceName='ParallelSkipMopUpHarness_'+[guid]::NewGuid().ToString('N').Substring(0,8)
-    $skipMaintenanceCreated=$false;$skipTriggerCreated=$false;$skipWorker=$null
+    $skipDatabaseCreated=$false;$skipMaintenanceCreated=$false;$skipTriggerCreated=$false;$skipWorker=$null
     try {
+        $createSkipDb=Invoke-Sql -Query "CREATE DATABASE [$skipDatabaseName]; ALTER DATABASE [$skipDatabaseName] SET AUTO_UPDATE_STATISTICS OFF; ALTER DATABASE [$skipDatabaseName] SET AUTO_CREATE_STATISTICS OFF;"
+        if($createSkipDb.ExitCode){throw "Could not create isolated skip/mop-up database: $($createSkipDb.Error)"}
+        $skipDatabaseCreated=$true
         New-MaintenanceDatabase $skipMaintenanceName;$skipMaintenanceCreated=$true
-        $stage=Invoke-Sql -Db $databaseName -Query @"
-CREATE TABLE dbo.SkipMopUpWork(id int NOT NULL PRIMARY KEY,a int NOT NULL,b int NOT NULL,c int NOT NULL);
+        $stage=Invoke-Sql -Db $skipDatabaseName -Query @"
+CREATE TABLE dbo.SkipMopUpWork(id int NOT NULL,a int NOT NULL,b int NOT NULL,c int NOT NULL);
 INSERT dbo.SkipMopUpWork(id,a,b,c) SELECT TOP(2000) CONVERT(int,ROW_NUMBER() OVER(ORDER BY (SELECT NULL))),1,1,1 FROM sys.all_objects AS x CROSS JOIN sys.all_objects AS y;
 CREATE STATISTICS st_SkipMopUp_a ON dbo.SkipMopUpWork(a);
 CREATE STATISTICS st_SkipMopUp_b ON dbo.SkipMopUpWork(b);
 CREATE STATISTICS st_SkipMopUp_c ON dbo.SkipMopUpWork(c);
+UPDATE STATISTICS dbo.SkipMopUpWork WITH FULLSCAN;
 UPDATE dbo.SkipMopUpWork SET a=a+1,b=b+1 WHERE id<=1000;
 CREATE TABLE dbo.SkipMopUpTriggerState(fired bit NOT NULL);
 INSERT dbo.SkipMopUpTriggerState VALUES (0);
 "@
         if($stage.ExitCode){throw "Could not stage the skipped-statistic/mop-up fixture: $($stage.Error)"}
-        $trigger=Invoke-Sql -Db $databaseName -Query @"
+        $trigger=Invoke-Sql -Db $skipDatabaseName -Query @"
 CREATE TRIGGER [$skipTriggerName] ON DATABASE FOR UPDATE_STATISTICS AS
 BEGIN
     SET NOCOUNT ON;
@@ -1193,9 +1215,9 @@ END;
         $markResult=Invoke-Sql -Db $skipMaintenanceName -Query 'SELECT mark=ISNULL(MAX(ID),0) FROM dbo.CommandLog;'
         if($markResult.ExitCode){throw 'Could not mark the skipped-statistic CommandLog.'}
         $mark=[long]$markResult.DataSet.Tables[0].Rows[0]['mark']
-        $skipWorker=Invoke-Worker -Database $databaseName -TimeLimit 300 -Preset 'OLTP_LIGHT' -Tables 'dbo.SkipMopUpWork' -KeepConnection -DebugMode -MopUpPass 'Y' -MaintenanceDatabase $skipMaintenanceName
-        $updates=Invoke-Sql -Db $skipMaintenanceName -Query "SELECT StatisticsName,update_count=COUNT_BIG(*) FROM dbo.CommandLog WHERE ID>$mark AND CommandType=N'UPDATE_STATISTICS' AND DatabaseName=N'$databaseName' GROUP BY StatisticsName;"
-        $state=Invoke-Sql -Db $databaseName -Query "SELECT trigger_fired=(SELECT fired FROM dbo.SkipMopUpTriggerState),dropped_stat=CASE WHEN EXISTS(SELECT 1 FROM sys.stats WHERE object_id=OBJECT_ID(N'dbo.SkipMopUpWork') AND name=N'st_SkipMopUp_b') THEN 0 ELSE 1 END,c_modifications=ISNULL((SELECT modification_counter FROM sys.dm_db_stats_properties(OBJECT_ID(N'dbo.SkipMopUpWork'),(SELECT stats_id FROM sys.stats WHERE object_id=OBJECT_ID(N'dbo.SkipMopUpWork') AND name=N'st_SkipMopUp_c'))),-1);"
+        $skipWorker=Invoke-Worker -Database $skipDatabaseName -TimeLimit 300 -Preset 'OLTP_LIGHT' -Tables 'dbo.SkipMopUpWork' -KeepConnection -DebugMode -MopUpPass 'Y' -MaintenanceDatabase $skipMaintenanceName
+        $updates=Invoke-Sql -Db $skipMaintenanceName -Query "SELECT StatisticsName,update_count=COUNT_BIG(*) FROM dbo.CommandLog WHERE ID>$mark AND CommandType=N'UPDATE_STATISTICS' AND DatabaseName=N'$skipDatabaseName' GROUP BY StatisticsName;"
+        $state=Invoke-Sql -Db $skipDatabaseName -Query "SELECT trigger_fired=(SELECT fired FROM dbo.SkipMopUpTriggerState),dropped_stat=CASE WHEN EXISTS(SELECT 1 FROM sys.stats WHERE object_id=OBJECT_ID(N'dbo.SkipMopUpWork') AND name=N'st_SkipMopUp_b') THEN 0 ELSE 1 END,c_modifications=ISNULL((SELECT modification_counter FROM sys.dm_db_stats_properties(OBJECT_ID(N'dbo.SkipMopUpWork'),(SELECT stats_id FROM sys.stats WHERE object_id=OBJECT_ID(N'dbo.SkipMopUpWork') AND name=N'st_SkipMopUp_c'))),-1);"
         $queueState=Invoke-Sql -Db $skipMaintenanceName -Query "SELECT rows=COUNT_BIG(*),open_claims=COALESCE(SUM(CASE WHEN TableStartTime IS NOT NULL AND TableEndTime IS NULL THEN 1 ELSE 0 END),0),unfinished=COALESCE(SUM(CASE WHEN TableEndTime IS NULL THEN 1 ELSE 0 END),0) FROM dbo.QueueStatistic;"
         if($updates.ExitCode -or $state.ExitCode -or $queueState.ExitCode){throw 'Could not read skipped-statistic, mop-up, and queue state evidence.'}
         $updateRows=@($updates.DataSet.Tables[0].Rows)
@@ -1210,8 +1232,8 @@ END;
         Add-Result 'Skipped statistic closes its claim before parallel mop-up re-entry' 'FAIL' $_.Exception.Message.Replace($Password,'***')
     } finally {
         if($skipWorker -and $skipWorker.Connection){$skipWorker.Connection.Dispose()}
-        if($skipTriggerCreated){$null=Invoke-Sql -Db $databaseName -Query "DROP TRIGGER [$skipTriggerName] ON DATABASE;"}
-        $null=Invoke-Sql -Db $databaseName -Query 'IF OBJECT_ID(N''dbo.SkipMopUpTriggerState'',N''U'') IS NOT NULL DROP TABLE dbo.SkipMopUpTriggerState; IF OBJECT_ID(N''dbo.SkipMopUpWork'',N''U'') IS NOT NULL DROP TABLE dbo.SkipMopUpWork;'
+        if($skipTriggerCreated){$null=Invoke-Sql -Db $skipDatabaseName -Query "DROP TRIGGER [$skipTriggerName] ON DATABASE;"}
+        if($skipDatabaseCreated){$null=Invoke-Sql -Query "IF DB_ID(N'$skipDatabaseName') IS NOT NULL BEGIN ALTER DATABASE [$skipDatabaseName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$skipDatabaseName]; END;"}
         if($skipMaintenanceCreated){Remove-MaintenanceDatabase $skipMaintenanceName}
     }
     Set-StatsStale $databaseName
