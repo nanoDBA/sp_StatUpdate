@@ -36,11 +36,15 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    3.12.13.2027.01.01 (Major.Minor.Patch.YYYY.MM.DD)
+Version:    3.12.14.2027.01.01 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
 
-History:    3.12.13.2027.01.01 - Before this release, assembled messages
+History:    3.12.14.2027.01.01 - Run labels now retain the existing
+                            server/date/time prefix and append milliseconds
+                            and the session ID, keeping same-second runs
+                            distinct.
+            3.12.13.2027.01.01 - Before this release, assembled messages
                             containing a percent sign could be interpreted
                             as RAISERROR format text, causing errors or lost
                             warnings. Both procedures now pass message text
@@ -1200,7 +1204,7 @@ BEGIN
     SET CONCAT_NULL_YIELDS_NULL ON;
 
     DECLARE
-        @procedure_version varchar(20) = '3.12.13.2027.01.01',
+        @procedure_version varchar(20) = '3.12.14.2027.01.01',
         @procedure_version_date datetime = '20270101',
         @procedure_name sysname = OBJECT_NAME(@@PROCID),
         @procedure_schema sysname = OBJECT_SCHEMA_NAME(@@PROCID);
@@ -1920,9 +1924,11 @@ BEGIN
     Run identification for tracking completion
     */
     DECLARE
-        @run_label nvarchar(100) = CONVERT(nvarchar(128), SERVERPROPERTY(N'ServerName'))
+        @run_label_base nvarchar(160) = CONVERT(nvarchar(128), SERVERPROPERTY(N'ServerName'))
             + N'_' + CONVERT(nvarchar(20), @start_time, 112)
             + N'_' + REPLACE(CONVERT(nvarchar(20), @start_time, 108), N':', N''), /* #429 */
+        @run_label_suffix nvarchar(20) = N'_' + RIGHT(N'000' + CONVERT(nvarchar(3), DATEPART(MILLISECOND, @start_time)), 3)
+            + N'_' + CONVERT(nvarchar(10), @@SPID),
         @stop_reason nvarchar(50) = NULL,
         @first_failure_error_number int = NULL,
         @first_failure_error_message nvarchar(3000) = NULL,
@@ -1937,6 +1943,8 @@ BEGIN
         @mop_up_order_expr nvarchar(400) = NULL, /* tracking issue: mop-up ORDER BY expression honoring non-QS @SortOrder values (set after sort-order resolution) */
         @current_from_mop_up bit = 0, /* tracking issue: per-row mop-up-origin flag from #stats_to_process (QualifyReason's @in_mop_up is session-scoped and mislabels priority-pass leftovers) */
         @io_corruption_warned bit = 0; /* lfbv: deduplication flag for IO_CORRUPTION warning code (mirrors @mop_up_done idiom) */
+
+    DECLARE @run_label nvarchar(100) = LEFT(@run_label_base, 100 - LEN(@run_label_suffix)) + @run_label_suffix;
 
     /*
     Counters

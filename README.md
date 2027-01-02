@@ -933,11 +933,12 @@ EXEC dbo.sp_StatUpdate
 
 ## Version History 📜
 
-**Current version:** `3.12.13.2027.01.01` (proc) &nbsp;·&nbsp; `2027.01.01.1` (diag)
+**Current version:** `3.12.14.2027.01.01` (proc) &nbsp;·&nbsp; `2027.01.01.1` (diag)
 
 <details>
 <summary><strong>📜 Show full changelog (60+ releases)</strong></summary>
 
+- **3.12.14.2027.01.01** - Run labels keep their existing server/date/time prefix and add milliseconds plus the SQL session ID. Runs that start in the same second now keep separate CommandLog and diagnostic histories. Example: `Server_20270101_190000` becomes `Server_20270101_190000_123_57`.
 - **3.12.13.2027.01.01** - Before this release, assembled messages with percent signs could be interpreted as `RAISERROR` format text, causing errors or lost warnings. Both procedures now pass message text through a fixed `%s` format and format existing substitutions first. A full-log probe now confirms the log-space warning, warning code, and fail-fast stop are reported together.
 - **Diag 2027.01.01.1** - Pass assembled diagnostic messages as data to `RAISERROR` so percent signs in names and findings cannot be interpreted as format placeholders.
 - **3.12.12.2027.01.01** - Before this release, the first failed statistic raised an error directly into the caller's `TRY/CATCH`; the run stopped before writing its END row, closing the failed statistic's log row, processing later statistics, or releasing a parallel claim. Now each failure is still printed and logged, and the procedure raises one error after finalization. A caller's `TRY/CATCH` therefore sees the error only after the run is recorded and cleanup is complete. A caller without `TRY/CATCH` receives one final error instead of one error per failed statistic. OUTPUT parameters are not returned when the caller catches that error.
