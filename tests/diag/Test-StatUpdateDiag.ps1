@@ -2144,25 +2144,18 @@ FROM @runs AS r;
     $mixedMap = Get-RSBySignature $mixedData
     $runDetail = $mixedMap['RunDetail']
     $mixedRunRows = if ($runDetail) { @($runDetail.Rows | Where-Object { [string]$_.RunLabel -ceq $oldRunLabel -or [string]$_.RunLabel -ceq $newRunLabel }) } else { @() }
-    $historyCounts = Invoke-SqlQuery -Query "SELECT RunLabel, HistoryRows=COUNT(*) FROM dbo.StatUpdateDiagHistory WHERE RunLabel IN (N'$($oldRunLabel.Replace("'","''"))',N'$($newRunLabel.Replace("'","''"))') GROUP BY RunLabel;"
-    $historyOld = @($historyCounts.Rows | Where-Object { [string]$_.RunLabel -ceq $oldRunLabel })
-    $historyNew = @($historyCounts.Rows | Where-Object { [string]$_.RunLabel -ceq $newRunLabel })
+    $oldDetailRows = @($mixedRunRows | Where-Object { [string]$_.RunLabel -ceq $oldRunLabel })
+    $newDetailRows = @($mixedRunRows | Where-Object { [string]$_.RunLabel -ceq $newRunLabel })
     $mixedPassed = $mixedRunRows.Count -eq 2 -and
-        @($mixedRunRows | Where-Object { [string]$_.RunLabel -cnotin @($oldRunLabel, $newRunLabel) }).Count -eq 0 -and
-        $historyOld.Count -eq 1 -and [int]$historyOld[0].HistoryRows -eq 1 -and
-        $historyNew.Count -eq 1 -and [int]$historyNew[0].HistoryRows -eq 1
-    Write-TestResult -Name 'Diagnostic history keeps old and suffixed run labels distinct' -Passed $mixedPassed -Detail "RunDetail rows=$($mixedRunRows.Count); one history row per label=$($historyOld.Count -eq 1 -and $historyNew.Count -eq 1)"
-    Invoke-SqlQuery -Query "DELETE FROM dbo.StatUpdateDiagHistory WHERE RunLabel IN (N'$($oldRunLabel.Replace("'","''"))',N'$($newRunLabel.Replace("'","''"))'); DELETE FROM dbo.CommandLog WHERE ObjectName IN (N'RunLabelOldForm',N'RunLabelSuffixedForm') AND DatabaseName=N'TestDB';" | Out-Null
+        $oldDetailRows.Count -eq 1 -and $newDetailRows.Count -eq 1 -and
+        @($mixedRunRows | Where-Object { [bool]$_.IsKilled }).Count -eq 0
+    Write-TestResult -Name 'Diagnostic history keeps old and suffixed run labels distinct' -Passed $mixedPassed -Detail "RunDetail rows=$($mixedRunRows.Count); old label rows=$($oldDetailRows.Count); suffixed label rows=$($newDetailRows.Count); killed rows=$(@($mixedRunRows | Where-Object { [bool]$_.IsKilled }).Count)"
+    Invoke-SqlQuery -Query "DELETE FROM dbo.CommandLog WHERE ObjectName IN (N'RunLabelOldForm',N'RunLabelSuffixedForm') AND DatabaseName=N'TestDB';" | Out-Null
 }
 catch {
     Write-TestResult -Name 'Diagnostic history keeps old and suffixed run labels distinct' -Passed $false -Detail "line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)"
     try {
         Invoke-SqlQuery -Query "DELETE FROM dbo.CommandLog WHERE ObjectName IN (N'RunLabelOldForm',N'RunLabelSuffixedForm') AND DatabaseName=N'TestDB';" | Out-Null
-        if ($oldRunLabel -and $newRunLabel) {
-            $safeOldLabel = $oldRunLabel.Replace("'", "''")
-            $safeNewLabel = $newRunLabel.Replace("'", "''")
-            Invoke-SqlQuery -Query "DELETE FROM dbo.StatUpdateDiagHistory WHERE RunLabel IN (N'$safeOldLabel',N'$safeNewLabel');" | Out-Null
-        }
     } catch {}
 }
 
