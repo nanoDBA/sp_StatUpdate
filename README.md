@@ -935,6 +935,8 @@ EXEC dbo.sp_StatUpdate
 
 When a run finishes with `Status = ERROR`, the procedure raises one severity 16 error after it writes the END row and summary and finishes cleanup. SQL Agent records the job step as failed. `WARNING` and `SUCCESS` do not raise an error, so their job steps succeed. A caller using `TRY/CATCH` receives the error there; output parameters are not returned on an error exit.
 
+A parallel worker that ends with work remaining and none processed—for example, because its time limit expired while peers still held every table—is an ERROR and fails its step. A worker whose peers completed the queue does not fail the step.
+
 ## Version History 📜
 
 **Current version:** `3.12.15.2027.01.02` (proc) &nbsp;·&nbsp; `2027.01.01.1` (diag)

@@ -162,6 +162,7 @@ function Start-WorkerAsync {
     param([string]$Database,[string]$Tables='',[string]$MaintenanceDatabase=$maintenanceName,[int]$LockTimeout=-1,[int]$StatisticsSample=1)
     $cs = "Server=$Server,$Port;Database=$MaintenanceDatabase;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
     $connection=[System.Data.SqlClient.SqlConnection]::new($cs)
+    $connection.FireInfoMessageEventOnUserErrors = $true
     $command=$null
     try {
         $connection.Open()
@@ -908,7 +909,7 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
         Set-StatsStale $databaseName
         $mark=Get-Mark
         $holder=Start-QueueHolder -QueueId $queueId -Mode Running -TableCount 1
-        $worker=Invoke-Worker $databaseName 0
+        $worker=Invoke-Worker $databaseName 0 -FireInfoMessageOnUserErrors
         $counts=Get-Counts $databaseName $mark
         $updates=[int](($counts|Measure-Object -Property update_count -Sum).Sum)
         $remaining=[int]$worker.Summary.StatsRemaining
@@ -937,7 +938,7 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
             Set-StatsStale $databaseName
             $mark=Get-Mark
             $holder=Start-QueueHolder -QueueId $queueId -Mode $mode
-            $worker=Invoke-Worker $databaseName
+            $worker=Invoke-Worker $databaseName -FireInfoMessageOnUserErrors
             $counts=Get-Counts $databaseName $mark
             $updates=[int](($counts|Measure-Object -Property update_count -Sum).Sum)
             $actual=[ordered]@{status=$worker.Summary.Status;status_message=$worker.Summary.StatusMessage;return_code=$worker.ReturnCode;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_remaining=$worker.Summary.StatsRemaining;warnings_codes=$worker.Summary.WarningsCodes;updates=$updates;holder_session=$holder.SessionId;holder_mode=$mode;holder_setup_attempt=$holder.SetupAttempt;holder_exact_active_requests=$holder.ExactActiveRequests}
@@ -970,7 +971,7 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
             if($edit.ExitCode -or [int]$edit.DataSet.Tables[$edit.DataSet.Tables.Count-1].Rows[0]['changed'] -ne 3){throw 'Could not set the pre-login claim time for all held tables.'}
             $before=Invoke-Sql -Db $maintenanceName -Query "SELECT total=COUNT(*),unfinished=ISNULL(SUM(CASE WHEN TableEndTime IS NULL THEN 1 ELSE 0 END),0) FROM dbo.QueueStatistic WHERE QueueID=$queueId;"
             if($before.ExitCode -or [int]$before.DataSet.Tables[0].Rows[0]['total'] -ne 3){throw 'The pre-login claim fixture did not retain all three queue rows.'}
-            $worker=Invoke-Worker $databaseName
+            $worker=Invoke-Worker $databaseName -FireInfoMessageOnUserErrors
             $counts=Get-Counts $databaseName $mark
             $updates=[int](($counts|Measure-Object -Property update_count -Sum).Sum)
             $after=Invoke-Sql -Db $maintenanceName -Query "SELECT total=COUNT(*),unfinished=ISNULL(SUM(CASE WHEN TableEndTime IS NULL THEN 1 ELSE 0 END),0) FROM dbo.QueueStatistic WHERE QueueID=$queueId;"
@@ -1122,7 +1123,7 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
     $r=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET TablePriority=CASE ObjectName WHEN N'Orders' THEN 1 WHEN N'Customers' THEN 2 ELSE 3 END,DatabaseName=N'$missingDatabase' WHERE QueueID=$queueId AND ObjectName=N'OrderArchive';"
     if($r.ExitCode){throw 'Could not inject the missing-database lookup fault.'}
     $lookupMark=Get-Mark
-    $failedLookup=Invoke-Worker $databaseName -KeepConnection
+    $failedLookup=Invoke-Worker $databaseName -KeepConnection -FireInfoMessageOnUserErrors
     $failedLookupConnection=$failedLookup.Connection
     $failedCounts=Get-Counts $databaseName $lookupMark
     $failedQueue=Invoke-Sql -Db $maintenanceName -Query "SELECT DatabaseName,ObjectName,TablePriority,TableStartTime,TableEndTime,StatsUpdated,StatsFailed,StatsSkipped FROM dbo.QueueStatistic WHERE QueueID=$queueId ORDER BY TablePriority;"
@@ -1305,8 +1306,8 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
         $r=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET TablePriority=CASE ObjectName WHEN N'Orders' THEN 1 WHEN N'Customers' THEN 2 ELSE 3 END,DatabaseName=N'$missingDatabase' WHERE QueueID=$queueId;"
         if($r.ExitCode){throw 'Could not inject lookup faults for every queued table.'}
         $allFaultsMark=Get-Mark
-        $firstFault=Invoke-Worker $databaseName -FailFast 'Y' -MopUpPass 'Y'
-        $retryFault=Invoke-Worker $databaseName -FailFast 'Y' -MopUpPass 'Y'
+        $firstFault=Invoke-Worker $databaseName -FailFast 'Y' -MopUpPass 'Y' -FireInfoMessageOnUserErrors
+        $retryFault=Invoke-Worker $databaseName -FailFast 'Y' -MopUpPass 'Y' -FireInfoMessageOnUserErrors
         $allFaultCounts=Get-Counts $databaseName $allFaultsMark
         $allFaultRows=Invoke-Sql -Db $maintenanceName -Query "SELECT TableEndTime,StatsUpdated,StatsFailed,StatsSkipped FROM dbo.QueueStatistic WHERE QueueID=$queueId;"
         if($allFaultRows.ExitCode){throw 'Could not read all-lookup-fail queue evidence.'}
@@ -1372,7 +1373,7 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
 
         $r=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET TablePriority=CASE ObjectName WHEN N'Orders' THEN 1 WHEN N'Customers' THEN 2 ELSE 3 END,TableStartTime=SYSDATETIME(),TableEndTime=NULL,SessionID=32000,RequestID=NULL,RequestStartTime=NULL,ClaimLoginTime=NULL,LastStatCompletedAt=NULL,StatsUpdated=0,StatsFailed=0,StatsSkipped=0,DatabaseName=CASE WHEN ObjectName=N'OrderArchive' THEN N'$missingDatabase' ELSE N'$databaseName' END WHERE QueueID=$discoveryQueueId; SELECT changed=@@ROWCOUNT;"
         if($r.ExitCode -or [int]$r.DataSet.Tables[$r.DataSet.Tables.Count-1].Rows[0]['changed'] -ne 3){throw 'Could not stage the three dead-owner queue rows.'}
-        $joiner=Invoke-Worker -Database $databaseList -Tables $tableList -KeepConnection
+        $joiner=Invoke-Worker -Database $databaseList -Tables $tableList -KeepConnection -FireInfoMessageOnUserErrors
         $joinerConnection=$joiner.Connection
         $joinCounts=Get-Counts $databaseName $discoverMark
         $faultQueue=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET DatabaseName=N'$databaseName' WHERE QueueID=$discoveryQueueId AND ObjectName=N'OrderArchive'; SELECT changed=@@ROWCOUNT;"
