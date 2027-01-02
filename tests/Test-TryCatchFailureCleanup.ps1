@@ -29,6 +29,7 @@ function Invoke-Sql {
     $connectionString = "Server=$Server,$port;Database=$Database;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
     $messages = [System.Collections.ArrayList]::new()
     $severityClasses = [System.Collections.ArrayList]::new()
+    $connection = $null
     try {
         $connection = [System.Data.SqlClient.SqlConnection]::new($connectionString)
         $connection.add_InfoMessage({
@@ -48,10 +49,16 @@ function Invoke-Sql {
         return @{ Output = $messages; SeverityClasses = $severityClasses; DataSet = $dataSet; ExitCode = 0 }
     } catch {
         $inner = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
-        if ($_.Exception -is [System.Data.SqlClient.SqlException]) {
-            foreach ($sqlError in $_.Exception.Errors) { $null = $severityClasses.Add([int]$sqlError.Class) }
+        $exception = $_.Exception
+        while ($exception -and $exception -isnot [System.Data.SqlClient.SqlException]) {
+            $exception = $exception.InnerException
+        }
+        if ($exception -is [System.Data.SqlClient.SqlException]) {
+            foreach ($sqlError in $exception.Errors) { $null = $severityClasses.Add([int]$sqlError.Class) }
         }
         return @{ Output = @($inner) + $messages; SeverityClasses = $severityClasses; DataSet = $null; ExitCode = 1 }
+    } finally {
+        if ($connection) { $connection.Dispose() }
     }
 }
 
