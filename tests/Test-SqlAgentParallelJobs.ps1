@@ -821,9 +821,11 @@ Add-Check 'SQL Agent test objects are cleaned up' $cleanupPassed $cleanupDetail
 
 $requiredNames = @(
     'SQL Server Agent is running in the test server',
-    'SQL sessions reach a shared start barrier before parallel calls',
+    'SQL Agent schedules four parallel jobs for the same second',
     'Same-second SQL Agent jobs each update every stale statistic once',
     'Same-second SQL Agent summaries avoid WARNING when every statistic updates once',
+    'Four SQL sessions reach the procedure start-time barrier',
+    'Same-second procedure entries get distinct labels and own their rows',
     'SQL Agent jobs run with staggered start times',
     'Staggered SQL Agent jobs each update every stale statistic once',
     'A failed statistic records Agent history, END, later work and queue state',
@@ -847,6 +849,6 @@ if ($ResultsPath) {
     $evidencePath = Join-Path (Split-Path -Parent $ResultsPath) 'sql-agent-job-evidence.json'
     $evidence | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $evidencePath -Encoding utf8
     Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
-    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $alive -Suite 'SqlAgentParallelJobs' -ExpectedCount 10 -Checks $checks -StartedAt $startedAt -EndedAt (Get-Date) -DurationMs ([Math]::Max(1,[long]((Get-Date)-$startedAt).TotalMilliseconds)))
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $alive -Suite 'SqlAgentParallelJobs' -ExpectedCount 11 -Checks $checks -StartedAt $startedAt -EndedAt (Get-Date) -DurationMs ([Math]::Max(1,[long]((Get-Date)-$startedAt).TotalMilliseconds)))
 }
 if (@($results | Where-Object Result -ne 'PASS').Count -gt 0) { exit 1 }
