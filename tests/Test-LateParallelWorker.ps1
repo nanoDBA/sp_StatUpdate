@@ -1197,7 +1197,7 @@ UPDATE dbo.BatchWork SET $batchModifyDml WHERE id<=1000;
     $skipDatabaseName='ParallelSkipMopUp_'+[guid]::NewGuid().ToString('N').Substring(0,8)
     $skipTriggerName='trg_ParallelSkipMopUp_'+[guid]::NewGuid().ToString('N').Substring(0,8)
     $skipMaintenanceName='ParallelSkipMopUpHarness_'+[guid]::NewGuid().ToString('N').Substring(0,8)
-    $skipDatabaseCreated=$false;$skipMaintenanceCreated=$false;$skipTriggerCreated=$false;$skipWorker=$null
+    $skipDatabaseCreated=$false;$skipMaintenanceCreated=$false;$catchMaintenanceCreated=$false;$skipTriggerCreated=$false;$skipWorker=$null
     try {
         $createSkipDb=Invoke-Sql -Query "CREATE DATABASE [$skipDatabaseName]; ALTER DATABASE [$skipDatabaseName] SET AUTO_UPDATE_STATISTICS OFF; ALTER DATABASE [$skipDatabaseName] SET AUTO_CREATE_STATISTICS OFF;"
         if($createSkipDb.ExitCode){throw "Could not create isolated skip/mop-up database: $($createSkipDb.Error)"}
@@ -1253,12 +1253,14 @@ UPDATE dbo.SkipMopUpWork SET a=a+1,b=b+1,c=c+1 WHERE id<=1000;
 UPDATE dbo.SkipMopUpTriggerState SET fired=0;
 "@
         if($catchStage.ExitCode){throw 'Could not restage the mid-update TOCTOU case.'}
-        $catchMarkResult=Invoke-Sql -Db $skipMaintenanceName -Query 'SELECT mark=ISNULL(MAX(ID),0) FROM dbo.CommandLog;'
+        $catchMaintenanceName='ParallelSkipCatchHarness_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+        New-MaintenanceDatabase $catchMaintenanceName;$catchMaintenanceCreated=$true
+        $catchMarkResult=Invoke-Sql -Db $catchMaintenanceName -Query 'SELECT mark=ISNULL(MAX(ID),0) FROM dbo.CommandLog;'
         if($catchMarkResult.ExitCode){throw 'Could not mark the mid-update TOCTOU CommandLog.'}
         $catchMark=[long]$catchMarkResult.DataSet.Tables[0].Rows[0]['mark']
-        $catchWorker=Invoke-Worker -Database $skipDatabaseName -TimeLimit 300 -Preset 'OLTP_LIGHT' -Tables 'dbo.SkipMopUpWork' -MaintenanceDatabase $skipMaintenanceName
-        $catchRows=Invoke-Sql -Db $skipMaintenanceName -Query "SELECT q.QueueID,qs.StatsCount,qs.StatsUpdated,qs.StatsFailed,qs.StatsSkipped,qs.TableEndTime FROM dbo.Queue AS q JOIN dbo.QueueStatistic AS qs ON qs.QueueID=q.QueueID WHERE q.Parameters LIKE N'%$skipDatabaseName%' AND qs.DatabaseName=N'$skipDatabaseName' AND qs.ObjectName=N'SkipMopUpWork' ORDER BY q.QueueID DESC;"
-        $catchLog=Invoke-Sql -Db $skipMaintenanceName -Query "SELECT rows=COUNT_BIG(*),toctou_rows=COALESCE(SUM(CASE WHEN ErrorMessage LIKE N'TOCTOU_SKIP%' THEN 1 ELSE 0 END),0),real_updates=COALESCE(SUM(CASE WHEN ErrorMessage IS NULL OR ErrorMessage NOT LIKE N'TOCTOU_SKIP%' THEN 1 ELSE 0 END),0) FROM dbo.CommandLog WHERE ID>$catchMark AND CommandType=N'UPDATE_STATISTICS' AND DatabaseName=N'$skipDatabaseName';"
+        $catchWorker=Invoke-Worker -Database $skipDatabaseName -TimeLimit 300 -Preset 'OLTP_LIGHT' -Tables 'dbo.SkipMopUpWork' -MaintenanceDatabase $catchMaintenanceName
+        $catchRows=Invoke-Sql -Db $catchMaintenanceName -Query "SELECT q.QueueID,qs.StatsCount,qs.StatsUpdated,qs.StatsFailed,qs.StatsSkipped,qs.TableEndTime FROM dbo.Queue AS q JOIN dbo.QueueStatistic AS qs ON qs.QueueID=q.QueueID WHERE q.Parameters LIKE N'%$skipDatabaseName%' AND qs.DatabaseName=N'$skipDatabaseName' AND qs.ObjectName=N'SkipMopUpWork' ORDER BY q.QueueID DESC;"
+        $catchLog=Invoke-Sql -Db $catchMaintenanceName -Query "SELECT rows=COUNT_BIG(*),toctou_rows=COALESCE(SUM(CASE WHEN ErrorMessage LIKE N'TOCTOU_SKIP%' THEN 1 ELSE 0 END),0),real_updates=COALESCE(SUM(CASE WHEN ErrorMessage IS NULL OR ErrorMessage NOT LIKE N'TOCTOU_SKIP%' THEN 1 ELSE 0 END),0) FROM dbo.CommandLog WHERE ID>$catchMark AND CommandType=N'UPDATE_STATISTICS' AND DatabaseName=N'$skipDatabaseName';"
         if($catchRows.ExitCode -or $catchRows.DataSet.Tables[0].Rows.Count -lt 1 -or $catchLog.ExitCode){throw 'Could not read mid-update TOCTOU queue totals.'}
         $catchRow=$catchRows.DataSet.Tables[0].Rows[0];$catchEvidence=$catchLog.DataSet.Tables[0].Rows[0]
         $catchTotal=[int]$catchRow['StatsUpdated']+[int]$catchRow['StatsFailed']+[int]$catchRow['StatsSkipped']
@@ -1271,6 +1273,7 @@ UPDATE dbo.SkipMopUpTriggerState SET fired=0;
         if($skipWorker -and $skipWorker.Connection){$skipWorker.Connection.Dispose()}
         if($skipTriggerCreated){$null=Invoke-Sql -Db $skipDatabaseName -Query "DROP TRIGGER [$skipTriggerName] ON DATABASE;"}
         if($skipDatabaseCreated){$null=Invoke-Sql -Query "IF DB_ID(N'$skipDatabaseName') IS NOT NULL BEGIN ALTER DATABASE [$skipDatabaseName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$skipDatabaseName]; END;"}
+        if($catchMaintenanceCreated){Remove-MaintenanceDatabase $catchMaintenanceName}
         if($skipMaintenanceCreated){Remove-MaintenanceDatabase $skipMaintenanceName}
     }
     Set-StatsStale $databaseName
