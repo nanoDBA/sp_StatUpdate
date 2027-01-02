@@ -738,15 +738,15 @@ UPDATE dbo.AS3_ReadLockPeer SET C001=C001+1;
 SET LOCK_TIMEOUT 1500;
 DECLARE @sro nvarchar(50), @sp int, @wc nvarchar(max), @before bigint,
         @run_label nvarchar(100), @end_rows bigint;
-SET @before = ISNULL((SELECT MAX(ID) FROM [$db].dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_START'), 0);
+SET @before = ISNULL((SELECT MAX(ID) FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_START'), 0);
 EXEC dbo.sp_StatUpdate
     @Databases=N'$db', @Tables=N'dbo.AS3_ReadLockWork,dbo.AS3_ReadLockPeer', @Execute=N'Y', @LogToTable=N'Y',
     @StatsInParallel=N'Y', @StatisticsSample=100, @ModificationThreshold=1,
     @TimeLimit=15, @StopReasonOut=@sro OUTPUT, @StatsProcessedOut=@sp OUTPUT,
     @WarningsCodesOut=@wc OUTPUT;
 SELECT TOP (1) @run_label=ExtendedInfo.value(N'(/Parameters/RunLabel)[1]',N'nvarchar(100)')
-FROM [$db].dbo.CommandLog WHERE ID>@before AND CommandType=N'SP_STATUPDATE_START' ORDER BY ID DESC;
-SET @end_rows=(SELECT COUNT_BIG(*) FROM [$db].dbo.CommandLog
+FROM dbo.CommandLog WHERE ID>@before AND CommandType=N'SP_STATUPDATE_START' ORDER BY ID DESC;
+SET @end_rows=(SELECT COUNT_BIG(*) FROM dbo.CommandLog
                WHERE CommandType=N'SP_STATUPDATE_END'
                AND ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=@run_label);
 SELECT LockTestStopReason=@sro, LockTestStatsProcessed=@sp,
@@ -966,15 +966,15 @@ ORDER BY qs.QueueID DESC;
 SET LOCK_TIMEOUT 1500;
 DECLARE @sro nvarchar(50), @sp int, @wc nvarchar(max), @before bigint,
         @run_label nvarchar(100), @end_rows bigint;
-SET @before = ISNULL((SELECT MAX(ID) FROM [$db].dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_START'), 0);
+SET @before = ISNULL((SELECT MAX(ID) FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_START'), 0);
 EXEC dbo.sp_StatUpdate
     @Databases=N'$db', @Tables=N'dbo.AS3_StopWork', @Execute=N'Y', @LogToTable=N'Y',
     @StatsInParallel=N'Y', @StatisticsSample=100, @ModificationThreshold=1,
     @TimeLimit=15, @StopReasonOut=@sro OUTPUT, @StatsProcessedOut=@sp OUTPUT,
     @WarningsCodesOut=@wc OUTPUT;
 SELECT TOP (1) @run_label=ExtendedInfo.value(N'(/Parameters/RunLabel)[1]',N'nvarchar(100)')
-FROM [$db].dbo.CommandLog WHERE ID>@before AND CommandType=N'SP_STATUPDATE_START' ORDER BY ID DESC;
-SET @end_rows=(SELECT COUNT_BIG(*) FROM [$db].dbo.CommandLog
+FROM dbo.CommandLog WHERE ID>@before AND CommandType=N'SP_STATUPDATE_START' ORDER BY ID DESC;
+SET @end_rows=(SELECT COUNT_BIG(*) FROM dbo.CommandLog
                WHERE CommandType=N'SP_STATUPDATE_END'
                AND ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=@run_label);
 SELECT LockTestStopReason=@sro, LockTestStatsProcessed=@sp,
