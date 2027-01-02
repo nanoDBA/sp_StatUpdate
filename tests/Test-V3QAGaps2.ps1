@@ -698,6 +698,173 @@ ORDER BY qs.QueueID DESC;
     Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db $db `
         -Query 'DROP TABLE IF EXISTS dbo.AS3_StopWork;' | Out-Null
 
+    # A01h: a different locked queue row must not prevent summary or END output.
+    $readLockFixtureSql = @"
+DROP TABLE IF EXISTS dbo.AS3_ReadLockWork;
+DROP TABLE IF EXISTS dbo.AS3_ReadLockPeer;
+CREATE TABLE dbo.AS3_ReadLockWork (RowID int NOT NULL, C001 int NOT NULL);
+CREATE TABLE dbo.AS3_ReadLockPeer (RowID int NOT NULL, C001 int NOT NULL);
+;WITH n AS (SELECT TOP (2000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS RowID FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b)
+INSERT dbo.AS3_ReadLockWork SELECT CONVERT(int,RowID),CONVERT(int,RowID) FROM n;
+INSERT dbo.AS3_ReadLockPeer SELECT RowID,C001 FROM dbo.AS3_ReadLockWork;
+CREATE STATISTICS AS3_ReadLockWork_C001 ON dbo.AS3_ReadLockWork (C001);
+CREATE STATISTICS AS3_ReadLockPeer_C001 ON dbo.AS3_ReadLockPeer (C001);
+UPDATE dbo.AS3_ReadLockWork SET C001=C001+1;
+UPDATE dbo.AS3_ReadLockPeer SET C001=C001+1;
+"@
+    $readLockFixture = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db $db `
+        -Query $readLockFixtureSql -Timeout 120
+    $readLockQueueId = $null
+    $readLockClaimedObject = ''
+    $readLockWorkerJob = $null
+    $readLockHolderConnection = $null
+    $readLockWorker = $null
+    $readLockInstrumentError = ''
+    try {
+        if ($readLockFixture.ExitCode -ne 0) { throw 'Could not create the queue-summary read-lock fixture.' }
+        $procedureSource = [IO.File]::ReadAllText($ProcFile)
+        $delayAnchor = '@duration_ms = DATEDIFF(MILLISECOND, @current_start_time, @current_end_time);'
+        $delayCode = $delayAnchor + "`r`n`r`n                IF @StatsInParallel = N'Y' AND @stats_processed = 1`r`n                    WAITFOR DELAY '00:00:17';"
+        if ([regex]::Matches($procedureSource, [regex]::Escape($delayAnchor)).Count -ne 1) {
+            throw 'Could not locate the unique queue-summary read-lock test seam.'
+        }
+        foreach ($batch in [regex]::Split($procedureSource.Replace($delayAnchor, $delayCode), '(?m)^\s*GO\s*$')) {
+            if (-not $batch.Trim()) { continue }
+            $install = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Query $batch -Timeout 180
+            if ($install.ExitCode -ne 0) { throw 'Could not install the queue-summary read-lock test procedure.' }
+        }
+
+        $readLockWorkerQuery = @"
+SET LOCK_TIMEOUT 1500;
+DECLARE @sro nvarchar(50), @sp int, @wc nvarchar(max), @before bigint,
+        @run_label nvarchar(100), @end_rows bigint;
+SET @before = ISNULL((SELECT MAX(ID) FROM [$db].dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_START'), 0);
+EXEC dbo.sp_StatUpdate
+    @Databases=N'$db', @Tables=N'dbo.AS3_ReadLockWork,dbo.AS3_ReadLockPeer', @Execute=N'Y', @LogToTable=N'Y',
+    @StatsInParallel=N'Y', @StatisticsSample=100, @ModificationThreshold=1,
+    @TimeLimit=15, @StopReasonOut=@sro OUTPUT, @StatsProcessedOut=@sp OUTPUT,
+    @WarningsCodesOut=@wc OUTPUT;
+SELECT TOP (1) @run_label=ExtendedInfo.value(N'(/Parameters/RunLabel)[1]',N'nvarchar(100)')
+FROM [$db].dbo.CommandLog WHERE ID>@before AND CommandType=N'SP_STATUPDATE_START' ORDER BY ID DESC;
+SET @end_rows=(SELECT COUNT_BIG(*) FROM [$db].dbo.CommandLog
+               WHERE CommandType=N'SP_STATUPDATE_END'
+               AND ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=@run_label);
+SELECT LockTestStopReason=@sro, LockTestStatsProcessed=@sp,
+       LockTestWarningsCodes=@wc, LockTestEndRows=@end_rows;
+"@
+        $connectionString = "Server=$Server,$port;Database=master;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
+        $readLockWorkerJob = Start-Job -ScriptBlock {
+            param($connectionString, $queryText)
+            $messages = [System.Collections.ArrayList]::new()
+            $connection = [System.Data.SqlClient.SqlConnection]::new($connectionString)
+            try {
+                $connection.add_InfoMessage({ param($sender, $eventArgs); $null = $messages.Add($eventArgs.Message) })
+                $connection.FireInfoMessageEventOnUserErrors = $true
+                $connection.Open()
+                $command = $connection.CreateCommand()
+                $command.CommandText = $queryText
+                $command.CommandTimeout = 120
+                $reader = $command.ExecuteReader()
+                $result = $null
+                do {
+                    while ($reader.Read()) {
+                        if ($reader.FieldCount -ge 4 -and $reader.GetName(0) -eq 'LockTestStopReason') {
+                            $result = [pscustomobject]@{
+                                StopReason = [string]$reader['LockTestStopReason']
+                                StatsProcessed = [int]$reader['LockTestStatsProcessed']
+                                WarningsCodes = [string]$reader['LockTestWarningsCodes']
+                                EndRows = [long]$reader['LockTestEndRows']
+                            }
+                        }
+                    }
+                } while ($reader.NextResult())
+                [pscustomobject]@{ Result=$result; Messages=@($messages); Error='' }
+            } catch {
+                [pscustomobject]@{ Result=$null; Messages=@($messages); Error=$_.Exception.Message }
+            } finally {
+                if ($connection.State -ne [System.Data.ConnectionState]::Closed) { $connection.Close() }
+                $connection.Dispose()
+            }
+        } -ArgumentList $connectionString, $readLockWorkerQuery
+
+        $claimDeadline = (Get-Date).AddSeconds(30)
+        do {
+            $claimState = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db 'master' -Query @"
+SELECT TOP (1) QueueID,ObjectName
+FROM dbo.QueueStatistic
+WHERE DatabaseName=N'$db' AND ObjectName IN (N'AS3_ReadLockWork',N'AS3_ReadLockPeer')
+  AND TableStartTime IS NOT NULL AND TableEndTime IS NULL
+ORDER BY QueueID DESC;
+"@
+            if ($claimState.ExitCode -eq 0 -and $claimState.DataSet.Tables.Count -gt 0 -and $claimState.DataSet.Tables[0].Rows.Count -gt 0) { break }
+            Start-Sleep -Milliseconds 100
+        } while ((Get-Date) -lt $claimDeadline)
+        if ($claimState.DataSet.Tables.Count -eq 0 -or $claimState.DataSet.Tables[0].Rows.Count -eq 0) {
+            throw 'The worker did not publish a claim for the queue-summary read-lock fixture.'
+        }
+        $readLockQueueId = [int]$claimState.DataSet.Tables[0].Rows[0]['QueueID']
+        $readLockClaimedObject = [string]$claimState.DataSet.Tables[0].Rows[0]['ObjectName']
+        $otherState = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db 'master' -Query @"
+SELECT TOP (1) ObjectName FROM dbo.QueueStatistic
+WHERE QueueID=$readLockQueueId AND ObjectName<>N'$readLockClaimedObject'
+  AND TableStartTime IS NULL AND TableEndTime IS NULL;
+"@
+        if ($otherState.ExitCode -ne 0 -or $otherState.DataSet.Tables[0].Rows.Count -ne 1) {
+            throw 'The fixture did not publish a second unclaimed queue row.'
+        }
+        $otherObject = [string]$otherState.DataSet.Tables[0].Rows[0]['ObjectName']
+        $readLockHolderConnection = [System.Data.SqlClient.SqlConnection]::new($connectionString)
+        $readLockHolderConnection.Open()
+        $holdCommand = $readLockHolderConnection.CreateCommand()
+        $holdCommand.CommandText = "BEGIN TRANSACTION; UPDATE dbo.QueueStatistic WITH (ROWLOCK,XLOCK) SET StatsUpdated=StatsUpdated WHERE QueueID=$readLockQueueId AND ObjectName=N'$otherObject';"
+        $null = $holdCommand.ExecuteNonQuery()
+        $holderLockCommand = $readLockHolderConnection.CreateCommand()
+        $holderLockCommand.CommandText = "SELECT CONVERT(bit,CASE WHEN EXISTS(SELECT 1 FROM sys.dm_tran_locks WHERE request_session_id=@@SPID AND resource_database_id=DB_ID() AND request_status=N'GRANT' AND request_mode=N'X') THEN 1 ELSE 0 END);"
+        if (-not [bool]$holderLockCommand.ExecuteScalar()) { throw 'The holder session did not retain the second queue-row lock.' }
+        Wait-Job -Job $readLockWorkerJob -Timeout 30 | Out-Null
+        if ($readLockWorkerJob.State -ne 'Completed') { throw 'The worker did not return while the second queue-row lock was held.' }
+    } catch {
+        $readLockInstrumentError = ([string]$_.Exception.Message).Replace($Password, '***')
+    } finally {
+        if ($readLockHolderConnection -and $readLockHolderConnection.State -ne [System.Data.ConnectionState]::Closed) {
+            try { $rollbackCommand=$readLockHolderConnection.CreateCommand();$rollbackCommand.CommandText='IF @@TRANCOUNT>0 ROLLBACK TRANSACTION;';$null=$rollbackCommand.ExecuteNonQuery();$rollbackCommand.Dispose() } catch { }
+            $readLockHolderConnection.Close();$readLockHolderConnection.Dispose()
+        }
+        if ($readLockWorkerJob) {
+            if ($readLockWorkerJob.State -eq 'Running') { Wait-Job -Job $readLockWorkerJob -Timeout 15 | Out-Null }
+            if ($readLockWorkerJob.State -eq 'Completed') { $readLockWorker=Receive-Job -Job $readLockWorkerJob -ErrorAction SilentlyContinue | Select-Object -Last 1 }
+            if ($readLockWorkerJob.State -eq 'Running') { Stop-Job -Job $readLockWorkerJob }
+            Remove-Job -Job $readLockWorkerJob -Force -ErrorAction SilentlyContinue
+        }
+        foreach ($batch in [regex]::Split([IO.File]::ReadAllText($ProcFile), '(?m)^\s*GO\s*$')) {
+            if (-not $batch.Trim()) { continue }
+            $restore=Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Query $batch -Timeout 180
+            if ($restore.ExitCode -ne 0) { throw 'Could not restore the procedure after the queue-summary read-lock fixture.' }
+        }
+    }
+    $readLockMessages = if ($readLockWorker) { @($readLockWorker.Messages) -join ' | ' } else { '' }
+    $readLockFinalState = if ($readLockQueueId) {
+        Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db 'master' -Query @"
+SELECT claimed_end=MAX(CASE WHEN ObjectName=N'$readLockClaimedObject' THEN TableEndTime END),
+       other_open=MAX(CASE WHEN ObjectName<>N'$readLockClaimedObject' AND TableEndTime IS NULL THEN 1 ELSE 0 END)
+FROM dbo.QueueStatistic WHERE QueueID=$readLockQueueId;
+"@
+    } else { @{ ExitCode=1; DataSet=[System.Data.DataSet]::new() } }
+    $readLockClaimEnded = $readLockFinalState.ExitCode -eq 0 -and $readLockFinalState.DataSet.Tables[0].Rows[0]['claimed_end'] -isnot [DBNull]
+    $readLockOtherOpen = $readLockFinalState.ExitCode -eq 0 -and [int]$readLockFinalState.DataSet.Tables[0].Rows[0]['other_open'] -eq 1
+    $readLockOk = -not $readLockInstrumentError -and $readLockWorker -and -not $readLockWorker.Error -and
+        $readLockWorker.Result.StopReason -eq 'TIME_LIMIT' -and $readLockWorker.Result.StatsProcessed -eq 1 -and
+        $readLockWorker.Result.WarningsCodes -like '*QUEUE_SUMMARY_READ_FAILED*' -and
+        $readLockWorker.Result.EndRows -eq 1 -and $readLockMessages -like '*SQL error 1222*' -and $readLockClaimEnded -and $readLockOtherOpen
+    Add-Result 'A01h: A different queue-row read timeout warns and still writes the END row' `
+        $(if ($readLockOk) { 'PASS' } else { 'FAIL' }) `
+        "instrument_error=$readLockInstrumentError worker_error=$($readLockWorker.Error) stop=$($readLockWorker.Result.StopReason) processed=$($readLockWorker.Result.StatsProcessed) warnings=$($readLockWorker.Result.WarningsCodes) error_1222=$($readLockMessages -like '*SQL error 1222*') claim_ended=$readLockClaimEnded other_row_open=$readLockOtherOpen end_rows=$($readLockWorker.Result.EndRows)"
+    if ($readLockQueueId) {
+        Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db 'master' -Query "DELETE FROM dbo.QueueStatistic WHERE QueueID=$readLockQueueId; DELETE FROM dbo.Queue WHERE QueueID=$readLockQueueId;" | Out-Null
+    }
+    Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db $db `
+        -Query 'DROP TABLE IF EXISTS dbo.AS3_ReadLockWork; DROP TABLE IF EXISTS dbo.AS3_ReadLockPeer;' | Out-Null
+
     $timeFixture = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db $db `
         -Query $stopFixtureSql -Timeout 120
     $timeStopSql = @"
@@ -1548,7 +1715,7 @@ if ($ResultsPath) {
     $commit = (& git -C $RepoRoot rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-fA-F]{40}$') { throw 'Could not resolve the tested source commit.' }
     Write-StructuredLegacyResults -Path $ResultsPath -Commit $commit -SqlVersion $ver -SqlBuild $sqlStatus.Build `
-        -ServerAliveAtEnd $sqlStatus.Alive -Suite 'V3QAGaps2' -ExpectedCount 17 `
+        -ServerAliveAtEnd $sqlStatus.Alive -Suite 'V3QAGaps2' -ExpectedCount 18 `
         -Results $gateResults -StartedAt $startedAt -EndedAt (Get-Date)
 }
 

@@ -424,6 +424,7 @@ Workers held only by active peers are not errors: the step succeeds and reports 
 | `QUEUE_COMPLETED_BY_PEER` | Another worker completed the queue with failed or skipped statistics; the idle worker reports their count. |
 | `QUEUE_HELD_BY_PEERS` | One or more unfinished tables are held by another worker's active request. |
 | `QUEUE_LOOKUP_FAILED` | A worker cannot discover statistics for a table it claimed; it reports an error and returns only its still-owned claim. |
+| `QUEUE_SUMMARY_READ_FAILED` | A queue-backed end-of-run read failed; the warning includes the SQL error number and local remaining-work counts are used. |
 | `RCSI_VERSION_STORE` | The row-version store already exceeds 500 MB when the procedure checks it. |
 | `REPLICATION_MAJORITY` | More than half of the selected statistics are on replicated tables, so updates can add replication log work. |
 | `RLS_CHECK_FAILED` | With `@Debug = 1`, the per-database Row-Level Security detection query failed, so that check was skipped. |

@@ -12348,6 +12348,7 @@ OPTION (RECOMPILE);';
         @duration_ms_total bigint = DATEDIFF_BIG(MILLISECOND, @start_time, SYSDATETIME()), /* 0859.9: plain DATEDIFF overflows past ~24.8 days */
         @remaining_stats integer = 0,
         @end_claim_release_failed bit = 0,
+        @queue_summary_read_error_number integer = NULL,
         @end_time_display nvarchar(30) = CONVERT(nvarchar(30), SYSDATETIME(), 121);
 
     /* A stop can leave the current parallel table only partly processed.
@@ -12494,6 +12495,7 @@ OPTION (RECOMPILE);';
     AND @queue_id IS NOT NULL
     AND @end_claim_release_failed = 0
     BEGIN
+        BEGIN TRY
         INSERT INTO @unfinished_queue
             (DatabaseName, SchemaName, ObjectName, ObjectID, StatsCount, RemainingStats, TablePriority, IsHeldByLivePeer)
         SELECT
@@ -12537,8 +12539,12 @@ OPTION (RECOMPILE);';
         ) AS progress
         WHERE qs.QueueID = @queue_id
         AND   qs.TableEndTime IS NULL;
+        END TRY
+        BEGIN CATCH
+            SET @queue_summary_read_error_number = ERROR_NUMBER();
+        END CATCH;
 
-        IF @skip_discovery = 1
+        IF @queue_summary_read_error_number IS NULL AND @skip_discovery = 1
         BEGIN
             SET @remaining_stats =
             (
@@ -12547,7 +12553,7 @@ OPTION (RECOMPILE);';
                 WHERE uq.IsHeldByLivePeer = 0
             );
         END
-        ELSE
+        ELSE IF @queue_summary_read_error_number IS NULL
         BEGIN
             INSERT INTO @remaining_stat_ids (id)
             SELECT stp.id
@@ -12558,6 +12564,16 @@ OPTION (RECOMPILE);';
             WHERE stp.processed = 0
             AND   uq.IsHeldByLivePeer = 0;
 
+            SET @remaining_stats = (SELECT COUNT(*) FROM @remaining_stat_ids);
+        END;
+
+        IF @queue_summary_read_error_number IS NOT NULL
+        BEGIN
+            DELETE FROM @unfinished_queue;
+            INSERT INTO @remaining_stat_ids (id)
+            SELECT stp.id
+            FROM #stats_to_process AS stp
+            WHERE stp.processed = 0;
             SET @remaining_stats = (SELECT COUNT(*) FROM @remaining_stat_ids);
         END;
     END
@@ -12586,9 +12602,11 @@ OPTION (RECOMPILE);';
     AND @queue_id IS NOT NULL
     AND @lazy_lookup_error_number IS NULL
     AND @end_claim_release_failed = 0
+    AND @queue_summary_read_error_number IS NULL
     AND @total_stats > 0
     AND @stats_processed = 0
     BEGIN
+        BEGIN TRY
         IF NOT EXISTS (SELECT 1 FROM @unfinished_queue)
         BEGIN
             SELECT @peer_unsuccessful_stats = ISNULL(SUM(ISNULL(qs.StatsFailed, 0) + ISNULL(qs.StatsSkipped, 0)), 0)
@@ -12632,6 +12650,29 @@ OPTION (RECOMPILE);';
             SET @peer_queue_completed = 1;
             SET @remaining_stats = 0;
         END;
+        END TRY
+        BEGIN CATCH
+            SET @queue_summary_read_error_number = ERROR_NUMBER();
+            SET @peer_queue_completed = 0;
+            SET @peer_unsuccessful_stats = 0;
+            DELETE FROM @unfinished_queue;
+            DELETE FROM @remaining_stat_ids;
+            INSERT INTO @remaining_stat_ids (id)
+            SELECT stp.id
+            FROM #stats_to_process AS stp
+            WHERE stp.processed = 0;
+            SET @remaining_stats = (SELECT COUNT(*) FROM @remaining_stat_ids);
+        END CATCH;
+    END;
+
+    IF @queue_summary_read_error_number IS NOT NULL
+    BEGIN
+        SET @warnings = ISNULL(@warnings, N'') + N'QUEUE_SUMMARY_READ_FAILED: queue summary read failed with SQL error '
+            + CONVERT(nvarchar(10), @queue_summary_read_error_number) + N'; local remaining-work counts used; ';
+        IF CHARINDEX(N'QUEUE_SUMMARY_READ_FAILED', ISNULL(@WarningsCodesOut, N'')) = 0
+            SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'QUEUE_SUMMARY_READ_FAILED';
+        RAISERROR(N'Queue summary read failed with SQL error %d; local remaining-work counts used.', 10, 1,
+            @queue_summary_read_error_number) WITH NOWAIT;
     END;
 
     /*
