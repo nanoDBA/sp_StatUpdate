@@ -36,11 +36,19 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    3.12.15.2027.01.02 (Major.Minor.Patch.YYYY.MM.DD)
+Version:    3.12.16.2027.01.02 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
 
-History:    3.12.15.2027.01.02 - Before this release, a found-but-unprocessed
+History:    3.12.16.2027.01.02 - Before this release, a batch-limited queue
+                            joiner could report every queued statistic as
+                            remaining after it had already processed some.
+                            Queue joiners now subtract completed queue counts
+                            and their own in-progress table counts. A last
+                            statistic dropped after discovery now reaches
+                            shared table completion, so its claim closes
+                            before mop-up re-entry.
+            3.12.15.2027.01.02 - Before this release, a found-but-unprocessed
                             run could finish with Status ERROR and return code
                             2 while SQL Agent recorded its step as succeeded.
                             Every end-of-run ERROR now raises once after the
@@ -10308,6 +10316,7 @@ OPTION (RECOMPILE);';
                     RAISERROR(N'  SKIPPED: statistic no longer exists (dropped between discovery and execution)', 10, 1) WITH NOWAIT;
                 END;
                 SET @stats_skipped += 1;
+                SET @claimed_table_stats_skipped += CASE WHEN @StatsInParallel = N'Y' THEN 1 ELSE 0 END;
                 SET @stats_processed -= 1; /* Undo increment - TOCTOU skip is not a real attempt */
 
                 /* #58: Log skipped stats to CommandLog for audit compliance */
@@ -10346,7 +10355,7 @@ OPTION (RECOMPILE);';
                 AND   stp.object_id = @current_object_id
                 AND   stp.stats_id = @current_stats_id;
 
-                CONTINUE;
+                GOTO ProcessStatLoopTail;
             END;
             END; /* IF @Debug = 1 -- bd -h4s TOCTOU pre-check */
 
@@ -11086,8 +11095,10 @@ OPTION (RECOMPILE);';
                 @claimed_table_stats_skipped += CASE WHEN @StatsInParallel = N'Y' THEN 1 ELSE 0 END;
         END;
 
+        ProcessStatLoopTail:
         /*
-        Delay between stats if specified.
+        Delay between stats if specified. Skip paths arrive here so the shared
+        table-finalization block below can close a claim when its last stat was skipped.
         P2 fix (#210): Check @i_time_limit BEFORE sleeping. Previously the WAITFOR executed
         unconditionally, causing overshoot equal to the full delay duration even after
         the time budget was exhausted. Now we skip the sleep (and break) when time is up.
@@ -12310,6 +12321,7 @@ OPTION (RECOMPILE);';
         ObjectName sysname NOT NULL,
         ObjectID integer NOT NULL,
         StatsCount integer NOT NULL,
+        RemainingStats integer NOT NULL,
         TablePriority integer NOT NULL,
         IsHeldByLivePeer bit NOT NULL,
         PRIMARY KEY (DatabaseName, SchemaName, ObjectName)
@@ -12325,9 +12337,10 @@ OPTION (RECOMPILE);';
     held by an exact active peer request. Use that snapshot for remaining counts,
     peer-held status, and the CommandLog payload so those outputs share the same
     view. Discoverers count their own unprocessed stats on unheld tables;
-    joiners sum StatsCount for unheld tables. Unclaimed and abandoned work counts;
-    peer-held work does not. Discovery totals overlap between workers, so these
-    counters are not additive across the group.
+    joiners subtract completed queue counters and their own current-table work
+    from each unheld StatsCount. Unclaimed and abandoned work counts; peer-held
+    work does not. Discovery totals overlap between workers, so these counters
+    are not additive across the group.
 
     Keep the optional-table reference inside a variable-only IF. Referencing
     dbo.QueueStatistic on serial runs fails with Msg 208 because parallel mode
@@ -12338,13 +12351,14 @@ OPTION (RECOMPILE);';
     AND @queue_id IS NOT NULL
     BEGIN
         INSERT INTO @unfinished_queue
-            (DatabaseName, SchemaName, ObjectName, ObjectID, StatsCount, TablePriority, IsHeldByLivePeer)
+            (DatabaseName, SchemaName, ObjectName, ObjectID, StatsCount, RemainingStats, TablePriority, IsHeldByLivePeer)
         SELECT
             qs.DatabaseName,
             qs.SchemaName,
             qs.ObjectName,
             qs.ObjectID,
             qs.StatsCount,
+            CASE WHEN progress.RemainingStats > 0 THEN progress.RemainingStats ELSE 0 END,
             qs.TablePriority,
             CASE WHEN qs.SessionID IS NOT NULL
                    AND qs.SessionID <> @@SPID
@@ -12362,6 +12376,21 @@ OPTION (RECOMPILE);';
                        )
                  THEN 1 ELSE 0 END
         FROM dbo.QueueStatistic AS qs
+        CROSS APPLY
+        (
+            SELECT RemainingStats = qs.StatsCount
+                - ISNULL(qs.StatsUpdated, 0)
+                - ISNULL(qs.StatsFailed, 0)
+                - ISNULL(qs.StatsSkipped, 0)
+                - CASE
+                    WHEN qs.ObjectID = @claimed_table_object_id
+                    AND qs.DatabaseName COLLATE DATABASE_DEFAULT = @claimed_table_database COLLATE DATABASE_DEFAULT
+                    THEN ISNULL(@claimed_table_stats_updated, 0)
+                       + ISNULL(@claimed_table_stats_failed, 0)
+                       + ISNULL(@claimed_table_stats_skipped, 0)
+                    ELSE 0
+                  END
+        ) AS progress
         WHERE qs.QueueID = @queue_id
         AND   qs.TableEndTime IS NULL;
 
@@ -12369,7 +12398,7 @@ OPTION (RECOMPILE);';
         BEGIN
             SET @remaining_stats =
             (
-                SELECT ISNULL(SUM(uq.StatsCount), 0)
+                SELECT ISNULL(SUM(uq.RemainingStats), 0)
                 FROM @unfinished_queue AS uq
                 WHERE uq.IsHeldByLivePeer = 0
             );
@@ -12487,16 +12516,18 @@ OPTION (RECOMPILE);';
             IF @skip_discovery = 1
             BEGIN
                 SET @remaining_kind = N'TABLE';
-                SELECT @remaining_total = ISNULL(SUM(uq.StatsCount), 0),
+                SELECT @remaining_total = ISNULL(SUM(uq.RemainingStats), 0),
                        @remaining_listed_count = COUNT(*)
                 FROM @unfinished_queue AS uq
-                WHERE uq.IsHeldByLivePeer = 0;
+                WHERE uq.IsHeldByLivePeer = 0
+                AND   uq.RemainingStats > 0;
                 SET @remaining_xml = (
                     SELECT TOP (500)
                         uq.DatabaseName AS Db, uq.SchemaName AS Sch,
-                        uq.ObjectName AS Tbl, uq.StatsCount AS StatsCount
+                        uq.ObjectName AS Tbl, uq.RemainingStats AS StatsCount
                     FROM @unfinished_queue AS uq
                     WHERE uq.IsHeldByLivePeer = 0
+                    AND   uq.RemainingStats > 0
                     ORDER BY uq.TablePriority
                     FOR XML RAW(N'R'), ELEMENTS
                 );
