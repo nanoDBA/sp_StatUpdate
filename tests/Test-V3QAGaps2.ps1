@@ -898,6 +898,7 @@ ORDER BY QueueID DESC;
             Start-Sleep -Milliseconds 100
         } while ((Get-Date) -lt $lockDeadline)
         if (-not $releaseWriteBlocked) { throw 'The finalizer did not wait on the held queue-row lock.' }
+        Start-Sleep -Milliseconds 2500
     } catch {
         $catchInstrumentError = ([string]$_.Exception.Message).Replace($Password, '***')
     } finally {
