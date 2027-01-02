@@ -334,7 +334,7 @@ EXEC dbo.sp_StatUpdate
     @LogToTable = N'Y';
 ```
 
-Workers held only by active peers are not errors: the step succeeds and reports `QUEUE_HELD_BY_PEERS`. A worker that processes nothing while unheld work remains reports `ERROR`; see [Job step outcome](#job-step-outcome) for how Agent records each status.
+A worker that finds every remaining table held by another active worker is not an error: its job step succeeds and it reports `QUEUE_HELD_BY_PEERS`. A worker that processes nothing while tables nobody holds are still waiting reports `ERROR`. [SQL Agent job outcome](#sql-agent-job-outcome) has the full list.
 
 ### OUTPUT Parameters
 
@@ -420,16 +420,16 @@ Workers held only by active peers are not errors: the step succeeds and reports 
 | `QS_FORCED_PLANS` | Query Store reports forced plans on tables whose statistics were updated. |
 | `QUEUE_ALREADY_SATISFIED` | A carried-over parallel queue was drained after CommandLog verified its statistics were already updated. |
 | `QUEUE_CLAIM_LOST` | A worker no longer owns a table claim and leaves the changed queue row untouched. |
-| `QUEUE_CLAIM_RELEASE_FAILED` | The final ownership-checked queue write failed; the warning includes the SQL error number and leaves cleanup to the stale-claim sweep. |
+| `QUEUE_CLAIM_RELEASE_FAILED` | At the end of a run the worker could not hand its unfinished table back to the queue; the warning includes the SQL error number, and the claim is cleaned up later once it goes stale. |
 | `QUEUE_COMPLETED_BY_PEER` | Another worker completed the queue with failed or skipped statistics; the idle worker reports their count. |
 | `QUEUE_HELD_BY_PEERS` | One or more unfinished tables are held by another worker's active request. |
 | `QUEUE_LOOKUP_FAILED` | A worker cannot discover statistics for a table it claimed; it reports an error and returns only its still-owned claim. |
-| `QUEUE_SUMMARY_READ_FAILED` | A queue-backed end-of-run read failed; the warning includes the SQL error number and local remaining-work counts are used. |
+| `QUEUE_SUMMARY_READ_FAILED` | The end-of-run read of the shared queue failed; the warning includes the SQL error number, and the remaining count comes from this worker's own list. |
 | `RCSI_VERSION_STORE` | The row-version store already exceeds 500 MB when the procedure checks it. |
 | `REPLICATION_MAJORITY` | More than half of the selected statistics are on replicated tables, so updates can add replication log work. |
 | `RLS_CHECK_FAILED` | With `@Debug = 1`, the per-database Row-Level Security detection query failed, so that check was skipped. |
 | `RLS_DETECTED` | With `@Debug = 1`, selected tables use Row-Level Security, which can make histogram quality depend on execution context. |
-| `SILENT_NOOP` | The run found work, processed none, and unheld work remains; live-peer-only or completed-peer outcomes do not explain the zero. |
+| `SILENT_NOOP` | The run found work and processed none of it while tables were still available. A worker that was only waiting on active peers, or whose peers finished the queue, does not get this code. |
 | `STALE_QUEUE_SWEEP` | Startup removed stale parallel queue rows left by an old run. |
 | `STOPBYTIME_OVERSHOOT` | A statistic update finished after the requested `@StopByTime`. |
 | `TOCTOU_SKIPS` | An object disappeared between discovery and update and was skipped. |
@@ -473,11 +473,11 @@ When `@Debug = 1`, after discovery the proc checks each database for:
 
 | Status | What it means |
 |--------|---------------|
-| `SUCCESS` | Execution had no failed update, skipped statistic, unheld remaining work, or queue error. Clean completion by parallel peers also succeeds. |
-| `WARNING` | A statistic was skipped, work remains, a claim was lost, or peers completed with failed/skipped statistics. Environmental advisories alone do not change status. |
-| `ERROR` | An update failed, work was found but none was processed while unheld work remained, or queue/mop-up processing failed. |
+| `SUCCESS` | Nothing failed, nothing was skipped and no work was left. A parallel worker whose peers finished the queue cleanly also reports this. |
+| `WARNING` | The run worked but did not finish the job: a statistic was skipped, statistics remain, a table claim was lost to another worker, or peers finished with failures or skips. Advisory warnings about the environment do not change the status by themselves. |
+| `ERROR` | An update failed, the run found work and processed none of it while tables were still available, or a queue or mop-up step failed. |
 
-Preview-only skips do not make a run `WARNING`.
+In a preview (`@Execute = 'N'`), skipped statistics do not make the run a `WARNING`.
 
 Every run returns a summary row:
 
@@ -488,6 +488,24 @@ SUCCESS        All 142 stat(s) updated successfully                142         .
 WARNING        Incomplete: 47 stat(s) remaining (TIME_LIMIT)       189        ...
 ERROR          Failed: 3 stat(s), 47 remaining (FAIL_FAST)         150        ...
 ```
+
+### SQL Agent job outcome
+
+A run that ends with `Status = ERROR` fails the job step. `WARNING` and `SUCCESS` leave it green.
+
+The procedure finishes its own work first: it writes the END row, returns the summary and cleans up, and only then raises one severity 16 error. A failed step always has a complete run behind it.
+
+| What happened | Job step |
+|---------------|----------|
+| A statistic update failed | Fails |
+| The run found work and processed none of it, with tables still available | Fails |
+| A queue lookup or mop-up step failed | Fails |
+| A parallel worker found every remaining table held by another active worker | Succeeds, reports `QUEUE_HELD_BY_PEERS` |
+| Other workers finished the queue first | Succeeds |
+| The time or batch limit was reached after some statistics were updated, with more remaining | Succeeds, as `WARNING` |
+
+- **Job history will not tell you why.** SQL Agent keeps about 4,000 characters of a step's output, and the procedure's normal output fills that, so the final error line is usually cut off. The reason and the counts are in the END row; the query under [Run History](#run-history) reads them.
+- **`TRY/CATCH` callers get the error, not the OUTPUT values.** SQL Server does not copy OUTPUT parameters back on an error exit. [Programmatic Access](#programmatic-access) shows how to read the END row instead.
 
 ### Run History
 
@@ -510,7 +528,7 @@ WHERE s.CommandType = 'SP_STATUPDATE_START'
 ORDER BY s.StartTime DESC;
 ```
 
-To get the final reason and counts for one run, query its END row by run label. The compact JSON status uses `OK` for a clean run; the summary result set calls that status `SUCCESS`. This is more reliable than the last line of a SQL Agent job's truncated history:
+To see why one run ended and how far it got, read its END row by run label. Job history will usually have cut that line off. The JSON status says `OK` where the summary row says `SUCCESS`.
 
 ```sql
 DECLARE @RunLabel nvarchar(100) = N'paste-the-run-label-here';
@@ -557,7 +575,7 @@ SELECT @ReturnCode AS ReturnCode, @Version AS Version, @VersionDate AS VersionDa
        @StopReason AS StopReason, @Warnings AS Warnings, @WarningCodes AS WarningCodes;
 ```
 
-When an executing run finishes with `Status = ERROR`, the procedure raises an error after it writes the END row and summary. In a caller's `TRY/CATCH`, SQL Server does not copy OUTPUT parameters back on that error exit. The procedure generates a unique run label; recover it from the START row and read the END row instead:
+A run that ends in `ERROR` raises an error, and inside `TRY/CATCH` SQL Server does not copy OUTPUT parameters back when that happens. The END row still has everything. Find this session's START row to get the run label, then read the END row:
 
 ```sql
 DECLARE @CallStartedAt datetime2(7) = SYSDATETIME();
@@ -599,15 +617,15 @@ WHERE e.CommandType = 'SP_STATUPDATE_END'
 
 | Return code | Meaning |
 |-------------|---------|
-| `0` | No failure return was set. This includes success, warning-only stops, no qualifying statistics, and the parallel worker-limit early exit. |
-| `1` | Generic failure, including failed statistic updates without an available SQL error number and rejected preconditions such as an open transaction or AG secondary. |
-| `2` | Work was discovered but none was processed while unheld work remained (`SILENT_NOOP`). |
+| `0` | Nothing set a failure code: success, a warning-only stop, no qualifying statistics, or the parallel worker limit already being full. |
+| `1` | Generic failure: a statistic update failed and no SQL error number was available, or the call was rejected up front (an open transaction, an AG secondary). |
+| `2` | The run found work and processed none of it while tables were still available (`SILENT_NOOP`). |
 | `-1` | Parallel queue initialization failed. |
 | `50000` | A parameter-validation branch rejected the call. |
 | `50001` | A parallel worker refused to join a queue with a conflicting fingerprint. |
-| Positive SQL error number | A statistic update, lazy queue lookup, or mop-up SQL error number is returned when available; otherwise the procedure uses `1`. |
+| Positive SQL error number | The SQL error number from a failed statistic update, queue lookup or mop-up step, when there is one; otherwise `1`. |
 
-Warnings and time/batch stops can return `0`; check the summary `Status` and `StopReason` as well as the return code.
+A `WARNING` run and a time or batch stop can still return `0`, so check `Status` and `StopReason` as well.
 
 ### Real-Time Progress
 
@@ -1090,14 +1108,6 @@ EXEC dbo.sp_StatUpdate
 ```
 
 </details>
-
-## Job step outcome
-
-When a run finishes with `Status = ERROR`, the procedure raises one severity 16 error after it writes the END row and summary and finishes cleanup. SQL Agent records the job step as failed. `WARNING` and `SUCCESS` do not raise an error, so their job steps succeed. A caller using `TRY/CATCH` receives the error there; output parameters are not returned on an error exit.
-
-Workers blocked only by tables held by active peers are not errors, and their SQL Agent steps succeed. A worker that processes nothing while unheld work remains, such as unclaimed or abandoned tables, ends with ERROR and fails its step.
-
-SQL Agent keeps about 4,000 characters of a step's output in job history, so the procedure's final error line usually does not appear there. The step is still recorded as failed, and the reason and counts remain in the END row and run summary.
 
 ## Version History 📜
 
