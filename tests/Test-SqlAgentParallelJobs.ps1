@@ -788,7 +788,18 @@ ORDER BY qs.QueueID DESC;
     $largeNoWorkHistoryTruncated = [string]$largeNoWorkStepHistory.Message -and [string]$largeNoWorkStepHistory.Message.Length -ge 3900 -and -not $largeNoWorkStepMessageMatches
 
     Set-StatsStale
-    $shortNoWorkJobs = @(New-RunJobs -Round 'NoProcessingShort' -Database $targetName -Tables 'dbo.AgentTarget01' -Count 1 -TimeLimit 0)
+    [void](Invoke-Sql -Database $targetName -Query @"
+CREATE TABLE dbo.AgentMessageTarget (id int NOT NULL, value int NOT NULL);
+;WITH n AS
+(
+    SELECT TOP (100) rn=CONVERT(int, ROW_NUMBER() OVER (ORDER BY (SELECT NULL)))
+    FROM sys.all_objects
+)
+INSERT dbo.AgentMessageTarget(id,value) SELECT rn,rn FROM n;
+CREATE STATISTICS st_AgentMessageTarget ON dbo.AgentMessageTarget(value);
+UPDATE dbo.AgentMessageTarget SET value=value+1000 WHERE id=1;
+"@)
+    $shortNoWorkJobs = @(New-RunJobs -Round 'NoProcessingShort' -Database $targetName -Tables 'dbo.AgentMessageTarget' -Count 1 -TimeLimit 0)
     $shortNoWorkMark = Get-CommandLogMark
     Start-AgentJobs -Jobs $shortNoWorkJobs
     [void](Wait-AgentJobs -Jobs $shortNoWorkJobs)
@@ -804,7 +815,7 @@ ORDER BY qs.QueueID DESC;
         [string]$shortNoWorkSummary.SummaryStatus -eq 'ERROR' -and [string]$shortNoWorkSummary.WarningsCodes -match '(^|\|)SILENT_NOOP($|\|)'
     $evidence.no_processing_large = [ordered]@{ job=$largeNoWorkJobs[0].Name; job_history_status=$largeNoWorkHistory.Status; job_history_message=$largeNoWorkHistory.Message; step_history_status=$largeNoWorkStepHistory.Status; step_history_message=$largeNoWorkStepHistory.Message; step_message_truncated=$largeNoWorkHistoryTruncated; outcome_row=($null -ne $largeNoWorkRow); stats_found=$largeNoWorkSummary.StatsFound; stats_processed=$largeNoWorkSummary.StatsProcessed; stop_reason=$largeNoWorkSummary.StopReason; summary_status=$largeNoWorkSummary.SummaryStatus; warning_codes=$largeNoWorkSummary.WarningsCodes }
     $evidence.no_processing_short = [ordered]@{ job=$shortNoWorkJobs[0].Name; job_history_status=$shortNoWorkHistory.Status; job_history_message=$shortNoWorkHistory.Message; step_history_status=$shortNoWorkStepHistory.Status; step_history_message=$shortNoWorkStepHistory.Message; step_error_message_matches=$shortNoWorkStepMessageMatches; outcome_row=($null -ne $shortNoWorkRow); stats_found=$shortNoWorkSummary.StatsFound; stats_processed=$shortNoWorkSummary.StatsProcessed; stop_reason=$shortNoWorkSummary.StopReason; summary_status=$shortNoWorkSummary.SummaryStatus; warning_codes=$shortNoWorkSummary.WarningsCodes }
-    # Both job rows must fail; the smaller step output must retain the end-of-run error.
+    # Both job rows must fail; the one-statistic step output must retain the end-of-run error.
     $noWorkRecorded = $largeNoWorkRecorded -and $largeNoWorkHistory.Status -eq 0 -and $largeNoWorkStepHistory.Status -eq 0 -and $largeNoWorkHistoryTruncated -and
         $shortNoWorkRecorded -and $shortNoWorkHistory.Status -eq 0 -and $shortNoWorkStepHistory.Status -eq 0 -and $shortNoWorkStepMessageMatches
     Add-Check 'Agent records the history and ERROR summary for a found-but-unprocessed run' $noWorkRecorded "large_job=$($largeNoWorkJobs[0].Name) large_found=$($largeNoWorkSummary.StatsFound) large_processed=$($largeNoWorkSummary.StatsProcessed) large_job_history=$($largeNoWorkHistory.Status) large_step_history=$($largeNoWorkStepHistory.Status) large_step_message_truncated=$largeNoWorkHistoryTruncated; short_job=$($shortNoWorkJobs[0].Name) short_found=$($shortNoWorkSummary.StatsFound) short_processed=$($shortNoWorkSummary.StatsProcessed) short_summary=$($shortNoWorkSummary.SummaryStatus) short_job_history=$($shortNoWorkHistory.Status) short_step_history=$($shortNoWorkStepHistory.Status) short_step_error_matches=$shortNoWorkStepMessageMatches"
