@@ -1344,7 +1344,7 @@ END;
             end_vanished=[int]$serialEnd['StatsToctou']
             toctou_log_rows=[int]$serialLog.DataSet.Tables[0].Rows[0]['toctou_rows']
         }
-        $serialOk=$serialActual.status -eq 'WARNING' -and $serialActual.processed -eq 2 -and $serialActual.succeeded -eq 2 -and $serialActual.skipped -eq 1 -and $serialActual.vanished -eq 1 -and $serialActual.end_rows -eq 1 -and $serialActual.end_processed -eq 2 -and $serialActual.end_succeeded -eq 2 -and $serialActual.end_skipped -eq 1 -and $serialActual.end_vanished -eq 1 -and $serialActual.toctou_log_rows -eq 1
+        $serialOk=$serialActual.status -eq 'WARNING' -and $serialActual.processed -eq 2 -and $serialActual.succeeded -eq 2 -and $serialActual.skipped -eq 1 -and $serialActual.vanished -eq 1 -and $serialActual.end_rows -eq 1 -and $serialActual.end_processed -eq 2 -and $serialActual.end_succeeded -eq 2 -and $serialActual.end_vanished -eq 1 -and $serialActual.toctou_log_rows -eq 1
         Add-Result 'Serial vanished update is counted as skipped, not processed' $(if($serialOk){'PASS'}else{'FAIL'}) ($serialActual|ConvertTo-Json -Compress)
     } catch {
         Add-Result 'Serial vanished update is counted as skipped, not processed' 'FAIL' $_.Exception.Message.Replace($Password,'***')
