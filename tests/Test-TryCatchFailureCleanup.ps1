@@ -20,7 +20,12 @@ if (-not $Password) { throw 'Release-gate SQL credentials are unavailable.' }
 Import-Module (Join-Path $scriptDir 'ReleaseResults.psm1') -Force
 
 function Invoke-Sql {
-    param([string]$Query, [string]$Database = 'master', [int]$Timeout = 300)
+    param(
+        [string]$Query,
+        [string]$Database = 'master',
+        [int]$Timeout = 300,
+        [bool]$FireInfoMessageEventOnUserErrors = $script:FireInfoMessageEventOnUserErrors
+    )
     $connectionString = "Server=$Server,$port;Database=$Database;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
     $messages = [System.Collections.ArrayList]::new()
     $severityClasses = [System.Collections.ArrayList]::new()
@@ -208,7 +213,7 @@ FROM dbo.CommandLog AS s WHERE s.CommandType=N'SP_STATUPDATE_START' ORDER BY s.I
         $plainRow -and [long]$plainRow.EndCount -eq 1
     Record 'TCC09-PLAIN_CALL_STILL_ERRORS_AFTER_END_ROW' $plainOk "exit=$($plain.ExitCode) severity_16_count=$severity16Count end_count=$(if($plainRow){$plainRow.EndCount}else{'?'}) error=$plainMessage"
 
-    $silentCatch = Invoke-Sql -Database $db -Query @"
+$silentCatch = Invoke-Sql -Database $db -Query @"
 UPDATE dbo.GoodTarget SET Val=Val+1;
 DECLARE @before bigint=ISNULL((SELECT MAX(ID) FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_START'),0),
         @caught nvarchar(2048)=N'', @caughtSeverity int=NULL, @label nvarchar(100)=NULL;
@@ -226,7 +231,7 @@ SELECT Caught=@caught, CaughtSeverity=@caughtSeverity,
        Status=(SELECT TOP(1) ExtendedInfo.value(N'(/Summary/Status)[1]',N'nvarchar(10)') FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_END' AND ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=@label),
        Found=(SELECT TOP(1) ExtendedInfo.value(N'(/Summary/StatsFound)[1]',N'int') FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_END' AND ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=@label),
        Processed=(SELECT TOP(1) ExtendedInfo.value(N'(/Summary/StatsProcessed)[1]',N'int') FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_END' AND ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=@label);
-"@ -Timeout 180
+"@ -Timeout 180 -FireInfoMessageEventOnUserErrors $false
     $silentCatchRow = Get-LastRow $silentCatch
     $silentCatchOk = $silentCatchRow -and [int]$silentCatchRow.CaughtSeverity -eq 16 -and
         [string]$silentCatchRow.Caught -like '*completed with ERROR*StopReason=TIME_LIMIT*StatsFound=*StatsProcessed=*' -and
