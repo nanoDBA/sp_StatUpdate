@@ -2104,7 +2104,7 @@ catch {
 $oldRunLabel = $null
 $newRunLabel = $null
 try {
-    $mixedLabels = Invoke-SqlQuery -Query @'
+    $mixedLabelsData = Invoke-SqlQuery -Query @'
 DECLARE @start datetime2(3) = SYSDATETIME();
 DECLARE @old_label nvarchar(100) = CONVERT(nvarchar(128), SERVERPROPERTY(N'ServerName'))
     + N'_' + CONVERT(nvarchar(8), @start, 112)
@@ -2112,10 +2112,12 @@ DECLARE @old_label nvarchar(100) = CONVERT(nvarchar(128), SERVERPROPERTY(N'Serve
 SELECT OldLabel=@old_label,
        NewLabel=@old_label + N'_' + RIGHT(N'000' + CONVERT(nvarchar(3), DATEPART(MILLISECOND, @start)), 3)
            + N'_' + CONVERT(nvarchar(10), @@SPID);
-'@
-    if ($null -eq $mixedLabels -or $mixedLabels.Rows.Count -ne 1) {
-        throw "Expected one generated old/new RunLabel pair; got $(if ($mixedLabels) { $mixedLabels.Rows.Count } else { 'no result table' })."
+'@ -MultiResultSet
+    if ($null -eq $mixedLabelsData -or $mixedLabelsData.Tables.Count -eq 0 -or $mixedLabelsData.Tables[0].Rows.Count -ne 1) {
+        $rowCount = if ($mixedLabelsData -and $mixedLabelsData.Tables.Count -gt 0) { $mixedLabelsData.Tables[0].Rows.Count } else { 'no result table' }
+        throw "Expected one generated old/new RunLabel pair; got $rowCount."
     }
+    $mixedLabels = $mixedLabelsData.Tables[0]
     $oldRunLabel = [string]$mixedLabels.Rows[0]['OldLabel']
     $newRunLabel = [string]$mixedLabels.Rows[0]['NewLabel']
     $safeOldLabel = $oldRunLabel.Replace("'", "''")
