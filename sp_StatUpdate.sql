@@ -40,10 +40,13 @@ Version:    3.12.14.2027.01.01 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
 
-History:    3.12.14.2027.01.01 - Run labels now retain the existing
-                            server/date/time prefix and append milliseconds
-                            and the session ID, keeping same-second runs
-                            distinct.
+History:    3.12.14.2027.01.01 - Before this release, runs starting in the
+                            same second shared a label, so START, END and
+                            statistic rows could match the wrong run. That
+                            could confuse orphan cleanup, mop-up's recent-
+                            update check, and Diag's killed-run and overlap
+                            findings. Labels now retain the server/date/time
+                            prefix and append milliseconds and session ID.
             3.12.13.2027.01.01 - Before this release, assembled messages
                             containing a percent sign could be interpreted
                             as RAISERROR format text, causing errors or lost

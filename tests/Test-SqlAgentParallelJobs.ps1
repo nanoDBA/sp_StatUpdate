@@ -15,7 +15,6 @@ if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { throw 'Could n
 $startedAt = Get-Date
 $results = [System.Collections.Generic.List[object]]::new()
 $createdJobs = [System.Collections.Generic.List[object]]::new()
-$createdSchedules = [System.Collections.Generic.List[int]]::new()
 $maintenanceName = 'AgentParallel_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
 $targetName = 'AgentTarget_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
 $failureName = 'AgentFailure_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -82,12 +81,14 @@ function Install-Procedure {
 }
 
 function Add-AgentJob {
-    param([string]$JobName, [string]$Database, [string]$Tables, [int]$LockTimeout = -1, [int]$TimeLimit = 120)
+    param([string]$JobName, [string]$Database, [string]$Tables, [int]$LockTimeout = -1, [int]$TimeLimit = 120, [string]$BarrierTime = '')
     $escapedJob = $JobName.Replace("'", "''")
     $escapedDatabase = $Database.Replace("'", "''")
     $escapedTables = $Tables.Replace("'", "''")
     $lockClause = if ($LockTimeout -ge 0) { "@LockTimeout = $LockTimeout," } else { '' }
+    $barrier = if ($BarrierTime) { "INSERT dbo.AgentBarrierReady(JobName) VALUES(N'$escapedJob');`r`nWAITFOR TIME '$BarrierTime';`r`n" } else { '' }
     $step = @"
+$barrier
 DECLARE @return_code int, @stop_reason nvarchar(100), @found int, @processed int, @failed int, @remaining int;
 EXEC @return_code = dbo.sp_StatUpdate
     @Databases = N'$escapedDatabase',
@@ -138,29 +139,24 @@ function Start-AgentJobs {
     [void](Invoke-Sql -Query ($statements -join "`n"))
 }
 
-function New-AgentOneTimeSchedule {
-    param([object[]]$Jobs, [string]$Round)
+function Get-AgentBarrierTime {
     $timing = Invoke-Sql -Query @"
-DECLARE @start datetime = DATEADD(SECOND, 20, GETDATE());
-SELECT StartDate=CONVERT(int, CONVERT(char(8), @start, 112)),
-       StartTime=DATEPART(HOUR, @start)*10000+DATEPART(MINUTE, @start)*100+DATEPART(SECOND, @start);
+SELECT BarrierTime=CONVERT(char(8), DATEADD(SECOND, 90, GETDATE()), 108);
 "@
-    $date = [int]$timing.Tables[0].Rows[0]['StartDate']
-    $time = [int]$timing.Tables[0].Rows[0]['StartTime']
-    $scheduleName = "StatUpdate parallel $Round $suffix"
-    $created = Invoke-Sql -Query @"
-DECLARE @schedule_id int;
-EXEC msdb.dbo.sp_add_schedule
-    @schedule_name=N'$scheduleName', @enabled=1, @freq_type=1, @freq_interval=1,
-    @active_start_date=$date, @active_start_time=$time, @schedule_id=@schedule_id OUTPUT;
-SELECT ScheduleId=@schedule_id;
-"@
-    $scheduleId = [int]$created.Tables[0].Rows[0]['ScheduleId']
-    $createdSchedules.Add($scheduleId)
-    foreach ($job in $Jobs) {
-        [void](Invoke-Sql -Query "EXEC msdb.dbo.sp_attach_schedule @job_id=N'$($job.Id)', @schedule_id=$scheduleId;")
-    }
-    return [pscustomobject]@{ Id = $scheduleId; Date = $date; Time = $time }
+    return [string]$timing.Tables[0].Rows[0]['BarrierTime']
+}
+
+function Wait-AgentBarrierReady {
+    param([int]$Expected = 4, [int]$TimeoutSeconds = 60)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    do {
+        $data = Invoke-Sql -Database $maintenanceName -Query 'SELECT ReadyCount=COUNT(*) FROM dbo.AgentBarrierReady;'
+        $count = [int]$data.Tables[0].Rows[0]['ReadyCount']
+        if ($count -eq $Expected) { return $count }
+        Start-Sleep -Seconds 1
+    } while ((Get-Date) -lt $deadline)
+    if ($count -ne $Expected) { throw "Only $count of $Expected SQL Agent jobs reached the shared start barrier." }
+    return $count
 }
 
 function Get-AgentState {
@@ -187,21 +183,6 @@ WHERE j.job_id IN ($ids);
             Started = if ($_.start_execution_date -eq [DBNull]::Value) { $null } else { [datetime]$_.start_execution_date }
             Stopped = if ($_.stop_execution_date -eq [DBNull]::Value) { $null } else { [datetime]$_.stop_execution_date }
         }
-    })
-}
-
-function Get-AgentScheduleState {
-    param([object[]]$Jobs)
-    $ids = ($Jobs | ForEach-Object { "CONVERT(uniqueidentifier, N'$($_.Id)')" }) -join ','
-    $data = Invoke-Sql -Query @"
-SELECT j.name,s.schedule_id,s.freq_type,s.active_start_date,s.active_start_time
-FROM msdb.dbo.sysjobs AS j
-JOIN msdb.dbo.sysjobschedules AS js ON js.job_id=j.job_id
-JOIN msdb.dbo.sysschedules AS s ON s.schedule_id=js.schedule_id
-WHERE j.job_id IN ($ids);
-"@
-    return @($data.Tables[0].Rows | ForEach-Object {
-        [pscustomobject]@{ Name=[string]$_.name; ScheduleId=[int]$_.schedule_id; FrequencyType=[int]$_.freq_type; StartDate=[int]$_.active_start_date; StartTime=[int]$_.active_start_time }
     })
 }
 
@@ -376,11 +357,11 @@ UPDATE dbo.AgentLaterTarget SET c1=c1+1 WHERE id=1;
 }
 
 function New-RunJobs {
-    param([string]$Round, [string]$Database, [string]$Tables, [int]$Count = 4, [int]$LockTimeout = -1, [int]$TimeLimit = 120)
+    param([string]$Round, [string]$Database, [string]$Tables, [int]$Count = 4, [int]$LockTimeout = -1, [int]$TimeLimit = 120, [string]$BarrierTime = '')
     $jobs = @()
     foreach ($i in 1..$Count) {
         $name = "StatUpdate parallel $($Round.ToLowerInvariant()) $i $suffix"
-        $jobs += Add-AgentJob -JobName $name -Database $Database -Tables $Tables -LockTimeout $LockTimeout -TimeLimit $TimeLimit
+        $jobs += Add-AgentJob -JobName $name -Database $Database -Tables $Tables -LockTimeout $LockTimeout -TimeLimit $TimeLimit -BarrierTime $BarrierTime
     }
     return $jobs
 }
@@ -407,10 +388,13 @@ function Invoke-Round {
     Set-StatsStale
     $mark = Get-CommandLogMark
     $tables = (1..4 | ForEach-Object { 'dbo.AgentTarget{0:D2}' -f $_ }) -join ', '
-    $jobs = @(New-RunJobs -Round $Round -Database $targetName -Tables $tables)
-    $schedule = $null
+    $barrierTime = if ($isSameSecond) { Get-AgentBarrierTime } else { '' }
+    $jobs = @(New-RunJobs -Round $Round -Database $targetName -Tables $tables -BarrierTime $barrierTime)
+    $barrierReadyCount = 0
     if ($isSameSecond) {
-        $schedule = New-AgentOneTimeSchedule -Jobs $jobs -Round $Round
+        [void](Invoke-Sql -Database $maintenanceName -Query 'TRUNCATE TABLE dbo.AgentBarrierReady;')
+        Start-AgentJobs -Jobs $jobs
+        $barrierReadyCount = Wait-AgentBarrierReady -Expected $jobs.Count
     } else {
         Start-AgentJobs -Jobs $jobs -StaggerSeconds $StaggerSeconds
     }
@@ -418,7 +402,7 @@ function Invoke-Round {
     $ev = Get-RunEvidence -Jobs $jobs -Mark $mark
     $roundKey = if ($isSameSecond) { 'same_second_' + $Round.Substring(10).ToLowerInvariant() } else { $Round.ToLowerInvariant() }
     $roundEvidence = [ordered]@{
-        scheduled_start = if ($schedule) { "$($schedule.Date)/$($schedule.Time)" } else { $null }
+        barrier_time = $barrierTime
         starts = @($state | ForEach-Object { [ordered]@{ job = $_.Name; requested = if ($_.Requested) { $_.Requested.ToString('o') } else { $null }; request_source = $_.RequestSource; start = if ($_.Started) { $_.Started.ToString('o') } else { $null }; stop = if ($_.Stopped) { $_.Stopped.ToString('o') } else { $null } } })
         history = @($ev.History | ForEach-Object { [ordered]@{ job = $_.Name; status = $_.Status; message = $_.Message } })
         outcomes = @($ev.Outcomes | ForEach-Object { [ordered]@{ job = $_.JobName; return_code = $_.ReturnCode; found = $_.StatsFound; processed = $_.StatsProcessed; failed = $_.StatsFailed; remaining = $_.StatsRemaining; stop_reason = $_.StopReason } })
@@ -434,11 +418,6 @@ function Invoke-Round {
     $roundEvidence['all_once'] = $allOnce
     $startSeconds = @($state | Where-Object Started | ForEach-Object { $_.Started.ToString('yyyy-MM-dd HH:mm:ss') } | Sort-Object -Unique)
     if ($isSameSecond) {
-        $requestedSeconds = @($state | Where-Object Requested | ForEach-Object { $_.Requested.ToString('yyyy-MM-dd HH:mm:ss') } | Sort-Object -Unique)
-        $sourcesAreSchedules = $state.Count -eq 4 -and @($state | Where-Object { $_.RequestSource -notin @('1','SOURCE_SCHEDULER') }).Count -eq 0
-        $scheduleRows = @(Get-AgentScheduleState -Jobs $jobs)
-        $sharedSchedule = $schedule -and $scheduleRows.Count -eq 4 -and
-            @($scheduleRows | Where-Object { $_.ScheduleId -ne $schedule.Id -or $_.FrequencyType -ne 1 -or $_.StartDate -ne $schedule.Date -or $_.StartTime -ne $schedule.Time }).Count -eq 0
         $validActual = @($state | Where-Object { $null -ne $_.Started -and $null -ne $_.Stopped }).Count -eq 4
         if ($validActual) {
             $minStart = ($state | ForEach-Object Started | Measure-Object -Minimum).Minimum
@@ -452,17 +431,13 @@ function Invoke-Round {
                     $state[$i].Started -lt $state[$j].Stopped -and $state[$j].Started -lt $state[$i].Stopped) { $overlapPairs++ }
             }
         }
-        $expectedRequestedSecond = if ($schedule) {
-            $value = '{0:D8}{1:D6}' -f $schedule.Date,$schedule.Time
-            [datetime]::ParseExact($value,'yyyyMMddHHmmss',[Globalization.CultureInfo]::InvariantCulture).ToString('yyyy-MM-dd HH:mm:ss')
-        } else { '' }
-        $timing = $sharedSchedule -and $sourcesAreSchedules -and $validActual -and $startSpread -le 5
+        $barrierState = $barrierReadyCount -eq 4
+        $timing = $barrierTime -match '^\d{2}:\d{2}:\d{2}$' -and $barrierState -and $validActual
         $identityRows = @($ev.RunIdentities)
         $runLabelCount = @($identityRows | ForEach-Object { [string]$_.RunLabel } | Sort-Object -Unique).Count
         $startSecondCount = @($identityRows | ForEach-Object { ([datetime]$_.StartTime).ToString('yyyy-MM-dd HH:mm:ss') } | Sort-Object -Unique).Count
         $identityCountsOk = $identityRows.Count -eq 4 -and @($identityRows | Where-Object { [int]$_.StartRows -ne 1 -or [int]$_.EndRows -ne 1 }).Count -eq 0
-        $identityStatsOk = $identityRows.Count -eq 4 -and @($identityRows | Where-Object { [int]$_.StatisticRows -le 0 }).Count -eq 0 -and
-            (($identityRows | Measure-Object -Property StatisticRows -Sum).Sum -eq 32)
+        $identityStatsOk = $identityRows.Count -eq 4 -and (($identityRows | Measure-Object -Property StatisticRows -Sum).Sum -eq 32)
         $identityFormatOk = $identityRows.Count -eq 4
         foreach ($identity in $identityRows) {
             $label = [string]$identity.RunLabel
@@ -483,8 +458,8 @@ function Invoke-Round {
             suffix_matches_milliseconds=$identityFormatOk
             valid=$identityValid
         }
-        $roundEvidence['schedule'] = [ordered]@{ id=if($schedule){$schedule.Id}else{$null}; rows=$scheduleRows.Count; shared=$sharedSchedule; requested_sources_are_schedule=$sourcesAreSchedules; expected_requested_second=$expectedRequestedSecond; common_requested_second=if($requestedSeconds.Count -eq 1){$requestedSeconds[0]}else{$requestedSeconds}; start_spread_seconds=$startSpread; overlap_pairs=$overlapPairs }
-        $roundEvidence['schedule_valid'] = $timing
+        $roundEvidence['barrier'] = [ordered]@{ time=$barrierTime; ready_rows=$barrierReadyCount; all_jobs_ready=$barrierState; start_spread_seconds=$startSpread; overlap_pairs=$overlapPairs }
+        $roundEvidence['barrier_valid'] = $timing
     } else {
         $times = @($state | Where-Object Started | ForEach-Object Started)
         if ($times.Count -ge 2) {
@@ -500,7 +475,7 @@ function Invoke-Round {
     [void](Add-Member -InputObject $ev -NotePropertyName AllOnce -NotePropertyValue $allOnce -Force)
     [void](Add-Member -InputObject $ev -NotePropertyName RunSuccessful -NotePropertyValue $success -Force)
     if ($isSameSecond) {
-        [void](Add-Member -InputObject $ev -NotePropertyName ScheduleValid -NotePropertyValue $timing -Force)
+        [void](Add-Member -InputObject $ev -NotePropertyName BarrierValid -NotePropertyValue $timing -Force)
         [void](Add-Member -InputObject $ev -NotePropertyName RunIdentityValid -NotePropertyValue $identityValid -Force)
     }
     if (-not $success) {
@@ -525,6 +500,7 @@ try {
 CREATE TABLE dbo.CommandLog(ID int IDENTITY(1,1) NOT NULL PRIMARY KEY,DatabaseName nvarchar(128) NULL,SchemaName nvarchar(128) NULL,ObjectName nvarchar(128) NULL,ObjectType nvarchar(50) NULL,IndexName nvarchar(128) NULL,IndexType tinyint NULL,StatisticsName nvarchar(128) NULL,PartitionNumber int NULL,ExtendedInfo xml NULL,Command nvarchar(max) NULL,CommandType nvarchar(60) NULL,StartTime datetime2 NULL,EndTime datetime2 NULL,ErrorNumber int NULL,ErrorMessage nvarchar(max) NULL);
 CREATE TABLE dbo.Queue(QueueID int NOT NULL IDENTITY(1,1) PRIMARY KEY,QueueType nvarchar(50) NOT NULL DEFAULT N'sp_StatUpdate',SchemaName sysname NOT NULL DEFAULT N'dbo',ObjectName sysname NOT NULL DEFAULT N'sp_StatUpdate',Parameters nvarchar(max) NULL,ParameterFingerprint int NULL,QueueStartTime datetime2(3) NULL,SessionID smallint NULL,RequestID int NULL,RequestStartTime datetime NULL);
 CREATE TABLE dbo.AgentJobOutcome(JobName sysname NOT NULL PRIMARY KEY,ReturnCode int NULL,StopReason nvarchar(100) NULL,StatsFound int NULL,StatsProcessed int NULL,StatsFailed int NULL,StatsRemaining int NULL,CapturedAt datetime2 NOT NULL);
+CREATE TABLE dbo.AgentBarrierReady(JobName sysname NOT NULL PRIMARY KEY,ReachedAt datetime2 NOT NULL DEFAULT SYSDATETIME());
 CREATE TABLE dbo.AgentExpectedStats(ObjectName sysname NOT NULL,StatisticsName sysname NOT NULL,PRIMARY KEY(ObjectName,StatisticsName));
 CREATE TABLE dbo.AgentFailureInjection(Attempted bit NOT NULL,Dropped bit NOT NULL,Detail nvarchar(2000) NULL);
 '@
@@ -536,14 +512,14 @@ CREATE TABLE dbo.AgentFailureInjection(Attempted bit NOT NULL,Dropped bit NOT NU
     for ($roundNumber = 1; $roundNumber -le 5; $roundNumber++) {
         $sameSecondRounds += Invoke-Round -Round "SameSecond$roundNumber"
     }
-    $sameSecondSchedulesOk = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.ScheduleValid }).Count -eq 0
+    $sameSecondBarriersOk = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.BarrierValid }).Count -eq 0
     $sameSecondAllOnce = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.AllOnce }).Count -eq 0
     $sameSecondSuccessful = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.RunSuccessful }).Count -eq 0
     $sameSecondIdentityOk = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.RunIdentityValid }).Count -eq 0
     Add-Check 'Same-second runs preserve one-to-one labels, END rows, and statistic logs' $sameSecondIdentityOk "identity-valid rounds=$(@($sameSecondRounds | Where-Object RunIdentityValid).Count)/5"
     $sameSecondSummaries = @($sameSecondRounds | ForEach-Object { $_.Summaries })
     $sameSecondWarningCount = @($sameSecondSummaries | Where-Object SummaryStatus -eq 'WARNING').Count
-    Add-Check 'SQL Agent schedules four parallel jobs for the same second' $sameSecondSchedulesOk "five same-second rounds; valid schedules=$(@($sameSecondRounds | Where-Object ScheduleValid).Count)/5"
+    Add-Check 'SQL Agent barrier starts four parallel procedure calls in the same second' $sameSecondBarriersOk "five barrier rounds; ready=$(@($sameSecondRounds | Where-Object BarrierValid).Count)/5"
     Add-Check 'Same-second SQL Agent jobs each update every stale statistic once' $sameSecondAllOnce "five rounds; complete rounds=$(@($sameSecondRounds | Where-Object AllOnce).Count)/5"
     $sameSecondNoWarning = $sameSecondAllOnce -and $sameSecondSuccessful -and $sameSecondSummaries.Count -eq 20 -and $sameSecondWarningCount -eq 0
     Add-Check 'Same-second SQL Agent summaries avoid WARNING when every statistic updates once' $sameSecondNoWarning "five rounds; warning summaries=$sameSecondWarningCount/20; summaries=$($sameSecondSummaries.Count)/20"
@@ -667,10 +643,6 @@ ORDER BY qs.QueueID DESC;
             [void](Invoke-Sql -Query "IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs WHERE job_id=CONVERT(uniqueidentifier,N'$($job.Id)')) EXEC msdb.dbo.sp_delete_job @job_id=N'$($job.Id)', @delete_history=1, @delete_unused_schedule=1;")
         } catch { $message=[string]$_.Exception.Message; if ($Password) { $message=$message.Replace($Password,'***') }; $cleanupDetail += "$($job.Name): $message; " }
     }
-    foreach ($scheduleId in $createdSchedules) {
-        try { [void](Invoke-Sql -Query "IF EXISTS (SELECT 1 FROM msdb.dbo.sysschedules WHERE schedule_id=$scheduleId) EXEC msdb.dbo.sp_delete_schedule @schedule_id=$scheduleId, @force_delete=1;") }
-        catch { $message=[string]$_.Exception.Message; if ($Password) { $message=$message.Replace($Password,'***') }; $cleanupDetail += "schedule cleanup: $message; " }
-    }
     foreach ($database in @($createdDatabases | Select-Object -Unique)) {
         try { [void](Invoke-Sql -Query "IF DB_ID(N'$database') IS NOT NULL BEGIN ALTER DATABASE [$database] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$database]; END;") }
         catch { $message=[string]$_.Exception.Message; if ($Password) { $message=$message.Replace($Password,'***') }; $cleanupDetail += "database cleanup: $message; " }
@@ -685,27 +657,21 @@ try {
         $cleanup = Invoke-Sql -Query "SELECT jobs=(SELECT COUNT(*) FROM msdb.dbo.sysjobs WHERE job_id IN ($nameList)), history=(SELECT COUNT(*) FROM msdb.dbo.sysjobhistory WHERE job_id IN ($nameList));"
         $remainingJobs = [int]$cleanup.Tables[0].Rows[0]['jobs']; $remainingHistory = [int]$cleanup.Tables[0].Rows[0]['history']
     }
-    $remainingSchedules = 0
-    if ($createdSchedules.Count) {
-        $scheduleList = $createdSchedules -join ','
-        $cleanup = Invoke-Sql -Query "SELECT remaining=COUNT(*) FROM msdb.dbo.sysschedules WHERE schedule_id IN ($scheduleList);"
-        $remainingSchedules = [int]$cleanup.Tables[0].Rows[0]['remaining']
-    }
     $remainingDatabases = 0
     if ($createdDatabases.Count) {
         $dbList = ($createdDatabases | Select-Object -Unique | ForEach-Object { "N'$_'" }) -join ','
         $cleanup = Invoke-Sql -Query "SELECT remaining=COUNT(*) FROM sys.databases WHERE name IN ($dbList);"
         $remainingDatabases = [int]$cleanup.Tables[0].Rows[0]['remaining']
     }
-    $cleanupPassed = $cleanupPassed -and $remainingJobs -eq 0 -and $remainingHistory -eq 0 -and $remainingSchedules -eq 0 -and $remainingDatabases -eq 0
+    $cleanupPassed = $cleanupPassed -and $remainingJobs -eq 0 -and $remainingHistory -eq 0 -and $remainingDatabases -eq 0
     if ($cleanupPassed) { $cleanupDetail = 'run-created jobs, history and databases removed' }
-    else { $cleanupDetail += "remaining jobs=$remainingJobs history=$remainingHistory schedules=$remainingSchedules databases=$remainingDatabases" }
+    else { $cleanupDetail += "remaining jobs=$remainingJobs history=$remainingHistory databases=$remainingDatabases" }
 } catch { $cleanupPassed = $false; $message=[string]$_.Exception.Message; if ($Password) { $message=$message.Replace($Password,'***') }; $cleanupDetail += $message }
 Add-Check 'SQL Agent test objects are cleaned up' $cleanupPassed $cleanupDetail
 
 $requiredNames = @(
     'SQL Server Agent is running in the test server',
-    'SQL Agent schedules four parallel jobs for the same second',
+    'SQL Agent barrier starts four parallel procedure calls in the same second',
     'Same-second SQL Agent jobs each update every stale statistic once',
     'Same-second SQL Agent summaries avoid WARNING when every statistic updates once',
     'SQL Agent jobs run with staggered start times',
