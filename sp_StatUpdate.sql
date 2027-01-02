@@ -13178,16 +13178,9 @@ OPTION (RECOMPILE);';
     BEGIN
         /* Build JSON summary for monitoring integration (v2.3) */
         DECLARE @json_status nvarchar(10) =
-            CASE
-                /* tracking issue: keep the CommandLog footer consistent with the Status column */
-                WHEN @lazy_lookup_error_number IS NOT NULL THEN N'ERROR'
-                WHEN @mop_up_queue_error_number IS NOT NULL THEN N'ERROR'
-                WHEN @mop_up_discovery_error_count > 0 THEN N'ERROR'
-                WHEN @silent_noop = 1 THEN N'ERROR'
-                WHEN @stats_failed > 0 THEN N'ERROR'
-                WHEN @queue_claim_lost = 1 THEN N'WARNING'
-                WHEN @peer_unsuccessful_stats > 0 THEN N'WARNING'
-                WHEN @remaining_stats > 0 THEN N'WARNING'
+            CASE @summary_status
+                WHEN N'ERROR' THEN N'ERROR'
+                WHEN N'WARNING' THEN N'WARNING'
                 ELSE N'OK'
             END;
         DECLARE @json_summary_str nvarchar(500) =
@@ -13438,17 +13431,21 @@ OPTION (RECOMPILE);';
 
     IF @summary_status = N'ERROR'
     BEGIN
-        DECLARE @final_failure_message nvarchar(2047) =
-            N'sp_StatUpdate completed with ERROR. StopReason=' + ISNULL(@stop_reason, N'unknown')
-            + N'; StatsFound=' + CONVERT(nvarchar(10), @total_stats)
-            + N'; StatsProcessed=' + CONVERT(nvarchar(10), @stats_processed)
-            + N'; StatsSucceeded=' + CONVERT(nvarchar(10), @stats_succeeded)
-            + N'; StatsFailed=' + CONVERT(nvarchar(10), @stats_failed)
-            + N'; StatsRemaining=' + CONVERT(nvarchar(10), @remaining_stats)
-            + CASE WHEN @stats_failed > 0 THEN
-                N'; first error ' + ISNULL(CONVERT(nvarchar(10), @first_failure_error_number), N'unknown')
-                + N': ' + LEFT(ISNULL(@first_failure_error_message, N'unknown'), 1500)
-              ELSE N'' END;
+        DECLARE @final_failure_message nvarchar(2047);
+        IF @stats_failed > 0
+            SET @final_failure_message =
+                N'sp_StatUpdate completed with ' + CONVERT(nvarchar(10), @stats_failed)
+                + N' failed statistic(s). StopReason=' + ISNULL(@stop_reason, N'unknown')
+                + N'; first error ' + ISNULL(CONVERT(nvarchar(10), @first_failure_error_number), N'unknown')
+                + N': ' + LEFT(ISNULL(@first_failure_error_message, N'unknown'), 1800);
+        ELSE
+            SET @final_failure_message =
+                N'sp_StatUpdate completed with ERROR. StopReason=' + ISNULL(@stop_reason, N'unknown')
+                + N'; StatsFound=' + CONVERT(nvarchar(10), @total_stats)
+                + N'; StatsProcessed=' + CONVERT(nvarchar(10), @stats_processed)
+                + N'; StatsSucceeded=' + CONVERT(nvarchar(10), @stats_succeeded)
+                + N'; StatsFailed=' + CONVERT(nvarchar(10), @stats_failed)
+                + N'; StatsRemaining=' + CONVERT(nvarchar(10), @remaining_stats);
         RAISERROR(N'%s', 16, 1, @final_failure_message) WITH NOWAIT;
     END;
 

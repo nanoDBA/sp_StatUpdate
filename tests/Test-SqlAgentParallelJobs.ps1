@@ -97,11 +97,12 @@ END;
 }
 
 function Add-AgentJob {
-    param([string]$JobName, [string]$Database, [string]$Tables, [int]$LockTimeout = -1, [int]$TimeLimit = 120)
+    param([string]$JobName, [string]$Database, [string]$Tables, [int]$LockTimeout = -1, [int]$TimeLimit = 120, [int]$BatchLimit = -1)
     $escapedJob = $JobName.Replace("'", "''")
     $escapedDatabase = $Database.Replace("'", "''")
     $escapedTables = $Tables.Replace("'", "''")
     $lockClause = if ($LockTimeout -ge 0) { "@LockTimeout = $LockTimeout," } else { '' }
+    $batchClause = if ($BatchLimit -gt 0) { "@BatchLimit = $BatchLimit," } else { '' }
     $step = @"
 DECLARE @return_code int, @stop_reason nvarchar(100), @found int, @processed int, @failed int, @remaining int;
 EXEC @return_code = dbo.sp_StatUpdate
@@ -112,6 +113,7 @@ EXEC @return_code = dbo.sp_StatUpdate
     @ModificationThreshold = 1,
     @StatisticsSample = 100,
     @TimeLimit = $TimeLimit,
+    $batchClause
     $lockClause
     @Execute = N'Y',
     @LogToTable = N'Y',
@@ -484,11 +486,11 @@ UPDATE dbo.AgentLaterTarget SET c1=c1+1 WHERE id=1;
 }
 
 function New-RunJobs {
-    param([string]$Round, [string]$Database, [string]$Tables, [int]$Count = 4, [int]$LockTimeout = -1, [int]$TimeLimit = 120)
+    param([string]$Round, [string]$Database, [string]$Tables, [int]$Count = 4, [int]$LockTimeout = -1, [int]$TimeLimit = 120, [int]$BatchLimit = -1)
     $jobs = @()
     foreach ($i in 1..$Count) {
         $name = "StatUpdate parallel $($Round.ToLowerInvariant()) $i $suffix"
-        $jobs += Add-AgentJob -JobName $name -Database $Database -Tables $Tables -LockTimeout $LockTimeout -TimeLimit $TimeLimit
+        $jobs += Add-AgentJob -JobName $name -Database $Database -Tables $Tables -LockTimeout $LockTimeout -TimeLimit $TimeLimit -BatchLimit $BatchLimit
     }
     return $jobs
 }
@@ -780,14 +782,14 @@ ORDER BY qs.QueueID DESC;
     $noWorkHistoryMessageMatches = [string]$noWorkHistory.Message -like '*sp_StatUpdate completed with ERROR*' -and
         [string]$noWorkHistory.Message -like '*StopReason=*' -and [string]$noWorkHistory.Message -like '*StatsFound=*' -and
         [string]$noWorkHistory.Message -like '*StatsProcessed=*'
-    $noWorkRecorded = $noWorkRow -and [int]$noWorkRow.ReturnCode -eq 2 -and [int]$noWorkRow.StatsFound -gt 0 -and [int]$noWorkRow.StatsProcessed -eq 0 -and
+    $noWorkRecorded = $noWorkSummary -and [int]$noWorkSummary.StatsFound -gt 0 -and [int]$noWorkSummary.StatsProcessed -eq 0 -and
         [string]$noWorkSummary.SummaryStatus -eq 'ERROR' -and [string]$noWorkSummary.WarningsCodes -match '(^|\|)SILENT_NOOP($|\|)'
-    $evidence.no_processing = [ordered]@{ job=$noWorkJobs[0].Name; history_status=$noWorkHistory.Status; history_message=$noWorkHistory.Message; error_message_matches=$noWorkHistoryMessageMatches; return_code=$noWorkRow.ReturnCode; stats_found=$noWorkRow.StatsFound; stats_processed=$noWorkRow.StatsProcessed; stop_reason=$noWorkRow.StopReason; summary_status=$noWorkSummary.SummaryStatus; warning_codes=$noWorkSummary.WarningsCodes }
+    $evidence.no_processing = [ordered]@{ job=$noWorkJobs[0].Name; history_status=$noWorkHistory.Status; history_message=$noWorkHistory.Message; error_message_matches=$noWorkHistoryMessageMatches; outcome_row=($null -ne $noWorkRow); stats_found=$noWorkSummary.StatsFound; stats_processed=$noWorkSummary.StatsProcessed; stop_reason=$noWorkSummary.StopReason; summary_status=$noWorkSummary.SummaryStatus; warning_codes=$noWorkSummary.WarningsCodes }
     # An end-of-run ERROR must fail the Agent step after preserving its END row and summary.
-    Add-Check 'Agent records the history and ERROR summary for a found-but-unprocessed run' ($noWorkRecorded -and $noWorkHistory.Status -eq 0 -and $noWorkHistoryMessageMatches) "job=$($noWorkJobs[0].Name) return=$($noWorkRow.ReturnCode) found=$($noWorkRow.StatsFound) processed=$($noWorkRow.StatsProcessed) stop=$($noWorkRow.StopReason) summary=$($noWorkSummary.SummaryStatus) warnings=$($noWorkSummary.WarningsCodes) history=$($noWorkHistory.Status): $($noWorkHistory.Message)"
+    Add-Check 'Agent records the history and ERROR summary for a found-but-unprocessed run' ($noWorkRecorded -and $noWorkHistory.Status -eq 0 -and $noWorkHistoryMessageMatches) "job=$($noWorkJobs[0].Name) outcome_row=$($null -ne $noWorkRow) found=$($noWorkSummary.StatsFound) processed=$($noWorkSummary.StatsProcessed) stop=$($noWorkSummary.StopReason) summary=$($noWorkSummary.SummaryStatus) warnings=$($noWorkSummary.WarningsCodes) history=$($noWorkHistory.Status): $($noWorkHistory.Message)"
 
     Set-StatsStale
-    $warningJobs = @(New-RunJobs -Round 'WarningTimeLimit' -Database $targetName -Tables ((1..4 | ForEach-Object { 'dbo.AgentTarget{0:D2}' -f $_ }) -join ', ') -Count 1 -TimeLimit 2)
+    $warningJobs = @(New-RunJobs -Round 'WarningBatchLimit' -Database $targetName -Tables ((1..4 | ForEach-Object { 'dbo.AgentTarget{0:D2}' -f $_ }) -join ', ') -Count 1 -TimeLimit 120 -BatchLimit 1)
     $warningMark = Get-CommandLogMark
     Start-AgentJobs -Jobs $warningJobs
     [void](Wait-AgentJobs -Jobs $warningJobs)

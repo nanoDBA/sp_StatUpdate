@@ -207,6 +207,49 @@ FROM dbo.CommandLog AS s WHERE s.CommandType=N'SP_STATUPDATE_START' ORDER BY s.I
         $plainMessage -like '*failed statistic(s). StopReason=COMPLETED*' -and
         $plainRow -and [long]$plainRow.EndCount -eq 1
     Record 'TCC09-PLAIN_CALL_STILL_ERRORS_AFTER_END_ROW' $plainOk "exit=$($plain.ExitCode) severity_16_count=$severity16Count end_count=$(if($plainRow){$plainRow.EndCount}else{'?'}) error=$plainMessage"
+
+    $silentCatch = Invoke-Sql -Database $db -Query @"
+UPDATE dbo.GoodTarget SET Val=Val+1;
+DECLARE @before bigint=ISNULL((SELECT MAX(ID) FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_START'),0),
+        @caught nvarchar(2048)=N'', @caughtSeverity int=NULL, @label nvarchar(100)=NULL;
+BEGIN TRY
+    EXEC dbo.sp_StatUpdate @Databases=N'$db', @Tables=N'dbo.GoodTarget', @ModificationThreshold=1,
+        @TimeLimit=0, @Execute=N'Y', @LogToTable=N'Y';
+END TRY
+BEGIN CATCH
+    SELECT @caught=ERROR_MESSAGE(), @caughtSeverity=ERROR_SEVERITY();
+END CATCH;
+SELECT TOP(1) @label=ExtendedInfo.value(N'(/Parameters/RunLabel)[1]',N'nvarchar(100)')
+FROM dbo.CommandLog WHERE ID>@before AND CommandType=N'SP_STATUPDATE_START' ORDER BY ID DESC;
+SELECT Caught=@caught, CaughtSeverity=@caughtSeverity,
+       EndCount=(SELECT COUNT_BIG(*) FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_END' AND ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=@label),
+       Status=(SELECT TOP(1) ExtendedInfo.value(N'(/Summary/Status)[1]',N'nvarchar(10)') FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_END' AND ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=@label),
+       Found=(SELECT TOP(1) ExtendedInfo.value(N'(/Summary/StatsFound)[1]',N'int') FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_END' AND ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=@label),
+       Processed=(SELECT TOP(1) ExtendedInfo.value(N'(/Summary/StatsProcessed)[1]',N'int') FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_END' AND ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=@label);
+"@ -Timeout 180
+    $silentCatchRow = Get-LastRow $silentCatch
+    $silentCatchOk = $silentCatchRow -and [int]$silentCatchRow.CaughtSeverity -eq 16 -and
+        [string]$silentCatchRow.Caught -like '*completed with ERROR*StopReason=TIME_LIMIT*StatsFound=*StatsProcessed=*' -and
+        [long]$silentCatchRow.EndCount -eq 1 -and [string]$silentCatchRow.Status -eq 'ERROR' -and [int]$silentCatchRow.Found -gt 0 -and [int]$silentCatchRow.Processed -eq 0
+    Record 'TCC10-SILENT_NOOP_TRYCATCH_GETS_ONE_ERROR_AFTER_END' $silentCatchOk "caught_severity=$(if($silentCatchRow){$silentCatchRow.CaughtSeverity}else{'?'}) end_count=$(if($silentCatchRow){$silentCatchRow.EndCount}else{'?'}) status=$(if($silentCatchRow){$silentCatchRow.Status}else{'?'}) found=$(if($silentCatchRow){$silentCatchRow.Found}else{'?'}) processed=$(if($silentCatchRow){$silentCatchRow.Processed}else{'?'}) caught=$(if($silentCatchRow){$silentCatchRow.Caught}else{'?'})"
+
+    $plainSilent = Invoke-Sql -Database $db -Query @"
+UPDATE dbo.GoodTarget SET Val=Val+1;
+EXEC dbo.sp_StatUpdate @Databases=N'$db', @Tables=N'dbo.GoodTarget', @ModificationThreshold=1,
+    @TimeLimit=0, @Execute=N'Y', @LogToTable=N'Y';
+"@ -Timeout 180 -FireInfoMessageEventOnUserErrors $false
+    $plainSilentState = Invoke-Sql -Database $db -Query @"
+SELECT TOP(1) EndCount=(SELECT COUNT_BIG(*) FROM dbo.CommandLog AS e WHERE e.CommandType=N'SP_STATUPDATE_END' AND e.ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=s.ExtendedInfo.value(N'(/Parameters/RunLabel)[1]',N'nvarchar(100)')),
+       Status=(SELECT TOP(1) e.ExtendedInfo.value(N'(/Summary/Status)[1]',N'nvarchar(10)') FROM dbo.CommandLog AS e WHERE e.CommandType=N'SP_STATUPDATE_END' AND e.ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=s.ExtendedInfo.value(N'(/Parameters/RunLabel)[1]',N'nvarchar(100)'))
+FROM dbo.CommandLog AS s WHERE s.CommandType=N'SP_STATUPDATE_START' ORDER BY s.ID DESC;
+"@
+    $plainSilentRow = Get-LastRow $plainSilentState
+    $plainSilentMessage = ($plainSilent.Output | ForEach-Object { [string]$_ }) -join ' '
+    $plainSilentSeverity16Count = @($plainSilent.SeverityClasses | Where-Object { [int]$_ -eq 16 }).Count
+    $plainSilentOk = $plainSilent.ExitCode -eq 1 -and $plainSilentSeverity16Count -eq 1 -and
+        $plainSilentMessage -like '*completed with ERROR*StopReason=TIME_LIMIT*StatsFound=*StatsProcessed=*' -and
+        $plainSilentRow -and [long]$plainSilentRow.EndCount -eq 1 -and [string]$plainSilentRow.Status -eq 'ERROR'
+    Record 'TCC11-PLAIN_SILENT_NOOP_GETS_ONE_ERROR_AFTER_END' $plainSilentOk "exit=$($plainSilent.ExitCode) severity_16_count=$plainSilentSeverity16Count end_count=$(if($plainSilentRow){$plainSilentRow.EndCount}else{'?'}) status=$(if($plainSilentRow){$plainSilentRow.Status}else{'?'}) error=$plainSilentMessage"
 } finally {
     $null = Invoke-Sql -Query "IF OBJECT_ID(N'dbo.QueueStatistic',N'U') IS NOT NULL BEGIN DECLARE @ownedQueueIds table(QueueID int PRIMARY KEY); INSERT INTO @ownedQueueIds SELECT DISTINCT QueueID FROM dbo.QueueStatistic WHERE DatabaseName IN (N'$db',N'$consecutiveDb'); DELETE FROM dbo.QueueStatistic WHERE DatabaseName IN (N'$db',N'$consecutiveDb'); IF OBJECT_ID(N'dbo.Queue',N'U') IS NOT NULL DELETE q FROM dbo.Queue AS q JOIN @ownedQueueIds AS owned ON owned.QueueID=q.QueueID; END; IF DB_ID(N'$db') IS NOT NULL BEGIN ALTER DATABASE [$db] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$db]; END; IF DB_ID(N'$consecutiveDb') IS NOT NULL BEGIN ALTER DATABASE [$consecutiveDb] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$consecutiveDb]; END;"
 }
@@ -214,7 +257,7 @@ FROM dbo.CommandLog AS s WHERE s.CommandType=N'SP_STATUPDATE_START' ORDER BY s.I
 $failed = @($results | Where-Object Result -eq 'FAIL').Count
 Write-Host "Test-TryCatchFailureCleanup: $($results.Count - $failed) passed, $failed failed"
 if ($ResultsPath) {
-    if ($results.Count -ne 9) { throw "Expected all 9 declared checks, got $($results.Count)." }
+    if ($results.Count -ne 11) { throw "Expected all 11 declared checks, got $($results.Count)." }
     $alive = Invoke-Sql -Query "SELECT CONVERT(nvarchar(64), SERVERPROPERTY(N'ProductVersion'));"
     $build = if ($alive.ExitCode -eq 0 -and $alive.DataSet.Tables.Count) { [string]$alive.DataSet.Tables[0].Rows[0][0] } else { 'unavailable' }
     $checks = @($results | ForEach-Object {
@@ -225,7 +268,7 @@ if ($ResultsPath) {
     $endedAt = Get-Date
     [void](Write-ReleaseRunList -Path $ResultsPath -Commit ((& git -C $repoRoot rev-parse HEAD).Trim()) `
         -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd ($alive.ExitCode -eq 0) `
-        -Suite 'TryCatchFailureCleanup' -ExpectedCount 9 -Checks $checks -StartedAt $startedAt `
+        -Suite 'TryCatchFailureCleanup' -ExpectedCount 11 -Checks $checks -StartedAt $startedAt `
         -EndedAt $endedAt -DurationMs ([long](($endedAt - $startedAt).TotalMilliseconds)))
 }
 if ($failed -gt 0) { exit 1 } else { exit 0 }

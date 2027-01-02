@@ -82,7 +82,7 @@ $suiteScripts = [ordered]@{
 }
 $requiredCounts = @{
     QSCacheKey = 14
-    TryCatchFailureCleanup = 9
+    TryCatchFailureCleanup = 11
     HelpContent = 25
     ParamSweep = 46
     QSEnrichmentSafety = 7
@@ -107,7 +107,7 @@ $requiredCounts = @{
     DiagChecksCoverage = 12
     DiagTargetChecks = 7
     LateParallelWorker = 31
-    SqlAgentParallelJobs = 11
+    SqlAgentParallelJobs = 12
     ConcurrentParallel = 5
 }
 
