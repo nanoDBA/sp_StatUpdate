@@ -937,6 +937,8 @@ When a run finishes with `Status = ERROR`, the procedure raises one severity 16 
 
 A parallel worker that ends with work remaining and none processed, for example because its time limit expired while peers still held every table, is an ERROR and fails its step. A worker whose peers completed the queue does not fail the step.
 
+SQL Agent keeps about 4,000 characters of a step's output in job history. When a run produces more output, the final error line can be cut off. The step still fails, and the reason is in the END row and the run summary.
+
 ## Version History 📜
 
 **Current version:** `3.12.15.2027.01.02` (proc) &nbsp;·&nbsp; `2027.01.01.1` (diag)
