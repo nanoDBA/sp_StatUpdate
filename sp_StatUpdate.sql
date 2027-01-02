@@ -53,6 +53,10 @@ History:    3.12.16.2027.01.02 - Before this release, a batch-limited queue
                             after discovery also left its claim open until
                             timeout, blocking other workers and confusing
                             mop-up; the skip now closes the claim immediately.
+                            The 3.12.15 entry misdescribed a worker blocked
+                            only by active peers as an ERROR. Peer-held work
+                            alone is not an error; ERROR applies when no
+                            statistics were processed while unheld work remains.
             3.12.15.2027.01.02 - Before this release, a found-but-unprocessed
                             run could finish with Status ERROR and return code
                             2 while SQL Agent recorded its step as succeeded.
