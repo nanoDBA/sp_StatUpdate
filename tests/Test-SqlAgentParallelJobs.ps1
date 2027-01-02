@@ -597,8 +597,19 @@ function Invoke-Round {
             $maxStart = ($state | ForEach-Object Started | Measure-Object -Maximum).Maximum
             $startSpread = ($maxStart - $minStart).TotalSeconds
         } else { $startSpread = $null }
+        $overlapPairs = 0
+        for ($i=0; $i -lt $state.Count; $i++) {
+            for ($j=$i+1; $j -lt $state.Count; $j++) {
+                if ($state[$i].Started -and $state[$i].Stopped -and $state[$j].Started -and $state[$j].Stopped -and
+                    $state[$i].Started -lt $state[$j].Stopped -and $state[$j].Started -lt $state[$i].Stopped) { $overlapPairs++ }
+            }
+        }
+        $expectedRequestedSecond = if ($schedule) {
+            $value = '{0:D8}{1:D6}' -f $schedule.Date,$schedule.Time
+            [datetime]::ParseExact($value,'yyyyMMddHHmmss',[Globalization.CultureInfo]::InvariantCulture).ToString('yyyy-MM-dd HH:mm:ss')
+        } else { '' }
         $timing = $sharedSchedule -and $sourcesAreSchedules -and $validActual -and $startSpread -le 5
-        $roundEvidence['schedule'] = [ordered]@{ id=if($schedule){$schedule.Id}else{$null}; rows=$scheduleRows.Count; shared=$sharedSchedule; requested_sources_are_schedule=$sourcesAreSchedules; common_requested_second=if($requestedSeconds.Count -eq 1){$requestedSeconds[0]}else{$requestedSeconds}; start_spread_seconds=$startSpread }
+        $roundEvidence['schedule'] = [ordered]@{ id=if($schedule){$schedule.Id}else{$null}; rows=$scheduleRows.Count; shared=$sharedSchedule; requested_sources_are_schedule=$sourcesAreSchedules; expected_requested_second=$expectedRequestedSecond; common_requested_second=if($requestedSeconds.Count -eq 1){$requestedSeconds[0]}else{$requestedSeconds}; start_spread_seconds=$startSpread; overlap_pairs=$overlapPairs }
         $roundEvidence['schedule_valid'] = $timing
         [void](Add-Member -InputObject $ev -NotePropertyName ScheduleValid -NotePropertyValue $timing -Force)
     } else {
@@ -807,15 +818,21 @@ try {
         $cleanup = Invoke-Sql -Query "SELECT jobs=(SELECT COUNT(*) FROM msdb.dbo.sysjobs WHERE job_id IN ($nameList)), history=(SELECT COUNT(*) FROM msdb.dbo.sysjobhistory WHERE job_id IN ($nameList));"
         $remainingJobs = [int]$cleanup.Tables[0].Rows[0]['jobs']; $remainingHistory = [int]$cleanup.Tables[0].Rows[0]['history']
     }
+    $remainingSchedules = 0
+    if ($createdSchedules.Count) {
+        $scheduleList = $createdSchedules -join ','
+        $cleanup = Invoke-Sql -Query "SELECT remaining=COUNT(*) FROM msdb.dbo.sysschedules WHERE schedule_id IN ($scheduleList);"
+        $remainingSchedules = [int]$cleanup.Tables[0].Rows[0]['remaining']
+    }
     $remainingDatabases = 0
     if ($createdDatabases.Count) {
         $dbList = ($createdDatabases | Select-Object -Unique | ForEach-Object { "N'$_'" }) -join ','
         $cleanup = Invoke-Sql -Query "SELECT remaining=COUNT(*) FROM sys.databases WHERE name IN ($dbList);"
         $remainingDatabases = [int]$cleanup.Tables[0].Rows[0]['remaining']
     }
-    $cleanupPassed = $cleanupPassed -and $remainingJobs -eq 0 -and $remainingHistory -eq 0 -and $remainingDatabases -eq 0
+    $cleanupPassed = $cleanupPassed -and $remainingJobs -eq 0 -and $remainingHistory -eq 0 -and $remainingSchedules -eq 0 -and $remainingDatabases -eq 0
     if ($cleanupPassed) { $cleanupDetail = 'run-created jobs, history and databases removed' }
-    else { $cleanupDetail += "remaining jobs=$remainingJobs history=$remainingHistory databases=$remainingDatabases" }
+    else { $cleanupDetail += "remaining jobs=$remainingJobs history=$remainingHistory schedules=$remainingSchedules databases=$remainingDatabases" }
 } catch { $cleanupPassed = $false; $message=[string]$_.Exception.Message; if ($Password) { $message=$message.Replace($Password,'***') }; $cleanupDetail += $message }
 Add-Check 'SQL Agent test objects are cleaned up' $cleanupPassed $cleanupDetail
 
