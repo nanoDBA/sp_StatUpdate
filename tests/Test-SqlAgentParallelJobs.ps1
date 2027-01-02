@@ -15,6 +15,7 @@ if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { throw 'Could n
 $startedAt = Get-Date
 $results = [System.Collections.Generic.List[object]]::new()
 $createdJobs = [System.Collections.Generic.List[object]]::new()
+$createdSchedules = [System.Collections.Generic.List[int]]::new()
 $maintenanceName = 'AgentParallel_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
 $targetName = 'AgentTarget_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
 $failureName = 'AgentFailure_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -152,6 +153,31 @@ function Start-AgentJobs {
     [void](Invoke-Sql -Query ($statements -join "`n"))
 }
 
+function New-AgentOneTimeSchedule {
+    param([object[]]$Jobs, [string]$Round)
+    $timing = Invoke-Sql -Query @"
+DECLARE @start datetime = DATEADD(SECOND, 20, GETDATE());
+SELECT StartDate=CONVERT(int, CONVERT(char(8), @start, 112)),
+       StartTime=DATEPART(HOUR, @start)*10000+DATEPART(MINUTE, @start)*100+DATEPART(SECOND, @start);
+"@
+    $date = [int]$timing.Tables[0].Rows[0]['StartDate']
+    $time = [int]$timing.Tables[0].Rows[0]['StartTime']
+    $scheduleName = "StatUpdate parallel $Round $suffix"
+    $created = Invoke-Sql -Query @"
+DECLARE @schedule_id int;
+EXEC msdb.dbo.sp_add_schedule
+    @schedule_name=N'$scheduleName', @enabled=1, @freq_type=1, @freq_interval=1,
+    @active_start_date=$date, @active_start_time=$time, @schedule_id=@schedule_id OUTPUT;
+SELECT ScheduleId=@schedule_id;
+"@
+    $scheduleId = [int]$created.Tables[0].Rows[0]['ScheduleId']
+    $createdSchedules.Add($scheduleId)
+    foreach ($job in $Jobs) {
+        [void](Invoke-Sql -Query "EXEC msdb.dbo.sp_attach_schedule @job_id=N'$($job.Id)', @schedule_id=$scheduleId;")
+    }
+    return [pscustomobject]@{ Id = $scheduleId; Date = $date; Time = $time }
+}
+
 function Get-SharedBarrierTime {
     $timing = Invoke-Sql -Query @"
 DECLARE @barrier datetime=DATEADD(SECOND,30,CONVERT(datetime,CONVERT(char(19),GETDATE(),120)));
@@ -269,6 +295,21 @@ WHERE j.job_id IN ($ids);
             Started = if ($_.start_execution_date -eq [DBNull]::Value) { $null } else { [datetime]$_.start_execution_date }
             Stopped = if ($_.stop_execution_date -eq [DBNull]::Value) { $null } else { [datetime]$_.stop_execution_date }
         }
+    })
+}
+
+function Get-AgentScheduleState {
+    param([object[]]$Jobs)
+    $ids = ($Jobs | ForEach-Object { "CONVERT(uniqueidentifier, N'$($_.Id)')" }) -join ','
+    $data = Invoke-Sql -Query @"
+SELECT j.name,s.schedule_id,s.freq_type,s.active_start_date,s.active_start_time
+FROM msdb.dbo.sysjobs AS j
+JOIN msdb.dbo.sysjobschedules AS js ON js.job_id=j.job_id
+JOIN msdb.dbo.sysschedules AS s ON s.schedule_id=js.schedule_id
+WHERE j.job_id IN ($ids);
+"@
+    return @($data.Tables[0].Rows | ForEach-Object {
+        [pscustomobject]@{ Name=[string]$_.name; ScheduleId=[int]$_.schedule_id; FrequencyType=[int]$_.freq_type; StartDate=[int]$_.active_start_date; StartTime=[int]$_.active_start_time }
     })
 }
 
@@ -471,13 +512,15 @@ function Format-JobFailures {
 function Invoke-Round {
     param([string]$Round, [int]$StaggerSeconds = 0)
     $isSameSecond = $Round -like 'SameSecond*'
+    $isEntryBarrier = $Round -like 'EntryBarrier*'
     Set-StatsStale
     $mark = Get-CommandLogMark
     $tables = (1..4 | ForEach-Object { 'dbo.AgentTarget{0:D2}' -f $_ }) -join ', '
-    $barrierTime = if ($isSameSecond) { Get-SharedBarrierTime } else { '' }
+    $barrierTime = if ($isEntryBarrier) { Get-SharedBarrierTime } else { '' }
     $jobs = @()
+    $schedule = $null
     $barrierReadyCount = 0
-    if ($isSameSecond) {
+    if ($isEntryBarrier) {
         [void](Invoke-Sql -Database $maintenanceName -Query 'TRUNCATE TABLE dbo.AgentBarrierReady;')
         $jobs = @(1..4 | ForEach-Object { [pscustomobject]@{ Name="StatUpdate parallel $($Round.ToLowerInvariant()) $_ $suffix"; Id=$null } })
         [void](Invoke-Sql -Database $maintenanceName -Query "UPDATE dbo.AgentBarrierControl SET BarrierTime=CONVERT(time(3),N'$barrierTime') WHERE ControlID=1;")
@@ -486,13 +529,18 @@ function Invoke-Round {
         [void](Invoke-Sql -Database $maintenanceName -Query 'UPDATE dbo.AgentBarrierControl SET BarrierTime=NULL WHERE ControlID=1;')
     } else {
         $jobs = @(New-RunJobs -Round $Round -Database $targetName -Tables $tables)
-        Start-AgentJobs -Jobs $jobs -StaggerSeconds $StaggerSeconds
+        if ($isSameSecond) {
+            $schedule = New-AgentOneTimeSchedule -Jobs $jobs -Round $Round
+        } else {
+            Start-AgentJobs -Jobs $jobs -StaggerSeconds $StaggerSeconds
+        }
     }
-    $state = if ($isSameSecond) { @() } else { @(Wait-AgentJobs -Jobs $jobs) }
-    $ev = Get-RunEvidence -Jobs $jobs -Mark $mark -Direct:$isSameSecond
-    $roundKey = if ($isSameSecond) { 'same_second_' + $Round.Substring(10).ToLowerInvariant() } else { $Round.ToLowerInvariant() }
+    $state = if ($isEntryBarrier) { @() } else { @(Wait-AgentJobs -Jobs $jobs) }
+    $ev = Get-RunEvidence -Jobs $jobs -Mark $mark -Direct:$isEntryBarrier
+    $roundKey = if ($isSameSecond) { 'same_second_' + $Round.Substring(10).ToLowerInvariant() } elseif ($isEntryBarrier) { 'entry_barrier_' + $Round.Substring(12).ToLowerInvariant() } else { $Round.ToLowerInvariant() }
     $roundEvidence = [ordered]@{
-        barrier_time = $barrierTime
+        scheduled_start = if ($schedule) { "$($schedule.Date)/$($schedule.Time)" } else { $null }
+        barrier_time = if ($isEntryBarrier) { $barrierTime } else { $null }
         starts = @($state | ForEach-Object { [ordered]@{ job = $_.Name; requested = if ($_.Requested) { $_.Requested.ToString('o') } else { $null }; request_source = $_.RequestSource; start = if ($_.Started) { $_.Started.ToString('o') } else { $null }; stop = if ($_.Stopped) { $_.Stopped.ToString('o') } else { $null } } })
         history = @($ev.History | ForEach-Object { [ordered]@{ job = $_.Name; status = $_.Status; message = $_.Message } })
         outcomes = @($ev.Outcomes | ForEach-Object { [ordered]@{ job = $_.JobName; return_code = $_.ReturnCode; found = $_.StatsFound; processed = $_.StatsProcessed; failed = $_.StatsFailed; remaining = $_.StatsRemaining; stop_reason = $_.StopReason } })
@@ -505,25 +553,9 @@ function Invoke-Round {
     $allOnce = $success -and $ev.Counts.Count -eq 32 -and @($ev.Counts | Where-Object { [int]$_.UpdateCount -ne 1 -or [int]$_.ErrorCount -ne 0 }).Count -eq 0
     $roundEvidence['run_success'] = $success
     $roundEvidence['all_once'] = $allOnce
-    $startSeconds = @($state | Where-Object Started | ForEach-Object { $_.Started.ToString('yyyy-MM-dd HH:mm:ss') } | Sort-Object -Unique)
-    if ($isSameSecond) {
-        $validActual = if ($isSameSecond) { $true } else { @($state | Where-Object { $null -ne $_.Started -and $null -ne $_.Stopped }).Count -eq 4 }
-        if ($isSameSecond) {
-            $startSpread = $null
-        } elseif ($validActual) {
-            $minStart = ($state | ForEach-Object Started | Measure-Object -Minimum).Minimum
-            $maxStart = ($state | ForEach-Object Started | Measure-Object -Maximum).Maximum
-            $startSpread = ($maxStart - $minStart).TotalSeconds
-        } else { $startSpread = $null }
-        $overlapPairs = 0
-        for ($i=0; $i -lt $state.Count; $i++) {
-            for ($j=$i+1; $j -lt $state.Count; $j++) {
-                if ($state[$i].Started -and $state[$i].Stopped -and $state[$j].Started -and $state[$j].Stopped -and
-                    $state[$i].Started -lt $state[$j].Stopped -and $state[$j].Started -lt $state[$i].Stopped) { $overlapPairs++ }
-            }
-        }
+    if ($isEntryBarrier) {
         $barrierState = $barrierReadyCount -eq 4
-        $timing = $barrierTime -match '^\d{2}:\d{2}:\d{2}\.\d{3}$' -and $barrierState -and $validActual
+        $timing = $barrierTime -match '^\d{2}:\d{2}:\d{2}\.\d{3}$' -and $barrierState
         $identityRows = @($ev.RunIdentities)
         $runLabelCount = @($identityRows | ForEach-Object { [string]$_.RunLabel } | Sort-Object -Unique).Count
         $identityCountsOk = $identityRows.Count -eq 4 -and @($identityRows | Where-Object { [int]$_.StartRows -ne 1 -or [int]$_.EndRows -ne 1 }).Count -eq 0
@@ -539,7 +571,7 @@ function Invoke-Round {
         }
         $startPrefixCount = @($prefixes | Sort-Object -Unique).Count
         $identityValid = $identityRows.Count -eq 4 -and $runLabelCount -eq 4 -and $startPrefixCount -eq 1 -and
-            $identityCountsOk -and $identityStatsOk -and $identityFormatOk
+            $identityCountsOk -and $identityStatsOk -and $identityFormatOk -and $allOnce
         $roundEvidence['run_label_identity'] = [ordered]@{
             run_rows=$identityRows.Count
             distinct_labels=$runLabelCount
@@ -551,6 +583,24 @@ function Invoke-Round {
         }
         $roundEvidence['barrier'] = [ordered]@{ time=$barrierTime; ready_rows=$barrierReadyCount; all_sessions_ready=$barrierState }
         $roundEvidence['barrier_valid'] = $timing
+        [void](Add-Member -InputObject $ev -NotePropertyName BarrierValid -NotePropertyValue $timing -Force)
+        [void](Add-Member -InputObject $ev -NotePropertyName RunIdentityValid -NotePropertyValue $identityValid -Force)
+    } elseif ($isSameSecond) {
+        $requestedSeconds = @($state | Where-Object Requested | ForEach-Object { $_.Requested.ToString('yyyy-MM-dd HH:mm:ss') } | Sort-Object -Unique)
+        $sourcesAreSchedules = $state.Count -eq 4 -and @($state | Where-Object { $_.RequestSource -notin @('1','SOURCE_SCHEDULER') }).Count -eq 0
+        $scheduleRows = @(Get-AgentScheduleState -Jobs $jobs)
+        $sharedSchedule = $schedule -and $scheduleRows.Count -eq 4 -and
+            @($scheduleRows | Where-Object { $_.ScheduleId -ne $schedule.Id -or $_.FrequencyType -ne 1 -or $_.StartDate -ne $schedule.Date -or $_.StartTime -ne $schedule.Time }).Count -eq 0
+        $validActual = @($state | Where-Object { $null -ne $_.Started -and $null -ne $_.Stopped }).Count -eq 4
+        if ($validActual) {
+            $minStart = ($state | ForEach-Object Started | Measure-Object -Minimum).Minimum
+            $maxStart = ($state | ForEach-Object Started | Measure-Object -Maximum).Maximum
+            $startSpread = ($maxStart - $minStart).TotalSeconds
+        } else { $startSpread = $null }
+        $timing = $sharedSchedule -and $sourcesAreSchedules -and $validActual -and $startSpread -le 5
+        $roundEvidence['schedule'] = [ordered]@{ id=if($schedule){$schedule.Id}else{$null}; rows=$scheduleRows.Count; shared=$sharedSchedule; requested_sources_are_schedule=$sourcesAreSchedules; common_requested_second=if($requestedSeconds.Count -eq 1){$requestedSeconds[0]}else{$requestedSeconds}; start_spread_seconds=$startSpread }
+        $roundEvidence['schedule_valid'] = $timing
+        [void](Add-Member -InputObject $ev -NotePropertyName ScheduleValid -NotePropertyValue $timing -Force)
     } else {
         $times = @($state | Where-Object Started | ForEach-Object Started)
         if ($times.Count -ge 2) {
@@ -565,10 +615,6 @@ function Invoke-Round {
     $evidence[$roundKey] = $roundEvidence
     [void](Add-Member -InputObject $ev -NotePropertyName AllOnce -NotePropertyValue $allOnce -Force)
     [void](Add-Member -InputObject $ev -NotePropertyName RunSuccessful -NotePropertyValue $success -Force)
-    if ($isSameSecond) {
-        [void](Add-Member -InputObject $ev -NotePropertyName BarrierValid -NotePropertyValue $timing -Force)
-        [void](Add-Member -InputObject $ev -NotePropertyName RunIdentityValid -NotePropertyValue $identityValid -Force)
-    }
     if (-not $success) {
         $jobDetail = Format-JobFailures $ev
         Write-Warning "$Round worker/job outcome: $jobDetail"
@@ -605,17 +651,24 @@ CREATE TABLE dbo.AgentFailureInjection(Attempted bit NOT NULL,Dropped bit NOT NU
     for ($roundNumber = 1; $roundNumber -le 5; $roundNumber++) {
         $sameSecondRounds += Invoke-Round -Round "SameSecond$roundNumber"
     }
-    $sameSecondBarriersOk = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.BarrierValid }).Count -eq 0
+    $sameSecondSchedulesOk = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.ScheduleValid }).Count -eq 0
     $sameSecondAllOnce = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.AllOnce }).Count -eq 0
     $sameSecondSuccessful = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.RunSuccessful }).Count -eq 0
-    $sameSecondIdentityOk = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.RunIdentityValid }).Count -eq 0
-    Add-Check 'Same-second runs preserve one-to-one labels, END rows, and statistic logs' $sameSecondIdentityOk "identity-valid rounds=$(@($sameSecondRounds | Where-Object RunIdentityValid).Count)/5"
     $sameSecondSummaries = @($sameSecondRounds | ForEach-Object { $_.Summaries })
     $sameSecondWarningCount = @($sameSecondSummaries | Where-Object SummaryStatus -eq 'WARNING').Count
-    Add-Check 'SQL sessions reach a shared start barrier before parallel calls' $sameSecondBarriersOk "five barrier rounds; ready=$(@($sameSecondRounds | Where-Object BarrierValid).Count)/5"
+    Add-Check 'SQL Agent schedules four parallel jobs for the same second' $sameSecondSchedulesOk "five same-second rounds; valid schedules=$(@($sameSecondRounds | Where-Object ScheduleValid).Count)/5"
     Add-Check 'Same-second SQL Agent jobs each update every stale statistic once' $sameSecondAllOnce "five rounds; complete rounds=$(@($sameSecondRounds | Where-Object AllOnce).Count)/5"
     $sameSecondNoWarning = $sameSecondAllOnce -and $sameSecondSuccessful -and $sameSecondSummaries.Count -eq 20 -and $sameSecondWarningCount -eq 0
     Add-Check 'Same-second SQL Agent summaries avoid WARNING when every statistic updates once' $sameSecondNoWarning "five rounds; warning summaries=$sameSecondWarningCount/20; summaries=$($sameSecondSummaries.Count)/20"
+
+    $entryBarrierRounds = @()
+    for ($roundNumber = 1; $roundNumber -le 3; $roundNumber++) {
+        $entryBarrierRounds += Invoke-Round -Round "EntryBarrier$roundNumber"
+    }
+    $entryBarriersOk = $entryBarrierRounds.Count -eq 3 -and @($entryBarrierRounds | Where-Object { -not $_.BarrierValid }).Count -eq 0
+    $entryIdentitiesOk = $entryBarrierRounds.Count -eq 3 -and @($entryBarrierRounds | Where-Object { -not $_.RunIdentityValid }).Count -eq 0
+    Add-Check 'Four SQL sessions reach the procedure start-time barrier' $entryBarriersOk "three entry-barrier rounds; ready=$(@($entryBarrierRounds | Where-Object BarrierValid).Count)/3"
+    Add-Check 'Same-second procedure entries get distinct labels and own their rows' $entryIdentitiesOk "identity-valid rounds=$(@($entryBarrierRounds | Where-Object RunIdentityValid).Count)/3"
     Invoke-Round -Round 'Staggered' -StaggerSeconds 2 | Out-Null
 
     New-FixtureDatabase -Name $failureName -FailureFixture $true
@@ -735,6 +788,10 @@ ORDER BY qs.QueueID DESC;
             [void](Invoke-Sql -Query "IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobactivity WHERE job_id=CONVERT(uniqueidentifier,N'$($job.Id)') AND stop_execution_date IS NULL AND start_execution_date IS NOT NULL) EXEC msdb.dbo.sp_stop_job @job_id=N'$($job.Id)';")
             [void](Invoke-Sql -Query "IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs WHERE job_id=CONVERT(uniqueidentifier,N'$($job.Id)')) EXEC msdb.dbo.sp_delete_job @job_id=N'$($job.Id)', @delete_history=1, @delete_unused_schedule=1;")
         } catch { $message=[string]$_.Exception.Message; if ($Password) { $message=$message.Replace($Password,'***') }; $cleanupDetail += "$($job.Name): $message; " }
+    }
+    foreach ($scheduleId in $createdSchedules) {
+        try { [void](Invoke-Sql -Query "IF EXISTS (SELECT 1 FROM msdb.dbo.sysschedules WHERE schedule_id=$scheduleId) EXEC msdb.dbo.sp_delete_schedule @schedule_id=$scheduleId, @force_delete=1;") }
+        catch { $message=[string]$_.Exception.Message; if ($Password) { $message=$message.Replace($Password,'***') }; $cleanupDetail += "schedule cleanup: $message; " }
     }
     foreach ($database in @($createdDatabases | Select-Object -Unique)) {
         try { [void](Invoke-Sql -Query "IF DB_ID(N'$database') IS NOT NULL BEGIN ALTER DATABASE [$database] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$database]; END;") }
