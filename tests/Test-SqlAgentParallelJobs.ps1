@@ -67,6 +67,21 @@ function Add-Check {
 
 function Install-Procedure {
     $sql = [IO.File]::ReadAllText((Join-Path $repoRoot 'sp_StatUpdate.sql'))
+    $testBarrier = @'
+IF OBJECT_ID(N'dbo.AgentBarrierControl', N'U') IS NOT NULL
+BEGIN
+    DECLARE @test_start_barrier time(3) = (SELECT BarrierTime FROM dbo.AgentBarrierControl WHERE ControlID=1);
+    IF @test_start_barrier IS NOT NULL
+    BEGIN
+        INSERT dbo.AgentBarrierReady(JobName) VALUES(@JobName);
+        DECLARE @test_start_text nvarchar(12)=CONVERT(nvarchar(8),@test_start_barrier,108)+N'.'+RIGHT(N'000'+CONVERT(nvarchar(3),DATEPART(MILLISECOND,@test_start_barrier)),3);
+        EXEC(N'WAITFOR TIME '''+@test_start_text+N''';');
+    END;
+END;
+'@
+    $barrierMarker = '(?m)^(?<indent>[ \t]*)DECLARE(?=\r?\n[ \t]*@start_time datetime2\(7\) = SYSDATETIME\(\),)'
+    if (-not [regex]::IsMatch($sql,$barrierMarker)) { throw 'Could not locate the procedure start-time declaration for the test-only barrier.' }
+    $sql = [regex]::Replace($sql,$barrierMarker,($testBarrier+"`r`n`$0"),1)
     $batches = [regex]::Split($sql, '(?mi)^\s*GO\s*$') | Where-Object { $_.Trim().Length -gt 0 }
     $connectionString = "Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
     $connection = [System.Data.SqlClient.SqlConnection]::new($connectionString)
@@ -160,10 +175,10 @@ function Wait-SharedBarrierReady {
 }
 
 function Invoke-ParallelProcedureRound {
-    param([object[]]$Jobs, [string]$BarrierTime, [int]$TimeoutSeconds = 240)
+    param([object[]]$Jobs, [int]$TimeoutSeconds = 240)
     $connectionString = "Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
     $worker = {
-        param([string]$ConnectionString, [string]$JobName, [string]$Database, [string]$Tables, [string]$BarrierTime, [int]$TimeLimit)
+        param([string]$ConnectionString, [string]$JobName, [string]$Database, [string]$Tables, [int]$TimeLimit)
         $connection=[System.Data.SqlClient.SqlConnection]::new($ConnectionString)
         $command=$null
         try {
@@ -172,8 +187,6 @@ function Invoke-ParallelProcedureRound {
             $command.CommandTimeout=240
             $command.CommandText=@"
 SET NOCOUNT ON;
-INSERT dbo.AgentBarrierReady(JobName) VALUES(N'$JobName');
-WAITFOR TIME '$BarrierTime';
 DECLARE @return_code int, @stop_reason nvarchar(100), @found int, @processed int, @failed int, @remaining int;
 EXEC @return_code=dbo.sp_StatUpdate
     @Databases=N'$Database',
@@ -208,7 +221,7 @@ VALUES(N'$JobName',@return_code,@stop_reason,@found,@processed,@failed,@remainin
     $threadJobs=@()
     try {
         foreach ($job in $Jobs) {
-            $threadJobs += Start-ThreadJob -ScriptBlock $worker -ArgumentList @($connectionString,$job.Name,$targetName,((1..4 | ForEach-Object { 'dbo.AgentTarget{0:D2}' -f $_ }) -join ', '),$BarrierTime,120)
+            $threadJobs += Start-ThreadJob -ScriptBlock $worker -ArgumentList @($connectionString,$job.Name,$targetName,((1..4 | ForEach-Object { 'dbo.AgentTarget{0:D2}' -f $_ }) -join ', '),120)
         }
         $deadline=(Get-Date).AddSeconds(20)
         $readyCount=0
@@ -467,8 +480,10 @@ function Invoke-Round {
     if ($isSameSecond) {
         [void](Invoke-Sql -Database $maintenanceName -Query 'TRUNCATE TABLE dbo.AgentBarrierReady;')
         $jobs = @(1..4 | ForEach-Object { [pscustomobject]@{ Name="StatUpdate parallel $($Round.ToLowerInvariant()) $_ $suffix"; Id=$null } })
-        [void](Invoke-ParallelProcedureRound -Jobs $jobs -BarrierTime $barrierTime)
+        [void](Invoke-Sql -Database $maintenanceName -Query "UPDATE dbo.AgentBarrierControl SET BarrierTime=CONVERT(time(3),N'$barrierTime') WHERE ControlID=1;")
+        [void](Invoke-ParallelProcedureRound -Jobs $jobs)
         $barrierReadyCount = Wait-SharedBarrierReady -Expected $jobs.Count
+        [void](Invoke-Sql -Database $maintenanceName -Query 'UPDATE dbo.AgentBarrierControl SET BarrierTime=NULL WHERE ControlID=1;')
     } else {
         $jobs = @(New-RunJobs -Round $Round -Database $targetName -Tables $tables)
         Start-AgentJobs -Jobs $jobs -StaggerSeconds $StaggerSeconds
@@ -577,6 +592,8 @@ CREATE TABLE dbo.CommandLog(ID int IDENTITY(1,1) NOT NULL PRIMARY KEY,DatabaseNa
 CREATE TABLE dbo.Queue(QueueID int NOT NULL IDENTITY(1,1) PRIMARY KEY,QueueType nvarchar(50) NOT NULL DEFAULT N'sp_StatUpdate',SchemaName sysname NOT NULL DEFAULT N'dbo',ObjectName sysname NOT NULL DEFAULT N'sp_StatUpdate',Parameters nvarchar(max) NULL,ParameterFingerprint int NULL,QueueStartTime datetime2(3) NULL,SessionID smallint NULL,RequestID int NULL,RequestStartTime datetime NULL);
 CREATE TABLE dbo.AgentJobOutcome(JobName sysname NOT NULL PRIMARY KEY,ReturnCode int NULL,StopReason nvarchar(100) NULL,StatsFound int NULL,StatsProcessed int NULL,StatsFailed int NULL,StatsRemaining int NULL,CapturedAt datetime2 NOT NULL);
 CREATE TABLE dbo.AgentBarrierReady(JobName sysname NOT NULL PRIMARY KEY,ReachedAt datetime2 NOT NULL DEFAULT SYSDATETIME());
+CREATE TABLE dbo.AgentBarrierControl(ControlID int NOT NULL PRIMARY KEY,BarrierTime time(3) NULL);
+INSERT dbo.AgentBarrierControl(ControlID,BarrierTime) VALUES(1,NULL);
 CREATE TABLE dbo.AgentExpectedStats(ObjectName sysname NOT NULL,StatisticsName sysname NOT NULL,PRIMARY KEY(ObjectName,StatisticsName));
 CREATE TABLE dbo.AgentFailureInjection(Attempted bit NOT NULL,Dropped bit NOT NULL,Detail nvarchar(2000) NULL);
 '@
