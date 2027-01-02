@@ -115,6 +115,65 @@ def extract_warning_codes(sql):
     return _codes(values)
 
 
+def extract_procedure_parameters(sql):
+    """Read the parameter names from the ALTER PROCEDURE signature."""
+    tokens = list(sql_tokens(sql))
+    for i in range(len(tokens) - 1):
+        if tokens[i:i + 2] != [("word", "alter"), ("word", "procedure")]:
+            continue
+        parameters = set()
+        depth = 0
+        for kind, value in tokens[i + 2:]:
+            if kind == "symbol":
+                if value == "(":
+                    depth += 1
+                elif value == ")":
+                    depth = max(0, depth - 1)
+            elif kind == "word" and value == "as" and depth == 0:
+                break
+            elif kind == "variable":
+                parameters.add(value)
+        if parameters:
+            return parameters
+    return set()
+
+
+def _current_readme_scope(readme):
+    match = re.search(r"^## Parameter Reference\b[\s\S]*?(?=^## Migrating from v2\b|\Z)", readme, re.MULTILINE)
+    return match.group(0) if match else ""
+
+
+def extract_reference_table_parameters(readme):
+    """Find parameter references in current API and outcome reference tables."""
+    scope = _current_readme_scope(readme)
+    outcome_sections = []
+    for heading in ("StopReason Values", "Warning Values"):
+        section = re.search(
+            rf"^### {re.escape(heading)}\s*$([\s\S]*?)(?=^### |\Z)",
+            readme,
+            re.MULTILINE,
+        )
+        if section:
+            outcome_sections.append(section.group(1))
+    lines = [line for line in scope.splitlines() if line.lstrip().startswith("|")]
+    for section in outcome_sections:
+        lines.extend(line for line in section.splitlines() if line.lstrip().startswith("|"))
+    return {name.casefold() for line in lines for name in re.findall(r"@[A-Za-z][A-Za-z0-9_]*", line)}
+
+
+def extract_example_variables(readme):
+    """Find @variables in current README code fences, excluding historical v2 docs."""
+    scope = _current_readme_scope(readme)
+    variables = set()
+    in_fence = False
+    for line in scope.splitlines():
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+        elif in_fence:
+            variables.update(name.casefold() for name in re.findall(r"@[A-Za-z][A-Za-z0-9_]*", line))
+    return variables
+
+
 def extract_stop_reasons(sql):
     tokens = list(sql_tokens(sql))
     values = []
@@ -156,7 +215,7 @@ def extract_readme_table(readme, heading):
     return rows, problems
 
 
-def check_contract(proc_sql, readme, allowlist):
+def check_contract(proc_sql, readme, allowlist, diag_sql=""):
     problems = []
     stop_codes = extract_stop_reasons(proc_sql)
     warning_codes = extract_warning_codes(proc_sql)
@@ -175,14 +234,18 @@ def check_contract(proc_sql, readme, allowlist):
     if not isinstance(allowlist, dict):
         problems.append("warning-code allow-list must be a JSON object")
         allowlist = {}
-    for code, reason in allowlist.items():
+    warning_allowlist = allowlist.get("undocumented_warning_codes", {})
+    if not isinstance(warning_allowlist, dict):
+        problems.append("warning-code allow-list must be a JSON object")
+        warning_allowlist = {}
+    for code, reason in warning_allowlist.items():
         if not isinstance(code, str) or not CODE.fullmatch(code):
             problems.append(f"warning-code allow-list has invalid code {code!r}")
         if not isinstance(reason, str) or not reason.strip():
             problems.append(f"warning-code allow-list entry {code!r} needs a reason")
 
     documented_warning = set(readme_warning)
-    allowed_warning = set(allowlist)
+    allowed_warning = set(warning_allowlist)
     undocumented = warning_codes - documented_warning - allowed_warning
     stale_warning = documented_warning - warning_codes
     stale_allowlist = allowed_warning - warning_codes
@@ -195,6 +258,35 @@ def check_contract(proc_sql, readme, allowlist):
         problems.append("Warning allow-list entries not emitted by procedure: " + ", ".join(sorted(stale_allowlist)))
     if documented_and_allowed:
         problems.append("Warning codes cannot be both documented and allow-listed: " + ", ".join(sorted(documented_and_allowed)))
+
+    procedure_parameters = extract_procedure_parameters(proc_sql) | extract_procedure_parameters(diag_sql)
+    if not extract_procedure_parameters(proc_sql):
+        problems.append("Could not read sp_StatUpdate parameters from its ALTER PROCEDURE signature")
+    if not extract_procedure_parameters(diag_sql):
+        problems.append("Could not read sp_StatUpdate_Diag parameters from its ALTER PROCEDURE signature")
+
+    table_parameters = extract_reference_table_parameters(readme)
+    unknown_table_parameters = table_parameters - procedure_parameters
+    if unknown_table_parameters:
+        problems.append("README reference tables name parameters not present in either procedure: " + ", ".join(sorted(unknown_table_parameters)))
+
+    example_variables = extract_example_variables(readme)
+    local_allowlist = allowlist.get("example_local_variables", {}) if isinstance(allowlist, dict) else {}
+    if not isinstance(local_allowlist, dict):
+        problems.append("example-local-variable allow-list must be a JSON object")
+        local_allowlist = {}
+    for name, reason in local_allowlist.items():
+        if not isinstance(name, str) or not re.fullmatch(r"@[A-Za-z][A-Za-z0-9_]*", name):
+            problems.append(f"example-local-variable allow-list has invalid name {name!r}")
+        if not isinstance(reason, str) or not reason.strip():
+            problems.append(f"example-local-variable allow-list entry {name!r} needs a reason")
+    allowed_locals = {name.casefold() for name in local_allowlist if isinstance(name, str)}
+    unknown_example_variables = example_variables - procedure_parameters - allowed_locals
+    stale_local_allowlist = allowed_locals - example_variables
+    if unknown_example_variables:
+        problems.append("README examples use variables that are neither procedure parameters nor allow-listed locals: " + ", ".join(sorted(unknown_example_variables)))
+    if stale_local_allowlist:
+        problems.append("Example-local-variable allow-list entries not used in README examples: " + ", ".join(sorted(stale_local_allowlist)))
     return problems
 
 
@@ -205,12 +297,13 @@ def main():
     allowlist_path = root / ".github" / "readme-warning-allowlist.json"
     try:
         allowlist_data = json.loads(allowlist_path.read_text(encoding="utf-8-sig"))
-        allowlist = allowlist_data["undocumented_warning_codes"]
+        allowlist = allowlist_data
     except (OSError, json.JSONDecodeError, KeyError, TypeError) as error:
         print(f"README contract check failed: cannot read warning allow-list: {error}")
         return 1
 
-    problems = check_contract(proc_sql, readme, allowlist)
+    diag_sql = (root / "sp_StatUpdate_Diag.sql").read_text(encoding="utf-8-sig")
+    problems = check_contract(proc_sql, readme, allowlist, diag_sql=diag_sql)
     if problems:
         print("README contract check failed:")
         for problem in problems:

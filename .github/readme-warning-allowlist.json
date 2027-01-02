@@ -1,3 +1,18 @@
 {
-  "undocumented_warning_codes": {}
+  "undocumented_warning_codes": {},
+  "example_local_variables": {
+    "@CallStartedAt": "Local timestamp captured before the example procedure call.",
+    "@Duration": "Local variable populated from the example END-row summary.",
+    "@Failed": "Local variable populated from the example END-row summary.",
+    "@Found": "Local variable populated from the example END-row summary.",
+    "@Processed": "Local variable populated from the example END-row summary.",
+    "@Remaining": "Local variable populated from the example END-row summary.",
+    "@ReturnCode": "Local variable that captures the procedure return code.",
+    "@RunLabel": "Local variable populated from the example START-row summary.",
+    "@SPID": "Local variable populated from the example START-row summary.",
+    "@StopReason": "Local variable populated from the example END-row summary.",
+    "@Succeeded": "Local variable populated from the example END-row summary.",
+    "@WarningCodes": "Local variable populated from the example END-row summary.",
+    "@Warnings": "Local variable populated from the example END-row summary."
+  }
 }

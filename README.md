@@ -359,25 +359,25 @@ Workers held only by active peers are not errors: the step succeeds and reports 
 | `AG_REDO_QUEUE` | AG redo stayed above `@MaxAGRedoQueueMB` for `@MaxAGWaitMinutes`, so the run stopped to protect secondaries. |
 | `AG_SECONDARY` | Every local availability-group database is secondary, so this run has no local primary to update. |
 | `ALREADY_RUNNING` | Another serial execution already holds the procedure's re-entry lock. |
-| `BATCH_LIMIT` | The run reaches `@MaxStatisticsToUpdate`. |
+| `BATCH_LIMIT` | The run has processed `@BatchLimit` statistics. |
 | `COMPLETED` | The selected work finished without a database skip changing the reason. |
 | `COMPLETED_WITH_SKIPPED_DBS` | Work finished after one or more selected databases were skipped. |
-| `CONSECUTIVE_FAILURES` | The run reaches `@MaxConsecutiveFailures`. |
+| `CONSECUTIVE_FAILURES` | The run reaches its internal limit of 10 consecutive statistic failures. This limit is not a public parameter and is the same for every current preset. |
 | `FAIL_FAST` | `@FailFast = 1` stops the run after a statistic update fails. |
 | `FINGERPRINT_CONFLICT` | A parallel worker finds that the existing queue belongs to a different discovery fingerprint. |
 | `IO_CORRUPTION` | An integrity error is found and `@AbortOnIntegrityError = 1` requests a stop. |
-| `KILLED` | Startup cleanup records a prior worker whose run has no matching live session. |
-| `LOG_SPACE_HIGH` | Log-space pressure reaches the configured stop condition. |
+| `KILLED` | Startup cleanup found a `SP_STATUPDATE_START` row older than the internal 48-hour orphan threshold with no matching `SP_STATUPDATE_END` RunLabel, then wrote a synthetic end row. It does not check for a live session. |
+| `LOG_SPACE_HIGH` | During an executed FULLSCAN update, log use is above 90% and `@FailFast = 1`. Without fail-fast, the procedure warns and continues. |
 | `MAX_WORKERS` | The parallel worker limit is already full, so this call exits without taking work. |
 | `MOPUP_DISCOVERY_FAILED` | The final mop-up scan cannot read one or more selected databases. |
 | `MOPUP_QUEUE_FAILED` | Parallel mop-up work cannot be published to the queue. |
-| `NATURAL_END` | The current processing pass ended normally and the procedure is checking whether mop-up is needed. |
+| `NATURAL_END` | Processing ended without a more specific stop reason. It can be the final reason even when the run reports `Status = ERROR` because work was found but none was processed; check Status and the return code for the outcome. |
 | `NO_QUALIFYING_STATS` | Discovery found no statistics that meet the run's selection rules. |
 | `PARALLEL_COMPLETE` | The parallel queue is complete and no work remains for this worker. |
 | `PARAMETER_ERROR` | Parameter validation rejects the call. |
 | `QUEUE_INIT_ERROR` | The parallel queue cannot be initialized. |
 | `QUEUE_LOOKUP_FAILED` | A worker cannot discover statistics for a table it claimed. |
-| `TEMPDB_PRESSURE` | Free tempdb space reaches the configured stop condition. |
+| `TEMPDB_PRESSURE` | During execution, free tempdb space is below `@MinTempdbFreeMB` and `@FailFast = 1`. Without fail-fast, the procedure warns and continues. |
 | `TIME_LIMIT` | The run reaches `@TimeLimit`. |
 
 `QUEUE_LOOKUP_FAILED` means a parallel worker could not discover statistics for a table it claimed. The worker reports `ERROR`, returns the claim to the queue only if it still owns that claim, and counts no statistics attempt for the failed lookup.
