@@ -44,10 +44,12 @@ History:    3.12.16.2027.01.02 - Before this release, a batch-limited queue
                             joiner could report every queued statistic as
                             remaining after it had already processed some.
                             Queue joiners now subtract completed queue counts
-                            and their own in-progress table counts. A last
-                            statistic dropped after discovery now reaches
-                            shared table completion, so its claim closes
-                            before mop-up re-entry.
+                            and their own in-progress table counts. When the
+                            last statistic of a claimed table was dropped after
+                            discovery, its claim stayed open until timeout, so
+                            another worker could not take it and mop-up lost
+                            track of it. A skipped statistic now reaches shared
+                            table completion and closes the claim before mop-up.
             3.12.15.2027.01.02 - Before this release, a found-but-unprocessed
                             run could finish with Status ERROR and return code
                             2 while SQL Agent recorded its step as succeeded.
@@ -1221,7 +1223,7 @@ BEGIN
     SET CONCAT_NULL_YIELDS_NULL ON;
 
     DECLARE
-        @procedure_version varchar(20) = '3.12.15.2027.01.02',
+        @procedure_version varchar(20) = '3.12.16.2027.01.02',
         @procedure_version_date datetime = '20270102',
         @procedure_name sysname = OBJECT_NAME(@@PROCID),
         @procedure_schema sysname = OBJECT_SCHEMA_NAME(@@PROCID);
@@ -10355,7 +10357,7 @@ OPTION (RECOMPILE);';
                 AND   stp.object_id = @current_object_id
                 AND   stp.stats_id = @current_stats_id;
 
-                GOTO ProcessStatLoopTail;
+                GOTO ProcessStatLoopTailAfterDelay;
             END;
             END; /* IF @Debug = 1 -- bd -h4s TOCTOU pre-check */
 
@@ -10844,7 +10846,11 @@ OPTION (RECOMPILE);';
                 */
                 IF @current_error_number IN (208, 15009, 2767)
                 BEGIN
-                    SELECT @stats_toctou += 1;
+                    SELECT
+                        @stats_toctou += 1,
+                        @stats_skipped += 1,
+                        @stats_processed -= 1,
+                        @claimed_table_stats_skipped += CASE WHEN @StatsInParallel = N'Y' THEN 1 ELSE 0 END;
                     RAISERROR(N'  ~ TOCTOU skip (error %d): object/statistic no longer exists -- not counted as failure.', 10, 1, @current_error_number) WITH NOWAIT;
 
                     /*
@@ -11095,10 +11101,8 @@ OPTION (RECOMPILE);';
                 @claimed_table_stats_skipped += CASE WHEN @StatsInParallel = N'Y' THEN 1 ELSE 0 END;
         END;
 
-        ProcessStatLoopTail:
         /*
-        Delay between stats if specified. Skip paths arrive here so the shared
-        table-finalization block below can close a claim when its last stat was skipped.
+        Delay between stats if specified.
         P2 fix (#210): Check @i_time_limit BEFORE sleeping. Previously the WAITFOR executed
         unconditionally, causing overshoot equal to the full delay duration even after
         the time budget was exhausted. Now we skip the sleep (and break) when time is up.
@@ -11123,6 +11127,8 @@ OPTION (RECOMPILE);';
             SET @delay_wait_ms += DATEDIFF_BIG(MILLISECOND, @wait_bracket_start, SYSDATETIME());
         END;
 
+        ProcessStatLoopTailAfterDelay:
+        /* A pre-execution skip did no update, so it skips the pacing delay and still reaches claim completion. */
         /*
         Clear for next iteration
         */

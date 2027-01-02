@@ -941,12 +941,12 @@ SQL Agent keeps about 4,000 characters of a step's output in job history, so the
 
 ## Version History 📜
 
-**Current version:** `3.12.15.2027.01.02` (proc) &nbsp;·&nbsp; `2027.01.01.1` (diag)
+**Current version:** `3.12.16.2027.01.02` (proc) &nbsp;·&nbsp; `2027.01.01.1` (diag)
 
 <details>
 <summary><strong>📜 Show full changelog (60+ releases)</strong></summary>
 
-- **3.12.16.2027.01.02** - Parallel queue joiners now subtract completed queue work and their own in-progress statistics when reporting what remains. A statistic dropped after discovery now closes its table claim before mop-up resumes.
+- **3.12.16.2027.01.02** - Before this release, a batch-limited queue joiner could report every queued statistic as remaining after it had already processed some. Queue joiners now subtract completed queue counts and their own in-progress table counts. When the last statistic of a claimed table was dropped after discovery, its claim stayed open until timeout, so another worker could not take it and mop-up lost track of it. Skipped statistics now close their claim before mop-up resumes.
 - **3.12.15.2027.01.02** - Before this release, a found-but-unprocessed run could report `Status = ERROR` and return code 2 while SQL Agent recorded its step as succeeded. Every end-of-run ERROR now raises one severity 16 error after the END row, summary and cleanup; WARNING and SUCCESS remain non-raising outcomes.
 - **3.12.14.2027.01.01** - Before this release, runs starting in the same second shared a label, so their START, END and per-statistic rows could match the wrong run. That could confuse orphan cleanup, mop-up's recent-update check, and Diag's killed-run and overlap findings. Labels now keep the server/date/time prefix and append milliseconds plus the SQL session ID. Example: `Server_20270101_190000` becomes `Server_20270101_190000_123_57`.
 - **3.12.13.2027.01.01** - Before this release, assembled messages with percent signs could be interpreted as `RAISERROR` format text, causing errors or lost warnings. Both procedures now pass message text through a fixed `%s` format and format existing substitutions first. A full-log probe now confirms the log-space warning, warning code, and fail-fast stop are reported together.
