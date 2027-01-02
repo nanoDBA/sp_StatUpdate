@@ -12347,6 +12347,7 @@ OPTION (RECOMPILE);';
         @duration_seconds integer = DATEDIFF(SECOND, @start_time, SYSDATETIME()),
         @duration_ms_total bigint = DATEDIFF_BIG(MILLISECOND, @start_time, SYSDATETIME()), /* 0859.9: plain DATEDIFF overflows past ~24.8 days */
         @remaining_stats integer = 0,
+        @end_claim_release_failed bit = 0,
         @end_time_display nvarchar(30) = CONVERT(nvarchar(30), SYSDATETIME(), 121);
 
     /* A stop can leave the current parallel table only partly processed.
@@ -12413,6 +12414,7 @@ OPTION (RECOMPILE);';
                 @rows_out = @end_claim_release_rows OUTPUT;
         END TRY
         BEGIN CATCH
+            SET @end_claim_release_failed = 1;
             SET @end_claim_release_error_number = ERROR_NUMBER();
             SET @warnings = ISNULL(@warnings, N'') + N'QUEUE_CLAIM_RELEASE_FAILED: final claim write failed with SQL error '
                 + CONVERT(nvarchar(10), @end_claim_release_error_number) + N'; claim left for stale-claim cleanup; ';
@@ -12490,6 +12492,7 @@ OPTION (RECOMPILE);';
     IF  @StatsInParallel = N'Y'
     AND @Execute = N'Y'
     AND @queue_id IS NOT NULL
+    AND @end_claim_release_failed = 0
     BEGIN
         INSERT INTO @unfinished_queue
             (DatabaseName, SchemaName, ObjectName, ObjectID, StatsCount, RemainingStats, TablePriority, IsHeldByLivePeer)
@@ -12582,6 +12585,7 @@ OPTION (RECOMPILE);';
     AND @Execute = N'Y'
     AND @queue_id IS NOT NULL
     AND @lazy_lookup_error_number IS NULL
+    AND @end_claim_release_failed = 0
     AND @total_stats > 0
     AND @stats_processed = 0
     BEGIN
