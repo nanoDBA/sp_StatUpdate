@@ -931,13 +931,18 @@ EXEC dbo.sp_StatUpdate
 
 </details>
 
+## Job step outcome
+
+When a run finishes with `Status = ERROR`, the procedure raises one severity 16 error after it writes the END row and summary and finishes cleanup. SQL Agent records the job step as failed. `WARNING` and `SUCCESS` do not raise an error, so their job steps succeed. A caller using `TRY/CATCH` receives the error there; output parameters are not returned on an error exit.
+
 ## Version History 📜
 
-**Current version:** `3.12.14.2027.01.01` (proc) &nbsp;·&nbsp; `2027.01.01.1` (diag)
+**Current version:** `3.12.15.2027.01.02` (proc) &nbsp;·&nbsp; `2027.01.01.1` (diag)
 
 <details>
 <summary><strong>📜 Show full changelog (60+ releases)</strong></summary>
 
+- **3.12.15.2027.01.02** - Before this release, a found-but-unprocessed run could report `Status = ERROR` and return code 2 while SQL Agent recorded its step as succeeded. Every end-of-run ERROR now raises one severity 16 error after the END row, summary and cleanup; WARNING and SUCCESS remain non-raising outcomes.
 - **3.12.14.2027.01.01** - Before this release, runs starting in the same second shared a label, so their START, END and per-statistic rows could match the wrong run. That could confuse orphan cleanup, mop-up's recent-update check, and Diag's killed-run and overlap findings. Labels now keep the server/date/time prefix and append milliseconds plus the SQL session ID. Example: `Server_20270101_190000` becomes `Server_20270101_190000_123_57`.
 - **3.12.13.2027.01.01** - Before this release, assembled messages with percent signs could be interpreted as `RAISERROR` format text, causing errors or lost warnings. Both procedures now pass message text through a fixed `%s` format and format existing substitutions first. A full-log probe now confirms the log-space warning, warning code, and fail-fast stop are reported together.
 - **Diag 2027.01.01.1** - Pass assembled diagnostic messages as data to `RAISERROR` so percent signs in names and findings cannot be interpreted as format placeholders.

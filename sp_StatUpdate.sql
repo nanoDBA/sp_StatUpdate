@@ -36,11 +36,17 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    3.12.14.2027.01.01 (Major.Minor.Patch.YYYY.MM.DD)
+Version:    3.12.15.2027.01.02 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
 
-History:    3.12.14.2027.01.01 - Before this release, runs starting in the
+History:    3.12.15.2027.01.02 - Before this release, a found-but-unprocessed
+                            run could finish with Status ERROR and return code
+                            2 while SQL Agent recorded its step as succeeded.
+                            Every end-of-run ERROR now raises once after the
+                            END row, summary, output assignment and cleanup.
+                            WARNING and SUCCESS remain non-raising outcomes.
+            3.12.14.2027.01.01 - Before this release, runs starting in the
                             same second shared a label, so START, END and
                             statistic rows could match the wrong run. That
                             could confuse orphan cleanup, mop-up's recent-
@@ -1207,8 +1213,8 @@ BEGIN
     SET CONCAT_NULL_YIELDS_NULL ON;
 
     DECLARE
-        @procedure_version varchar(20) = '3.12.14.2027.01.01',
-        @procedure_version_date datetime = '20270101',
+        @procedure_version varchar(20) = '3.12.15.2027.01.02',
+        @procedure_version_date datetime = '20270102',
         @procedure_name sysname = OBJECT_NAME(@@PROCID),
         @procedure_schema sysname = OBJECT_SCHEMA_NAME(@@PROCID);
 
@@ -13147,6 +13153,20 @@ OPTION (RECOMPILE);';
     IF @warnings LIKE N'%DB_SKIPPED:%' AND @stop_reason = N'COMPLETED'
         SET @stop_reason = N'COMPLETED_WITH_SKIPPED_DBS';
 
+    DECLARE @summary_status nvarchar(10) =
+        CASE
+            WHEN @lazy_lookup_error_number IS NOT NULL THEN N'ERROR'
+            WHEN @mop_up_queue_error_number IS NOT NULL THEN N'ERROR'
+            WHEN @mop_up_discovery_error_count > 0 THEN N'ERROR'
+            WHEN @silent_noop = 1 THEN N'ERROR'
+            WHEN @stats_failed > 0 THEN N'ERROR'
+            WHEN @queue_claim_lost = 1 THEN N'WARNING'
+            WHEN @peer_unsuccessful_stats > 0 THEN N'WARNING'
+            WHEN @remaining_stats > 0 THEN N'WARNING'
+            WHEN @stats_skipped > 0 AND @Execute = N'Y' THEN N'WARNING'
+            ELSE N'SUCCESS'
+        END;
+
     /*
     ============================================================================
     LOG RUN_FOOTER TO COMMANDLOG
@@ -13291,19 +13311,7 @@ OPTION (RECOMPILE);';
           WARNING = Stats skipped or remaining (time/batch limit)
           SUCCESS = All discovered stats updated without issues
         */
-        Status = CASE
-            WHEN @lazy_lookup_error_number IS NOT NULL THEN N'ERROR'
-            WHEN @mop_up_queue_error_number IS NOT NULL THEN N'ERROR'
-            WHEN @mop_up_discovery_error_count > 0 THEN N'ERROR'
-            /* tracking issue: discovered work but processed none -- never a success */
-            WHEN @silent_noop = 1 THEN N'ERROR'
-            WHEN @stats_failed > 0 THEN N'ERROR'
-            WHEN @queue_claim_lost = 1 THEN N'WARNING'
-            WHEN @peer_unsuccessful_stats > 0 THEN N'WARNING'
-            WHEN @remaining_stats > 0 THEN N'WARNING'
-            WHEN @stats_skipped > 0 AND @Execute = N'Y' THEN N'WARNING'
-            ELSE N'SUCCESS'
-        END,
+        Status = @summary_status,
         StatusMessage = CASE
             WHEN @lazy_lookup_error_number IS NOT NULL
                 THEN N'Queue table lookup failed for ' + ISNULL(QUOTENAME(@claimed_table_database), N'<unknown>') + N'.' + ISNULL(QUOTENAME(@claimed_table_schema), N'<unknown>') + N'.' + ISNULL(QUOTENAME(@claimed_table_name), N'<unknown>')
@@ -13428,13 +13436,19 @@ OPTION (RECOMPILE);';
             SET CONTEXT_INFO @original_context_info;
     END;
 
-    IF @stats_failed > 0
+    IF @summary_status = N'ERROR'
     BEGIN
         DECLARE @final_failure_message nvarchar(2047) =
-            N'sp_StatUpdate completed with ' + CONVERT(nvarchar(10), @stats_failed)
-            + N' failed statistic(s). StopReason=' + ISNULL(@stop_reason, N'unknown')
-            + N'; first error ' + ISNULL(CONVERT(nvarchar(10), @first_failure_error_number), N'unknown')
-            + N': ' + LEFT(ISNULL(@first_failure_error_message, N'unknown'), 1800);
+            N'sp_StatUpdate completed with ERROR. StopReason=' + ISNULL(@stop_reason, N'unknown')
+            + N'; StatsFound=' + CONVERT(nvarchar(10), @total_stats)
+            + N'; StatsProcessed=' + CONVERT(nvarchar(10), @stats_processed)
+            + N'; StatsSucceeded=' + CONVERT(nvarchar(10), @stats_succeeded)
+            + N'; StatsFailed=' + CONVERT(nvarchar(10), @stats_failed)
+            + N'; StatsRemaining=' + CONVERT(nvarchar(10), @remaining_stats)
+            + CASE WHEN @stats_failed > 0 THEN
+                N'; first error ' + ISNULL(CONVERT(nvarchar(10), @first_failure_error_number), N'unknown')
+                + N': ' + LEFT(ISNULL(@first_failure_error_message, N'unknown'), 1500)
+              ELSE N'' END;
         RAISERROR(N'%s', 16, 1, @final_failure_message) WITH NOWAIT;
     END;
 

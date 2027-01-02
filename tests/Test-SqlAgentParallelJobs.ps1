@@ -777,11 +777,28 @@ ORDER BY qs.QueueID DESC;
     $noWorkRow = $noWorkEvidence.Outcomes | Select-Object -First 1
     $noWorkHistory = $noWorkEvidence.History | Select-Object -First 1
     $noWorkSummary = $noWorkEvidence.Summaries | Select-Object -First 1
+    $noWorkHistoryMessageMatches = [string]$noWorkHistory.Message -like '*sp_StatUpdate completed with ERROR*' -and
+        [string]$noWorkHistory.Message -like '*StopReason=*' -and [string]$noWorkHistory.Message -like '*StatsFound=*' -and
+        [string]$noWorkHistory.Message -like '*StatsProcessed=*'
     $noWorkRecorded = $noWorkRow -and [int]$noWorkRow.ReturnCode -eq 2 -and [int]$noWorkRow.StatsFound -gt 0 -and [int]$noWorkRow.StatsProcessed -eq 0 -and
         [string]$noWorkSummary.SummaryStatus -eq 'ERROR' -and [string]$noWorkSummary.WarningsCodes -match '(^|\|)SILENT_NOOP($|\|)'
-    $evidence.no_processing = [ordered]@{ job=$noWorkJobs[0].Name; history_status=$noWorkHistory.Status; history_message=$noWorkHistory.Message; return_code=$noWorkRow.ReturnCode; stats_found=$noWorkRow.StatsFound; stats_processed=$noWorkRow.StatsProcessed; stop_reason=$noWorkRow.StopReason; summary_status=$noWorkSummary.SummaryStatus; warning_codes=$noWorkSummary.WarningsCodes }
+    $evidence.no_processing = [ordered]@{ job=$noWorkJobs[0].Name; history_status=$noWorkHistory.Status; history_message=$noWorkHistory.Message; error_message_matches=$noWorkHistoryMessageMatches; return_code=$noWorkRow.ReturnCode; stats_found=$noWorkRow.StatsFound; stats_processed=$noWorkRow.StatsProcessed; stop_reason=$noWorkRow.StopReason; summary_status=$noWorkSummary.SummaryStatus; warning_codes=$noWorkSummary.WarningsCodes }
     # An end-of-run ERROR must fail the Agent step after preserving its END row and summary.
-    Add-Check 'Agent records the history and ERROR summary for a found-but-unprocessed run' ($noWorkRecorded -and $noWorkHistory.Status -eq 0) "job=$($noWorkJobs[0].Name) return=$($noWorkRow.ReturnCode) found=$($noWorkRow.StatsFound) processed=$($noWorkRow.StatsProcessed) stop=$($noWorkRow.StopReason) summary=$($noWorkSummary.SummaryStatus) warnings=$($noWorkSummary.WarningsCodes) history=$($noWorkHistory.Status): $($noWorkHistory.Message)"
+    Add-Check 'Agent records the history and ERROR summary for a found-but-unprocessed run' ($noWorkRecorded -and $noWorkHistory.Status -eq 0 -and $noWorkHistoryMessageMatches) "job=$($noWorkJobs[0].Name) return=$($noWorkRow.ReturnCode) found=$($noWorkRow.StatsFound) processed=$($noWorkRow.StatsProcessed) stop=$($noWorkRow.StopReason) summary=$($noWorkSummary.SummaryStatus) warnings=$($noWorkSummary.WarningsCodes) history=$($noWorkHistory.Status): $($noWorkHistory.Message)"
+
+    Set-StatsStale
+    $warningJobs = @(New-RunJobs -Round 'WarningTimeLimit' -Database $targetName -Tables ((1..4 | ForEach-Object { 'dbo.AgentTarget{0:D2}' -f $_ }) -join ', ') -Count 1 -TimeLimit 2)
+    $warningMark = Get-CommandLogMark
+    Start-AgentJobs -Jobs $warningJobs
+    [void](Wait-AgentJobs -Jobs $warningJobs)
+    $warningEvidence = Get-RunEvidence -Jobs $warningJobs -Mark $warningMark
+    $warningRow = $warningEvidence.Outcomes | Select-Object -First 1
+    $warningHistory = $warningEvidence.History | Select-Object -First 1
+    $warningSummary = $warningEvidence.Summaries | Select-Object -First 1
+    $warningRecorded = $warningRow -and [int]$warningRow.ReturnCode -eq 0 -and [int]$warningRow.StatsProcessed -gt 0 -and [int]$warningRow.StatsRemaining -gt 0 -and
+        [string]$warningSummary.SummaryStatus -eq 'WARNING' -and $warningHistory.Status -eq 1
+    $evidence.warning = [ordered]@{ job=$warningJobs[0].Name; history_status=$warningHistory.Status; history_message=$warningHistory.Message; return_code=$warningRow.ReturnCode; stats_processed=$warningRow.StatsProcessed; stats_remaining=$warningRow.StatsRemaining; stop_reason=$warningRow.StopReason; summary_status=$warningSummary.SummaryStatus }
+    Add-Check 'Agent records a WARNING run with remaining statistics as succeeded' $warningRecorded "job=$($warningJobs[0].Name) return=$($warningRow.ReturnCode) processed=$($warningRow.StatsProcessed) remaining=$($warningRow.StatsRemaining) stop=$($warningRow.StopReason) summary=$($warningSummary.SummaryStatus) history=$($warningHistory.Status): $($warningHistory.Message)"
 } catch {
     $fatal = [string]$_.Exception.Message
     if ($_.InvocationInfo.ScriptLineNumber) {
@@ -847,6 +864,7 @@ $requiredNames = @(
     'Staggered SQL Agent jobs each update every stale statistic once',
     'A failed statistic records Agent history, END, later work and queue state',
     'Agent records the history and ERROR summary for a found-but-unprocessed run',
+    'Agent records a WARNING run with remaining statistics as succeeded',
     'SQL Agent test objects are cleaned up'
 )
 foreach ($name in $requiredNames) {
@@ -866,6 +884,6 @@ if ($ResultsPath) {
     $evidencePath = Join-Path (Split-Path -Parent $ResultsPath) 'sql-agent-job-evidence.json'
     $evidence | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $evidencePath -Encoding utf8
     Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
-    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $alive -Suite 'SqlAgentParallelJobs' -ExpectedCount 11 -Checks $checks -StartedAt $startedAt -EndedAt (Get-Date) -DurationMs ([Math]::Max(1,[long]((Get-Date)-$startedAt).TotalMilliseconds)))
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $alive -Suite 'SqlAgentParallelJobs' -ExpectedCount 12 -Checks $checks -StartedAt $startedAt -EndedAt (Get-Date) -DurationMs ([Math]::Max(1,[long]((Get-Date)-$startedAt).TotalMilliseconds)))
 }
 if (@($results | Where-Object Result -ne 'PASS').Count -gt 0) { exit 1 }
