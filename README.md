@@ -334,6 +334,8 @@ EXEC dbo.sp_StatUpdate
     @LogToTable = N'Y';
 ```
 
+Workers held only by active peers are not errors: the step succeeds and reports `QUEUE_HELD_BY_PEERS`. A worker that processes nothing while unheld work remains reports `ERROR`; see [Job step outcome](#job-step-outcome) for how Agent records each status.
+
 ### OUTPUT Parameters
 
 | Parameter | Description |
@@ -347,11 +349,36 @@ EXEC dbo.sp_StatUpdate
 | `@StatsRemainingOut` | Parallel discoverer: its own unprocessed stats on unfinished tables not held by exact active peer requests. Parallel queue joiner: the `StatsCount` sum for unfinished tables not held by exact active peer requests. Unclaimed and abandoned work counts; peer-held work does not. In serial runs, undispatched qualifying statistics. |
 | `@DurationSecondsOut` | Total run duration in seconds |
 | `@WarningsOut` | Collected warnings (see below) |
+| `@WarningsCodesOut` | Pipe-delimited warning codes for automation; same codes are written in the END row's `Summary/WarningsCodes` |
 | `@StopReasonOut` | Why execution stopped (see below) |
 
 ### StopReason Values
 
-`COMPLETED`, `TIME_LIMIT`, `BATCH_LIMIT`, `FAIL_FAST`, `CONSECUTIVE_FAILURES`, `AG_REDO_QUEUE`, `TEMPDB_PRESSURE`, `NO_QUALIFYING_STATS`, `KILLED`, `QUEUE_LOOKUP_FAILED`, `MOPUP_DISCOVERY_FAILED`, `MOPUP_QUEUE_FAILED`
+| Code | When it appears |
+|------|-----------------|
+| `AG_REDO_QUEUE` | AG redo stayed above `@MaxAGRedoQueueMB` for `@MaxAGWaitMinutes`, so the run stopped to protect secondaries. |
+| `AG_SECONDARY` | Every local availability-group database is secondary, so this run has no local primary to update. |
+| `ALREADY_RUNNING` | Another serial execution already holds the procedure's re-entry lock. |
+| `BATCH_LIMIT` | The run reaches `@MaxStatisticsToUpdate`. |
+| `COMPLETED` | The selected work finished without a database skip changing the reason. |
+| `COMPLETED_WITH_SKIPPED_DBS` | Work finished after one or more selected databases were skipped. |
+| `CONSECUTIVE_FAILURES` | The run reaches `@MaxConsecutiveFailures`. |
+| `FAIL_FAST` | `@FailFast = 1` stops the run after a statistic update fails. |
+| `FINGERPRINT_CONFLICT` | A parallel worker finds that the existing queue belongs to a different discovery fingerprint. |
+| `IO_CORRUPTION` | An integrity error is found and `@AbortOnIntegrityError = 1` requests a stop. |
+| `KILLED` | Startup cleanup records a prior worker whose run has no matching live session. |
+| `LOG_SPACE_HIGH` | Log-space pressure reaches the configured stop condition. |
+| `MAX_WORKERS` | The parallel worker limit is already full, so this call exits without taking work. |
+| `MOPUP_DISCOVERY_FAILED` | The final mop-up scan cannot read one or more selected databases. |
+| `MOPUP_QUEUE_FAILED` | Parallel mop-up work cannot be published to the queue. |
+| `NATURAL_END` | The current processing pass ended normally and the procedure is checking whether mop-up is needed. |
+| `NO_QUALIFYING_STATS` | Discovery found no statistics that meet the run's selection rules. |
+| `PARALLEL_COMPLETE` | The parallel queue is complete and no work remains for this worker. |
+| `PARAMETER_ERROR` | Parameter validation rejects the call. |
+| `QUEUE_INIT_ERROR` | The parallel queue cannot be initialized. |
+| `QUEUE_LOOKUP_FAILED` | A worker cannot discover statistics for a table it claimed. |
+| `TEMPDB_PRESSURE` | Free tempdb space reaches the configured stop condition. |
+| `TIME_LIMIT` | The run reaches `@TimeLimit`. |
 
 `QUEUE_LOOKUP_FAILED` means a parallel worker could not discover statistics for a table it claimed. The worker reports `ERROR`, returns the claim to the queue only if it still owns that claim, and counts no statistics attempt for the failed lookup.
 
@@ -359,7 +386,53 @@ EXEC dbo.sp_StatUpdate
 
 ### Warning Values
 
-`LOW_UPTIME`, `BACKUP_RUNNING`, `AZURE_SQL`, `AZURE_MI`, `RESOURCE_GOVERNOR`, `AG_REDO_ELEVATED`, `TEMPDB_LOW`, `RLS_DETECTED`, `COLUMNSTORE_CONTEXT`, `QS_FORCED_PLANS`, `LOG_SPACE_HIGH`, `WIDE_STATS`, `FILTER_MISMATCH`, `QUEUE_LOOKUP_FAILED`, `QUEUE_CLAIM_LOST`, `QUEUE_COMPLETED_BY_PEER`, `MOPUP_DISCOVERY_FAILED`, `MOPUP_QUEUE_FAILED`
+| Code | When it appears |
+|------|-----------------|
+| `AG_SECONDARY_SERVER` | Every local availability-group database is secondary, so the procedure has no local primary to update. |
+| `AZURE_SQL_DB` | The server is Azure SQL Database; the message flags its DTU/vCore impact and feature limits. |
+| `AZURE_SQL_EDGE` | The server is Azure SQL Edge, whose available features are limited. |
+| `AZURE_SQL_MI` | The server is Azure SQL Managed Instance; the message flags vCore impact during maintenance. |
+| `BACKUP_RUNNING` | One or more backups are active when the run checks. |
+| `BACKUP_STARTED_MID_RUN` | A backup began during the run and is no longer active at the later check. |
+| `CASE_SENSITIVE_COLLATION` | The server collation is case-sensitive; database, table, and statistic filters must match object-name case. |
+| `CDC_TABLES` | Selected statistics include tables tracked by Change Data Capture; FULLSCAN work can delay capture. |
+| `COLUMNSTORE_CHECK_FAILED` | The per-database columnstore detection query failed, so that check was skipped. |
+| `COLUMNSTORE_TABLES` | Selected statistics include tables with columnstore indexes. |
+| `COMPRESSED_CHECK_FAILED` | With the minimum-page-count check enabled, the per-database compressed-table query failed, so that check was skipped. |
+| `COMPUTEDCOL_CHECK_FAILED` | With `@Debug = 1`, the per-database non-persisted computed-column detection query failed, so that check was skipped. |
+| `CONTAINER_MEMORY` | Detected container memory/CPU limits indicate an OOM-kill risk or a scheduler mismatch. |
+| `CONSECUTIVE_FAILURES_ELEVATED` | A run saw at least three consecutive statistic failures but did not stop on the consecutive-failure limit. |
+| `DB_SKIPPED` | A selected database was unavailable or could not be processed and was skipped. |
+| `DEAD_WORKER_TIMEOUT_NULL_COERCED` | Parallel mode received a NULL dead-worker timeout and replaced it with its default. |
+| `ELASTIC_POOL` | The Azure database belongs to an elastic pool, where maintenance competes for shared resources. |
+| `EMPTY_STRING_PARAM` | `@Statistics` was an empty string and was treated as NULL. |
+| `FILTER_CHECK_FAILED` | With `@Debug = 1`, the per-database filtered-index mismatch query failed, so that check was skipped. |
+| `FILTER_MISMATCH` | With `@Debug = 1`, a selected statistic's filter differs from its matching filtered index. |
+| `IO_CORRUPTION` | A statistic update hit a SQL Server integrity or I/O error; the message includes the error number. |
+| `LOG_SPACE_HIGH` | Transaction log use exceeded 90% during a FULLSCAN update. |
+| `LOW_UPTIME` | SQL Server restarted less than 24 hours ago. |
+| `MOPUP_DISCOVERY_FAILED` | A final mop-up discovery could not scan one or more selected databases. |
+| `MOPUP_QUEUE_FAILED` | Parallel mop-up rows could not be published to the queue. |
+| `PARALLEL_ORPHAN_BACKLOG` | Parallel startup found queue rows older than 24 hours with no matching live session. |
+| `PEAK_HOURS` | The run starts between 08:00 and 18:00, when plan-cache impact may matter. |
+| `PERSIST_SAMPLE_INADEQUATE` | A persisted sample percentage would produce fewer sampled rows than the procedure's minimum target. |
+| `PRIORITY_PASS_ZERO_MOPUP_FOUND` | Priority discovery found no candidates, but mop-up found statistics to update. |
+| `QS_FORCED_PLANS` | Query Store reports forced plans on tables whose statistics were updated. |
+| `QUEUE_ALREADY_SATISFIED` | A carried-over parallel queue was drained after CommandLog verified its statistics were already updated. |
+| `QUEUE_CLAIM_LOST` | A worker no longer owns a table claim and leaves the changed queue row untouched. |
+| `QUEUE_COMPLETED_BY_PEER` | Another worker completed the queue with failed or skipped statistics; the idle worker reports their count. |
+| `QUEUE_HELD_BY_PEERS` | One or more unfinished tables are held by another worker's active request. |
+| `QUEUE_LOOKUP_FAILED` | A worker cannot discover statistics for a table it claimed; it reports an error and returns only its still-owned claim. |
+| `RCSI_VERSION_STORE` | The row-version store already exceeds 500 MB when the procedure checks it. |
+| `REPLICATION_MAJORITY` | More than half of the selected statistics are on replicated tables, so updates can add replication log work. |
+| `RLS_CHECK_FAILED` | With `@Debug = 1`, the per-database Row-Level Security detection query failed, so that check was skipped. |
+| `RLS_DETECTED` | With `@Debug = 1`, selected tables use Row-Level Security, which can make histogram quality depend on execution context. |
+| `SILENT_NOOP` | The run found work, processed none, and unheld work remains; live-peer-only or completed-peer outcomes do not explain the zero. |
+| `STALE_QUEUE_SWEEP` | Startup removed stale parallel queue rows left by an old run. |
+| `STOPBYTIME_OVERSHOOT` | A statistic update finished after the requested `@StopByTime`. |
+| `TOCTOU_SKIPS` | An object disappeared between discovery and update and was skipped. |
+| `UNMATCHED_NAMES` | A requested database, table, or statistic name matched nothing. |
+| `WIDESTAT_CHECK_FAILED` | With `@Debug = 1`, the per-database wide-statistics detection query failed, so that check was skipped. |
 
 `QUEUE_CLAIM_LOST` means a worker no longer owns a table claim; it leaves the changed queue row untouched and continues with other work. If peer workers finish a queue with failed or skipped statistics, an idle worker reports `WARNING` with `QUEUE_COMPLETED_BY_PEER` and the affected count instead of clean success.
 
@@ -396,6 +469,14 @@ When `@Debug = 1`, after discovery the proc checks each database for:
 
 ### Summary Result Set
 
+| Status | What it means |
+|--------|---------------|
+| `SUCCESS` | Execution had no failed update, skipped statistic, unheld remaining work, or queue error. Clean completion by parallel peers also succeeds. |
+| `WARNING` | A statistic was skipped, work remains, a claim was lost, or peers completed with failed/skipped statistics. Environmental advisories alone do not change status. |
+| `ERROR` | An update failed, work was found but none was processed while unheld work remained, or queue/mop-up processing failed. |
+
+Preview-only skips do not make a run `WARNING`.
+
 Every run returns a summary row:
 
 ```text
@@ -407,6 +488,8 @@ ERROR          Failed: 3 stat(s), 47 remaining (FAIL_FAST)         150        ..
 ```
 
 ### Run History
+
+Run labels use `server_YYYYMMDD_HHMMSS_mmm_spid`: server name, start date and time, milliseconds, and the SQL session ID. The suffix distinguishes runs started in the same second.
 
 ```sql
 -- Recent runs: did they finish or get killed?
@@ -425,36 +508,111 @@ WHERE s.CommandType = 'SP_STATUPDATE_START'
 ORDER BY s.StartTime DESC;
 ```
 
+To get the final reason and counts for one run, query its END row by run label. The compact JSON status uses `OK` for a clean run; the summary result set calls that status `SUCCESS`. This is more reliable than the last line of a SQL Agent job's truncated history:
+
+```sql
+DECLARE @RunLabel nvarchar(100) = N'paste-the-run-label-here';
+
+SELECT
+    JSON_VALUE(e.ExtendedInfo.value('(/Summary/JsonSummary)[1]', 'nvarchar(500)'), '$.status') AS JsonStatus,
+    e.ExtendedInfo.value('(/Summary/StopReason)[1]', 'nvarchar(50)') AS StopReason,
+    e.ExtendedInfo.value('(/Summary/StatsFound)[1]', 'int') AS StatsFound,
+    e.ExtendedInfo.value('(/Summary/StatsProcessed)[1]', 'int') AS StatsProcessed,
+    e.ExtendedInfo.value('(/Summary/StatsRemaining)[1]', 'int') AS StatsRemaining
+FROM dbo.CommandLog AS e
+WHERE e.CommandType = 'SP_STATUPDATE_END'
+  AND e.ExtendedInfo.value('(/Summary/RunLabel)[1]', 'nvarchar(100)') = @RunLabel;
+```
+
 ### Programmatic Access
 
 ```sql
-DECLARE @Found int, @Processed int, @Failed int, @Remaining int,
-        @StopReason nvarchar(50), @Warnings nvarchar(max);
+DECLARE @Found int, @Processed int, @Succeeded int, @Failed int, @Remaining int,
+        @Duration int, @Version varchar(20), @VersionDate datetime,
+        @StopReason nvarchar(50), @Warnings nvarchar(max),
+        @WarningCodes nvarchar(max), @ReturnCode int;
 
-EXEC dbo.sp_StatUpdate
-    @Databases = N'Production',
-    @TimeLimit = 3600,
+EXEC @ReturnCode = dbo.sp_StatUpdate
+    @Databases = N'YourDatabase',
+    @Tables = N'dbo.YourTable',
+    @Execute = N'N', -- Preview only; does not update statistics or write CommandLog rows
+    @Version = @Version OUTPUT,
+    @VersionDate = @VersionDate OUTPUT,
     @StatsFoundOut = @Found OUTPUT,
     @StatsProcessedOut = @Processed OUTPUT,
+    @StatsSucceededOut = @Succeeded OUTPUT,
     @StatsFailedOut = @Failed OUTPUT,
     @StatsRemainingOut = @Remaining OUTPUT,
+    @DurationSecondsOut = @Duration OUTPUT,
     @StopReasonOut = @StopReason OUTPUT,
-    @WarningsOut = @Warnings OUTPUT;
+    @WarningsOut = @Warnings OUTPUT,
+    @WarningsCodesOut = @WarningCodes OUTPUT;
 
--- Use outputs for alerting, logging, or conditional logic
-IF @Failed > 0 OR @StopReason = 'CONSECUTIVE_FAILURES'
-    RAISERROR(N'Alert: Statistics maintenance had failures', 10, 1) WITH NOWAIT;
-
-IF @Warnings LIKE '%AG_REDO_ELEVATED%'
-    RAISERROR(N'Note: AG redo queue was elevated during maintenance', 10, 1) WITH NOWAIT;
+SELECT @ReturnCode AS ReturnCode, @Version AS Version, @VersionDate AS VersionDate,
+       @Found AS StatsFound, @Processed AS StatsProcessed,
+       @Succeeded AS StatsSucceeded, @Failed AS StatsFailed, @Remaining AS StatsRemaining,
+       @Duration AS DurationSeconds,
+       @StopReason AS StopReason, @Warnings AS Warnings, @WarningCodes AS WarningCodes;
 ```
+
+When an executing run finishes with `Status = ERROR`, the procedure raises an error after it writes the END row and summary. In a caller's `TRY/CATCH`, SQL Server does not copy OUTPUT parameters back on that error exit. The procedure generates a unique run label; recover it from the START row and read the END row instead:
+
+```sql
+DECLARE @CallStartedAt datetime2(7) = SYSDATETIME();
+DECLARE @RunLabel nvarchar(100);
+DECLARE @ReturnCode int;
+
+BEGIN TRY
+    EXEC @ReturnCode = dbo.sp_StatUpdate
+        @Databases = N'YourDatabase',
+        @Tables = N'dbo.YourTable',
+        @Preset = N'WEEKLY_FULL',
+        @Execute = N'Y',
+        @LogToTable = N'Y';
+END TRY
+BEGIN CATCH
+    SELECT ERROR_NUMBER() AS ErrorNumber, ERROR_MESSAGE() AS ErrorMessage;
+END CATCH;
+
+-- The procedure creates its own run label. Recover it from this session's START row.
+SELECT TOP (1)
+    @RunLabel = s.ExtendedInfo.value('(/Parameters/RunLabel)[1]', 'nvarchar(100)')
+FROM dbo.CommandLog AS s
+WHERE s.CommandType = 'SP_STATUPDATE_START'
+  AND s.StartTime >= @CallStartedAt
+  AND s.ExtendedInfo.value('(/Parameters/SessionID)[1]', 'int') = @@SPID
+ORDER BY s.StartTime DESC;
+
+SELECT
+    JSON_VALUE(e.ExtendedInfo.value('(/Summary/JsonSummary)[1]', 'nvarchar(500)'), '$.status') AS JsonStatus,
+    e.ExtendedInfo.value('(/Summary/StopReason)[1]', 'nvarchar(50)') AS StopReason,
+    e.ExtendedInfo.value('(/Summary/StatsProcessed)[1]', 'int') AS StatsProcessed,
+    e.ExtendedInfo.value('(/Summary/StatsRemaining)[1]', 'int') AS StatsRemaining
+FROM dbo.CommandLog AS e
+WHERE e.CommandType = 'SP_STATUPDATE_END'
+  AND e.ExtendedInfo.value('(/Summary/RunLabel)[1]', 'nvarchar(100)') = @RunLabel;
+```
+
+### Return codes
+
+| Return code | Meaning |
+|-------------|---------|
+| `0` | No failure return was set. This includes success, warning-only stops, no qualifying statistics, and the parallel worker-limit early exit. |
+| `1` | Generic failure, including failed statistic updates without an available SQL error number and rejected preconditions such as an open transaction or AG secondary. |
+| `2` | Work was discovered but none was processed while unheld work remained (`SILENT_NOOP`). |
+| `-1` | Parallel queue initialization failed. |
+| `50000` | A parameter-validation branch rejected the call. |
+| `50001` | A parallel worker refused to join a queue with a conflicting fingerprint. |
+| Positive SQL error number | A statistic update, lazy queue lookup, or mop-up SQL error number is returned when available; otherwise the procedure uses `1`. |
+
+Warnings and time/batch stops can return `0`; check the summary `Status` and `StopReason` as well as the return code.
 
 ### Real-Time Progress
 
 ```sql
--- Log progress to CommandLog every 50 stats (secure, access-controlled)
-EXEC sp_StatUpdate @Databases = 'USER_DATABASES', @TimeLimit = 3600;
--- Query in-progress stats:
+-- Run with normal progress messages and CommandLog logging.
+EXEC dbo.sp_StatUpdate @Databases = N'USER_DATABASES', @TimeLimit = 3600;
+-- Read currently open statistic rows (with appropriate CommandLog permissions):
 SELECT * FROM dbo.CommandLog WHERE EndTime IS NULL AND CommandType = 'UPDATE_STATISTICS';
 ```
 
