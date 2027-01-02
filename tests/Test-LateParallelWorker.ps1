@@ -1179,15 +1179,15 @@ UPDATE dbo.BatchWork SET $batchModifyDml WHERE id<=1000;
         if($queueState.ExitCode -or $queueState.DataSet.Tables[0].Rows.Count -ne 2){throw 'Could not read both batch-count queue rows.'}
         $queueRows=@($queueState.DataSet.Tables[0].Rows);$queueStatsTotal=[int](($queueRows|Measure-Object -Property StatsCount -Sum).Sum);$savedDone=0
         foreach($row in $queueRows){$savedDone += [int]$row['StatsUpdated']+[int]$row['StatsFailed']+[int]$row['StatsSkipped']}
-        $expectedRemaining=$queueStatsTotal-$savedDone-[int]$worker.Summary.StatsProcessed-[int]$worker.Summary.StatsFailed-[int]$worker.Summary.StatsSkipped
+        $expectedRemaining=$queueStatsTotal-$savedDone
         $outputRemaining=$worker.Output.StatsRemainingOut
         $endRemaining=if($end['EndRows'] -eq [DBNull]::Value){$null}else{[int]$end['StatsRemaining']}
         $priorRow=@($queueRows|Where-Object{[string]$_['ObjectName'] -eq 'BatchPrior'})[0];$workRow=@($queueRows|Where-Object{[string]$_['ObjectName'] -eq 'BatchWork'})[0]
         $queueEnded=$workRow['TableEndTime'] -ne [DBNull]::Value
         $actual=[ordered]@{status=$worker.Summary.Status;stop_reason=$worker.Summary.StopReason;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_failed=$worker.Summary.StatsFailed;stats_skipped=$worker.Summary.StatsSkipped;queue_stats_total=$queueStatsTotal;saved_done=$savedDone;prior_table_ended=$priorRow['TableEndTime'] -ne [DBNull]::Value;prior_table_updated=[int]$priorRow['StatsUpdated'];work_table_stats_count=[int]$workRow['StatsCount'];work_table_updated=[int]$workRow['StatsUpdated'];work_table_failed=[int]$workRow['StatsFailed'];work_table_skipped=[int]$workRow['StatsSkipped'];queue_ended=$queueEnded;expected_remaining=$expectedRemaining;summary_remaining=$worker.Summary.StatsRemaining;end_rows=[long]$end['EndRows'];end_remaining=$endRemaining;output_remaining=$outputRemaining}
         $ok=[string]$worker.Summary.StopReason -eq 'BATCH_LIMIT' -and [int]$worker.Summary.StatsProcessed -eq 2 -and
-            $queueStatsTotal -eq 13 -and $savedDone -eq 1 -and $priorRow['TableEndTime'] -ne [DBNull]::Value -and [int]$priorRow['StatsUpdated'] -eq 1 -and [int]$workRow['StatsCount'] -eq 12 -and $expectedRemaining -eq 10 -and -not $queueEnded -and [int]$worker.Summary.StatsRemaining -eq $expectedRemaining -and
-            [long]$end['EndRows'] -eq 1 -and $endRemaining -eq $expectedRemaining -and [int]$outputRemaining -eq $expectedRemaining
+            $queueStatsTotal -eq 13 -and $savedDone -eq 3 -and $priorRow['TableEndTime'] -ne [DBNull]::Value -and [int]$priorRow['StatsUpdated'] -eq 1 -and [int]$workRow['StatsCount'] -eq 12 -and $expectedRemaining -eq 10 -and -not $queueEnded -and [int]$worker.Summary.StatsRemaining -eq 10 -and
+            [long]$end['EndRows'] -eq 1 -and $endRemaining -eq 10 -and [int]$outputRemaining -eq 10
         Add-Result 'Batch-limited queue joiner reports only unfinished statistics' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
     } catch {
         Add-Result 'Batch-limited queue joiner reports only unfinished statistics' 'FAIL' $_.Exception.Message.Replace($Password,'***')

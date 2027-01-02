@@ -1099,11 +1099,12 @@ SQL Agent keeps about 4,000 characters of a step's output in job history, so the
 
 ## Version History 📜
 
-**Current version:** `3.12.16.2027.01.02` (proc) &nbsp;·&nbsp; `2027.01.01.1` (diag)
+**Current version:** `3.12.17.2027.01.02` (proc) &nbsp;·&nbsp; `2027.01.01.1` (diag)
 
 <details>
 <summary><strong>📜 Show full changelog (60+ releases)</strong></summary>
 
+- **3.12.17.2027.01.02** - When a parallel run stops with a partly processed table, it now saves that worker's completed counters and releases the claim at the end of the run so another worker can continue. It leaves the row unchanged if the claim no longer belongs to that worker.
 - **3.12.16.2027.01.02** - Before this release, a batch-limited queue joiner could report every queued statistic as remaining after it had already processed some. Queue joiners now subtract completed queue counts and their own in-progress table counts. A statistic that vanished during its update was also counted as processed in serial and parallel runs, with a separate vanished count; it is now counted as skipped, not processed, and can make the run WARNING. In parallel mode, when the last statistic of a claimed table vanished after discovery, its claim stayed open until timeout, blocking other workers and confusing mop-up. Skipped statistics now close their claim immediately. The 3.12.15 entry misdescribed a worker blocked only by active peers as an ERROR. Peer-held work alone is not an error; ERROR applies when no statistics were processed while unheld work remains.
 - **3.12.15.2027.01.02** - Before this release, a found-but-unprocessed run could report `Status = ERROR` and return code 2 while SQL Agent recorded its step as succeeded. Every end-of-run ERROR now raises one severity 16 error after the END row, summary and cleanup; WARNING and SUCCESS remain non-raising outcomes.
 - **3.12.14.2027.01.01** - Before this release, runs starting in the same second shared a label, so their START, END and per-statistic rows could match the wrong run. That could confuse orphan cleanup, mop-up's recent-update check, and Diag's killed-run and overlap findings. Labels now keep the server/date/time prefix and append milliseconds plus the SQL session ID. Example: `Server_20270101_190000` becomes `Server_20270101_190000_123_57`.

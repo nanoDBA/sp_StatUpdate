@@ -36,11 +36,16 @@ License:    MIT License
             OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
             SOFTWARE.
 
-Version:    3.12.16.2027.01.02 (Major.Minor.Patch.YYYY.MM.DD)
+Version:    3.12.17.2027.01.02 (Major.Minor.Patch.YYYY.MM.DD)
             - Version logged to CommandLog ExtendedInfo on each run
             - Query: ExtendedInfo.value('(/Parameters/Version)[1]', 'nvarchar(20)')
 
-History:    3.12.16.2027.01.02 - Before this release, a batch-limited queue
+History:    3.12.17.2027.01.02 - A parallel run that stopped with a partially
+                            processed table could leave its claim open until
+                            timeout. The worker now saves its completed
+                            counters and releases its claim at end of run,
+                            provided the claim still belongs to that worker.
+            3.12.16.2027.01.02 - Before this release, a batch-limited queue
                             joiner could report every queued statistic as
                             remaining after it had already processed some.
                             Queue joiners now subtract completed queue counts
@@ -1230,7 +1235,7 @@ BEGIN
     SET CONCAT_NULL_YIELDS_NULL ON;
 
     DECLARE
-        @procedure_version varchar(20) = '3.12.16.2027.01.02',
+        @procedure_version varchar(20) = '3.12.17.2027.01.02',
         @procedure_version_date datetime = '20270102',
         @procedure_name sysname = OBJECT_NAME(@@PROCID),
         @procedure_schema sysname = OBJECT_SCHEMA_NAME(@@PROCID);
@@ -8919,6 +8924,21 @@ OPTION (RECOMPILE);';
                         @claimed_table_stats_failed = 0,
                         @claimed_table_stats_skipped = 0;
 
+                    SELECT
+                        @claimed_table_stats_updated = ISNULL(qs.StatsUpdated, 0),
+                        @claimed_table_stats_failed = ISNULL(qs.StatsFailed, 0),
+                        @claimed_table_stats_skipped = ISNULL(qs.StatsSkipped, 0)
+                    FROM dbo.QueueStatistic AS qs
+                    WHERE qs.QueueID = @queue_id
+                    AND   qs.DatabaseName = @claimed_table_database
+                    AND   qs.SchemaName = @claimed_table_schema
+                    AND   qs.ObjectName = @claimed_table_name
+                    AND   qs.ObjectID = @claimed_table_object_id
+                    AND   qs.TableStartTime = @claimed_table_start_time
+                    AND   qs.SessionID = @claimed_table_session_id
+                    AND   ((qs.RequestID = @claimed_table_request_id) OR (qs.RequestID IS NULL AND @claimed_table_request_id IS NULL))
+                    AND   ((qs.RequestStartTime = @claimed_table_request_start_time) OR (qs.RequestStartTime IS NULL AND @claimed_table_request_start_time IS NULL));
+
                     IF @Debug = 1
                     BEGIN
                         RAISERROR(N'  Claimed table: %s.%s.%s', 10, 1,
@@ -12326,6 +12346,97 @@ OPTION (RECOMPILE);';
         @duration_ms_total bigint = DATEDIFF_BIG(MILLISECOND, @start_time, SYSDATETIME()), /* 0859.9: plain DATEDIFF overflows past ~24.8 days */
         @remaining_stats integer = 0,
         @end_time_display nvarchar(30) = CONVERT(nvarchar(30), SYSDATETIME(), 121);
+
+    /* A stop can leave the current parallel table only partly processed.
+       Persist this worker's counters and either finish the row or return it
+       unclaimed, guarded by the complete identity of the claim it acquired. */
+    IF @StatsInParallel = N'Y' AND @claimed_table_database IS NOT NULL AND @lazy_lookup_error_number IS NULL
+    BEGIN
+        DECLARE @end_claim_remaining_stats integer =
+        (
+            SELECT COUNT(*)
+            FROM #stats_to_process AS stp
+            WHERE stp.processed = 0
+            AND   stp.database_name = @claimed_table_database
+            AND   stp.schema_name = @claimed_table_schema
+            AND   stp.table_name = @claimed_table_name
+        );
+        DECLARE @end_claim_release_rows integer = 0;
+        DECLARE @end_claim_release_sql nvarchar(max) = N'
+            UPDATE qs
+            SET    qs.TableStartTime = CASE WHEN @remaining_stats > 0 THEN NULL ELSE qs.TableStartTime END,
+                   qs.TableEndTime = CASE WHEN @remaining_stats = 0 THEN SYSDATETIME() ELSE NULL END,
+                   qs.SessionID = CASE WHEN @remaining_stats > 0 THEN NULL ELSE qs.SessionID END,
+                   qs.RequestID = CASE WHEN @remaining_stats > 0 THEN NULL ELSE qs.RequestID END,
+                   qs.RequestStartTime = CASE WHEN @remaining_stats > 0 THEN NULL ELSE qs.RequestStartTime END,
+                   qs.StatsUpdated = @stats_updated,
+                   qs.StatsFailed = @stats_failed,
+                   qs.StatsSkipped = @stats_skipped'
+                   + CASE WHEN @has_login_time_col = 1
+                          THEN N', qs.ClaimLoginTime = CASE WHEN @remaining_stats > 0 THEN NULL ELSE qs.ClaimLoginTime END'
+                          ELSE N'' END + N'
+            FROM dbo.QueueStatistic AS qs
+            WHERE qs.QueueID = @qid
+            AND   qs.DatabaseName = @database_name
+            AND   qs.SchemaName = @schema_name
+            AND   qs.ObjectName = @object_name
+            AND   qs.ObjectID = @object_id
+            AND   qs.TableEndTime IS NULL
+            AND   qs.TableStartTime = @claim_start
+            AND   qs.SessionID = @session_id
+            AND   ((qs.RequestID = @request_id) OR (qs.RequestID IS NULL AND @request_id IS NULL))
+            AND   ((qs.RequestStartTime = @request_start_time) OR (qs.RequestStartTime IS NULL AND @request_start_time IS NULL));
+            SET @rows_out = @@ROWCOUNT;';
+
+        EXEC sys.sp_executesql
+            @end_claim_release_sql,
+            N'@qid int, @database_name sysname, @schema_name sysname, @object_name sysname, @object_id int,
+              @claim_start datetime2(7), @session_id smallint, @request_id int, @request_start_time datetime,
+              @remaining_stats int, @stats_updated int, @stats_failed int, @stats_skipped int, @rows_out int OUTPUT',
+            @qid = @queue_id,
+            @database_name = @claimed_table_database,
+            @schema_name = @claimed_table_schema,
+            @object_name = @claimed_table_name,
+            @object_id = @claimed_table_object_id,
+            @claim_start = @claimed_table_start_time,
+            @session_id = @claimed_table_session_id,
+            @request_id = @claimed_table_request_id,
+            @request_start_time = @claimed_table_request_start_time,
+            @remaining_stats = @end_claim_remaining_stats,
+            @stats_updated = @claimed_table_stats_updated,
+            @stats_failed = @claimed_table_stats_failed,
+            @stats_skipped = @claimed_table_stats_skipped,
+            @rows_out = @end_claim_release_rows OUTPUT;
+
+        IF @end_claim_release_rows = 0
+        BEGIN
+            SET @queue_claim_lost = 1;
+            SET @warnings = ISNULL(@warnings, N'') + N'QUEUE_CLAIM_LOST: final claim ownership changed for '
+                + QUOTENAME(@claimed_table_database) + N'.' + QUOTENAME(@claimed_table_schema) + N'.' + QUOTENAME(@claimed_table_name) + N'; ';
+            IF CHARINDEX(N'QUEUE_CLAIM_LOST', ISNULL(@WarningsCodesOut, N'')) = 0
+                SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'QUEUE_CLAIM_LOST';
+            RAISERROR(N'Queue claim ownership was lost before final cleanup for %s.%s.%s; queue row left unchanged.', 10, 1,
+                @claimed_table_database, @claimed_table_schema, @claimed_table_name) WITH NOWAIT;
+        END
+        ELSE IF @end_claim_remaining_stats > 0
+        BEGIN
+            RAISERROR(N'Returned incomplete table claim to the queue: %s.%s.%s (%d statistic(s) remain).', 10, 1,
+                @claimed_table_database, @claimed_table_schema, @claimed_table_name, @end_claim_remaining_stats) WITH NOWAIT;
+        END;
+
+        SELECT
+            @claimed_table_database = NULL,
+            @claimed_table_schema = NULL,
+            @claimed_table_name = NULL,
+            @claimed_table_object_id = NULL,
+            @claimed_table_start_time = NULL,
+            @claimed_table_session_id = NULL,
+            @claimed_table_request_id = NULL,
+            @claimed_table_request_start_time = NULL,
+            @claimed_table_stats_updated = 0,
+            @claimed_table_stats_failed = 0,
+            @claimed_table_stats_skipped = 0;
+    END;
 
     DECLARE @unfinished_queue TABLE
     (

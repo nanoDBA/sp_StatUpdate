@@ -420,10 +420,9 @@ BEGIN
     FROM dbo.QueueStatistic
     WHERE TableStartTime IS NOT NULL
     AND   TableEndTime   IS NULL
-    AND   NOT EXISTS (
-              SELECT 1 FROM sys.dm_exec_sessions s
-              WHERE s.session_id = QueueStatistic.SessionID
-          );
+    AND   DatabaseName = N'$db'
+    AND   SchemaName = N'dbo'
+    AND   ObjectName = N'AS3_TimeoutWork';
 END
 ELSE
     SELECT orphaned_rows = 0;
@@ -612,6 +611,164 @@ ELSE
         Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db "master" `
             -Query "DELETE FROM dbo.QueueStatistic WHERE QueueID = $queueId; DELETE FROM dbo.Queue WHERE QueueID = $queueId;" | Out-Null
     }
+
+    # A01d/A01e: stopping with a partially processed table must return its claim.
+    # The two-stat fixture makes @BatchLimit=1 leave exactly one statistic for a
+    # second worker. The time case injects a one-time pause after the first
+    # successful statistic, so the next loop iteration must hit @TimeLimit.
+    $stopFixtureSql = @"
+DROP TABLE IF EXISTS dbo.AS3_StopWork;
+CREATE TABLE dbo.AS3_StopWork (RowID int NOT NULL, C001 int NOT NULL, C002 int NOT NULL);
+;WITH n AS
+(
+    SELECT TOP (2000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS RowID
+    FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b
+)
+INSERT dbo.AS3_StopWork (RowID, C001, C002)
+SELECT CONVERT(int, RowID), CONVERT(int, RowID), CONVERT(int, RowID % 7)
+FROM n;
+CREATE STATISTICS AS3_StopWork_C001 ON dbo.AS3_StopWork (C001);
+CREATE STATISTICS AS3_StopWork_C002 ON dbo.AS3_StopWork (C002);
+UPDATE dbo.AS3_StopWork SET C001 = C001 + 1, C002 = C002 + 1;
+"@
+    $stopFixture = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db $db `
+        -Query $stopFixtureSql -Timeout 120
+    $stopFixtureReady = $stopFixture.ExitCode -eq 0
+
+    $batchStopSql = @"
+DECLARE @sro nvarchar(50), @sp int;
+EXEC dbo.sp_StatUpdate
+    @Databases=N'$db', @Tables=N'dbo.AS3_StopWork', @Execute=N'Y', @LogToTable=N'N',
+    @StatsInParallel=N'Y', @StatisticsSample=100, @ModificationThreshold=1,
+    @TimeLimit=60, @BatchLimit=1, @StopReasonOut=@sro OUTPUT, @StatsProcessedOut=@sp OUTPUT;
+SELECT StopReason=@sro, StatsProcessed=@sp;
+"@
+    $batchFirst = if ($stopFixtureReady) {
+        Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Query $batchStopSql -Timeout 120
+    } else { $stopFixture }
+    $batchReason = Get-LastTableScalar -DataSet $batchFirst.DataSet -Column 'StopReason'
+    $batchProcessed = [int](Get-LastTableScalar -DataSet $batchFirst.DataSet -Column 'StatsProcessed')
+    $batchState = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db 'master' -Query @"
+SELECT TOP (1) qs.QueueID, qs.TableStartTime, qs.TableEndTime, qs.SessionID,
+       qs.RequestID, qs.StatsCount, qs.StatsUpdated, qs.StatsFailed, qs.StatsSkipped
+FROM dbo.QueueStatistic AS qs
+WHERE qs.DatabaseName=N'$db' AND qs.SchemaName=N'dbo' AND qs.ObjectName=N'AS3_StopWork'
+ORDER BY qs.QueueID DESC;
+"@
+    $batchReleased = $false
+    $batchQueueId = $null
+    $batchCounters = $null
+    if ($batchState.DataSet.Tables.Count -gt 0 -and $batchState.DataSet.Tables[0].Rows.Count -gt 0) {
+        $row = $batchState.DataSet.Tables[0].Rows[0]
+        $batchQueueId = [int]$row['QueueID']
+        $batchReleased = $row['TableStartTime'] -is [DBNull] -and $row['SessionID'] -is [DBNull] -and $row['RequestID'] -is [DBNull]
+        $batchCounters = if ($row['StatsUpdated'] -is [DBNull]) { 0 } else { [int]$row['StatsUpdated'] }
+    }
+    $batchOk = $stopFixtureReady -and $batchFirst.ExitCode -eq 0 -and $batchReason -eq 'BATCH_LIMIT' -and
+        $batchProcessed -eq 1 -and $batchReleased -and $batchCounters -eq 1
+    Add-Result 'A01d: BATCH_LIMIT releases its partial table claim and preserves progress' `
+        $(if ($batchOk) { 'PASS' } else { 'FAIL' }) `
+        "fixture=$stopFixtureReady stop=$batchReason processed=$batchProcessed released=$batchReleased stats_updated=$batchCounters"
+
+    $batchSecond = if ($batchQueueId) {
+        Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Query $batchStopSql -Timeout 120
+    } else { $batchFirst }
+    $batchSecondReason = Get-LastTableScalar -DataSet $batchSecond.DataSet -Column 'StopReason'
+    $batchSecondProcessed = [int](Get-LastTableScalar -DataSet $batchSecond.DataSet -Column 'StatsProcessed')
+    $batchFinal = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db 'master' -Query @"
+SELECT TOP (1) qs.QueueID, qs.TableStartTime, qs.TableEndTime, qs.StatsCount, qs.StatsUpdated, qs.StatsFailed, qs.StatsSkipped
+FROM dbo.QueueStatistic AS qs
+WHERE qs.DatabaseName=N'$db' AND qs.SchemaName=N'dbo' AND qs.ObjectName=N'AS3_StopWork'
+ORDER BY qs.QueueID DESC;
+"@
+    $batchFinished = $false
+    if ($batchFinal.DataSet.Tables.Count -gt 0 -and $batchFinal.DataSet.Tables[0].Rows.Count -gt 0) {
+        $row = $batchFinal.DataSet.Tables[0].Rows[0]
+        $batchFinished = $row['TableEndTime'] -isnot [DBNull] -and [int]$row['StatsUpdated'] -eq 2 -and
+            [int]$row['StatsFailed'] -eq 0 -and [int]$row['StatsSkipped'] -eq 0
+    }
+    $batchTakeoverOk = $batchQueueId -and $batchSecond.ExitCode -eq 0 -and $batchSecondProcessed -eq 1 -and $batchFinished
+    Add-Result 'A01e: The next worker finishes the released table without repeating a statistic' `
+        $(if ($batchTakeoverOk) { 'PASS' } else { 'FAIL' }) `
+        "stop=$batchSecondReason processed=$batchSecondProcessed table_finished=$batchFinished"
+    if ($batchQueueId) {
+        Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db 'master' `
+            -Query "DELETE FROM dbo.QueueStatistic WHERE QueueID=$batchQueueId; DELETE FROM dbo.Queue WHERE QueueID=$batchQueueId;" | Out-Null
+    }
+    Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db $db `
+        -Query 'DROP TABLE IF EXISTS dbo.AS3_StopWork;' | Out-Null
+
+    $timeFixture = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db $db `
+        -Query $stopFixtureSql -Timeout 120
+    $timeStopSql = @"
+DECLARE @sro nvarchar(50), @sp int;
+EXEC dbo.sp_StatUpdate
+    @Databases=N'$db', @Tables=N'dbo.AS3_StopWork', @Execute=N'Y', @LogToTable=N'N',
+    @Preset=N'OLTP_LIGHT',
+    @StatsInParallel=N'Y', @StatisticsSample=100, @ModificationThreshold=1,
+    @TimeLimit=2, @StopReasonOut=@sro OUTPUT, @StatsProcessedOut=@sp OUTPUT;
+SELECT StopReason=@sro, StatsProcessed=@sp;
+"@
+    $timeRun = @{ Output = @(); DataSet = [System.Data.DataSet]::new(); ExitCode = 1 }
+    $timeInstrumentError = ''
+    try {
+        $procedureSource = [IO.File]::ReadAllText($ProcFile)
+        $delayAnchor = '@duration_ms = DATEDIFF(MILLISECOND, @current_start_time, @current_end_time);'
+        if ([regex]::Matches($procedureSource, [regex]::Escape($delayAnchor)).Count -ne 1) {
+            throw 'Could not locate the unique post-statistics success anchor for the time-limit fixture.'
+        }
+        $delayCode = $delayAnchor + "`r`n`r`n                IF @StatsInParallel = N'Y' AND @stats_processed = 1`r`n                    WAITFOR DELAY '00:00:03';"
+        $instrumentedProcedureSource = $procedureSource.Replace($delayAnchor, $delayCode)
+        foreach ($batch in [regex]::Split($instrumentedProcedureSource, '(?m)^\s*GO\s*$')) {
+            if (-not $batch.Trim()) { continue }
+            $install = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Query $batch -Timeout 180
+            if ($install.ExitCode -ne 0) { throw 'Could not install the time-limit test procedure.' }
+        }
+        if ($timeFixture.ExitCode -eq 0) {
+            $timeRun = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Query $timeStopSql -Timeout 120
+        } else {
+            $timeRun = $timeFixture
+        }
+    } catch {
+        $timeInstrumentError = ([string]$_.Exception.Message).Replace($Password, '***')
+        $timeRun = @{ Output = @($timeInstrumentError); DataSet = [System.Data.DataSet]::new(); ExitCode = 1 }
+    } finally {
+        foreach ($batch in [regex]::Split([IO.File]::ReadAllText($ProcFile), '(?m)^\s*GO\s*$')) {
+            if (-not $batch.Trim()) { continue }
+            $restore = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Query $batch -Timeout 180
+            if ($restore.ExitCode -ne 0) { throw 'Could not restore the release-gate procedure after the time-limit fixture.' }
+        }
+    }
+    $timeReason = Get-LastTableScalar -DataSet $timeRun.DataSet -Column 'StopReason'
+    $timeProcessed = [int](Get-LastTableScalar -DataSet $timeRun.DataSet -Column 'StatsProcessed')
+    $timeState = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db 'master' -Query @"
+SELECT TOP (1) qs.QueueID, qs.TableStartTime, qs.TableEndTime, qs.SessionID,
+       qs.RequestID, qs.StatsCount, qs.StatsUpdated, qs.StatsFailed, qs.StatsSkipped
+FROM dbo.QueueStatistic AS qs
+WHERE qs.DatabaseName=N'$db' AND qs.SchemaName=N'dbo' AND qs.ObjectName=N'AS3_StopWork'
+ORDER BY qs.QueueID DESC;
+"@
+    $timeReleased = $false
+    $timeQueueId = $null
+    $timeCounters = $null
+    $timeSqlMessages = @($timeRun.Output | Select-Object -Last 3) -join ' | '
+    if ($timeState.DataSet.Tables.Count -gt 0 -and $timeState.DataSet.Tables[0].Rows.Count -gt 0) {
+        $row = $timeState.DataSet.Tables[0].Rows[0]
+        $timeQueueId = [int]$row['QueueID']
+        $timeReleased = $row['TableStartTime'] -is [DBNull] -and $row['SessionID'] -is [DBNull] -and $row['RequestID'] -is [DBNull]
+        $timeCounters = if ($row['StatsUpdated'] -is [DBNull]) { 0 } else { [int]$row['StatsUpdated'] }
+    }
+    $timeOk = $timeFixture.ExitCode -eq 0 -and $timeRun.ExitCode -eq 0 -and $timeReason -eq 'TIME_LIMIT' -and
+        $timeProcessed -eq 1 -and $timeReleased -and $timeCounters -eq 1
+    Add-Result 'A01f: TIME_LIMIT releases its partial table claim and preserves progress' `
+        $(if ($timeOk) { 'PASS' } else { 'FAIL' }) `
+        "fixture=$($timeFixture.ExitCode -eq 0) instrument_error=$timeInstrumentError stop=$timeReason processed=$timeProcessed released=$timeReleased stats_updated=$timeCounters sql_messages=$timeSqlMessages"
+    if ($timeQueueId) {
+        Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db 'master' `
+            -Query "DELETE FROM dbo.QueueStatistic WHERE QueueID=$timeQueueId; DELETE FROM dbo.Queue WHERE QueueID=$timeQueueId;" | Out-Null
+    }
+    Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db $db `
+        -Query 'DROP TABLE IF EXISTS dbo.AS3_StopWork;' | Out-Null
 
     # ==================================================================
     # ISSUE sp_StatUpdate-tod
@@ -1215,7 +1372,7 @@ if ($ResultsPath) {
     $commit = (& git -C $RepoRoot rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-fA-F]{40}$') { throw 'Could not resolve the tested source commit.' }
     Write-StructuredLegacyResults -Path $ResultsPath -Commit $commit -SqlVersion $ver -SqlBuild $sqlStatus.Build `
-        -ServerAliveAtEnd $sqlStatus.Alive -Suite 'V3QAGaps2' -ExpectedCount 13 `
+        -ServerAliveAtEnd $sqlStatus.Alive -Suite 'V3QAGaps2' -ExpectedCount 16 `
         -Results $gateResults -StartedAt $startedAt -EndedAt (Get-Date)
 }
 
