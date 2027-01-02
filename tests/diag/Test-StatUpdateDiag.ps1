@@ -2109,11 +2109,21 @@ DECLARE @start datetime2(3) = SYSDATETIME();
 DECLARE @old_label nvarchar(100) = CONVERT(nvarchar(128), SERVERPROPERTY(N'ServerName'))
     + N'_' + CONVERT(nvarchar(8), @start, 112)
     + N'_' + REPLACE(CONVERT(nvarchar(8), @start, 108), N':', N'');
-DECLARE @new_label nvarchar(100) = @old_label
-    + N'_' + RIGHT(N'000' + CONVERT(nvarchar(3), DATEPART(MILLISECOND, @start)), 3)
-    + N'_' + CONVERT(nvarchar(10), @@SPID);
+SELECT OldLabel=@old_label,
+       NewLabel=@old_label + N'_' + RIGHT(N'000' + CONVERT(nvarchar(3), DATEPART(MILLISECOND, @start)), 3)
+           + N'_' + CONVERT(nvarchar(10), @@SPID);
+'@
+    if ($null -eq $mixedLabels -or $mixedLabels.Rows.Count -ne 1) {
+        throw "Expected one generated old/new RunLabel pair; got $(if ($mixedLabels) { $mixedLabels.Rows.Count } else { 'no result table' })."
+    }
+    $oldRunLabel = [string]$mixedLabels.Rows[0]['OldLabel']
+    $newRunLabel = [string]$mixedLabels.Rows[0]['NewLabel']
+    $safeOldLabel = $oldRunLabel.Replace("'", "''")
+    $safeNewLabel = $newRunLabel.Replace("'", "''")
+    Invoke-SqlQuery -Query @"
+DECLARE @start datetime2(3) = SYSDATETIME();
 DECLARE @runs table (RunLabel nvarchar(100) NOT NULL, ObjectName sysname NOT NULL);
-INSERT @runs VALUES (@old_label, N'RunLabelOldForm'), (@new_label, N'RunLabelSuffixedForm');
+INSERT @runs VALUES (N'$safeOldLabel', N'RunLabelOldForm'), (N'$safeNewLabel', N'RunLabelSuffixedForm');
 INSERT INTO dbo.CommandLog (DatabaseName, SchemaName, ObjectName, ObjectType, Command, CommandType, StartTime, EndTime, ExtendedInfo)
 SELECT N'TestDB', N'dbo', r.ObjectName, N'P', N'EXECUTE dbo.sp_StatUpdate', N'SP_STATUPDATE_START', @start, @start,
        CONVERT(xml, N'<Parameters><Version>3.12.13</Version><RunLabel>' + r.RunLabel + N'</RunLabel><Databases>TestDB</Databases></Parameters>')
@@ -2127,10 +2137,7 @@ SELECT N'TestDB', N'dbo', r.ObjectName, N'ST_RunLabelCompatibility', N'S', N'UPD
        DATEADD(SECOND, 1, @start), DATEADD(SECOND, 2, @start),
        CONVERT(xml, N'<ExtendedInfo><RunLabel>' + r.RunLabel + N'</RunLabel><Version>3.12.13</Version></ExtendedInfo>')
 FROM @runs AS r;
-SELECT OldLabel=@old_label, NewLabel=@new_label;
-'@
-    $oldRunLabel = [string]$mixedLabels.Rows[0]['OldLabel']
-    $newRunLabel = [string]$mixedLabels.Rows[0]['NewLabel']
+"@ | Out-Null
     $mixedData = Invoke-SqlQuery -Query 'EXECUTE dbo.sp_StatUpdate_Diag @DaysBack=1, @SkipHistory=0, @ObfuscateNames=0;' -MultiResultSet
     $mixedMap = Get-RSBySignature $mixedData
     $runDetail = $mixedMap['RunDetail']
@@ -2146,7 +2153,7 @@ SELECT OldLabel=@old_label, NewLabel=@new_label;
     Invoke-SqlQuery -Query "DELETE FROM dbo.StatUpdateDiagHistory WHERE RunLabel IN (N'$($oldRunLabel.Replace("'","''"))',N'$($newRunLabel.Replace("'","''"))'); DELETE FROM dbo.CommandLog WHERE ObjectName IN (N'RunLabelOldForm',N'RunLabelSuffixedForm') AND DatabaseName=N'TestDB';" | Out-Null
 }
 catch {
-    Write-TestResult -Name 'Diagnostic history keeps old and suffixed run labels distinct' -Passed $false -Detail $_.Exception.Message
+    Write-TestResult -Name 'Diagnostic history keeps old and suffixed run labels distinct' -Passed $false -Detail "line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)"
     try {
         Invoke-SqlQuery -Query "DELETE FROM dbo.CommandLog WHERE ObjectName IN (N'RunLabelOldForm',N'RunLabelSuffixedForm') AND DatabaseName=N'TestDB';" | Out-Null
         if ($oldRunLabel -and $newRunLabel) {
