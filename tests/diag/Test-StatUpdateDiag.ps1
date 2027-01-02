@@ -2140,7 +2140,7 @@ SELECT N'TestDB', N'dbo', r.ObjectName, N'ST_RunLabelCompatibility', N'S', N'UPD
        CONVERT(xml, N'<ExtendedInfo><RunLabel>' + r.RunLabel + N'</RunLabel><Version>3.12.13</Version></ExtendedInfo>')
 FROM @runs AS r;
 "@ | Out-Null
-    $mixedData = Invoke-SqlQuery -Query 'EXECUTE dbo.sp_StatUpdate_Diag @DaysBack=1, @SkipHistory=0, @Obfuscate=0;' -MultiResultSet
+    $mixedData = Invoke-SqlQuery -Query 'EXECUTE dbo.sp_StatUpdate_Diag @DaysBack=30, @SkipHistory=0, @Obfuscate=0;' -MultiResultSet
     $mixedMap = Get-RSBySignature $mixedData
     $runDetail = $mixedMap['RunDetail']
     $mixedRunRows = if ($runDetail) { @($runDetail.Rows | Where-Object { [string]$_.RunLabel -ceq $oldRunLabel -or [string]$_.RunLabel -ceq $newRunLabel }) } else { @() }
