@@ -790,7 +790,7 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
     $controlOk=$controlUpdates -eq 12 -and @($counts|Where-Object{[int]$_.update_count -ne 1}).Count -eq 0 -and [string]$control.Summary.Status -eq 'SUCCESS' -and $control.ReturnCode -eq 0
     $evidence.control=Get-WorkerEvidence $control $controlUpdates
 
-    Set-StatsStale $databaseName; $unfinished=Invoke-Worker $databaseName 0
+    Set-StatsStale $databaseName; $unfinished=Invoke-Worker $databaseName 0 -FireInfoMessageOnUserErrors
     $remaining=[int]$unfinished.Summary.StatsRemaining
     $unfinishedOk=[string]$unfinished.Summary.Status -eq 'ERROR' -and $unfinished.ReturnCode -eq 2 -and [string]$unfinished.Summary.WarningsCodes -match '(^|\|)SILENT_NOOP($|\|)' -and $remaining -gt 0
     $evidence.unfinished=Get-WorkerEvidence $unfinished 0
