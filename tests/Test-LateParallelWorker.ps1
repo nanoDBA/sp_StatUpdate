@@ -302,7 +302,10 @@ SELECT
     EndRows=COUNT_BIG(*),
     StatsFound=MAX(ExtendedInfo.value('(/Summary/StatsFound/text())[1]','int')),
     StatsProcessed=MAX(ExtendedInfo.value('(/Summary/StatsProcessed/text())[1]','int')),
+    StatsSucceeded=MAX(ExtendedInfo.value('(/Summary/StatsSucceeded/text())[1]','int')),
     StatsFailed=MAX(ExtendedInfo.value('(/Summary/StatsFailed/text())[1]','int')),
+    StatsToctou=MAX(ExtendedInfo.value('(/Summary/StatsToctou/text())[1]','int')),
+    StatsSkipped=MAX(ExtendedInfo.value('(/Summary/StatsSkipped/text())[1]','int')),
     StatsRemaining=MAX(ExtendedInfo.value('(/Summary/StatsRemaining/text())[1]','int'))
 FROM dbo.CommandLog
 WHERE ID>$AfterId AND CommandType=N'SP_STATUPDATE_END';
@@ -1294,6 +1297,65 @@ END;
         if($catchMaintenanceCreated){Remove-MaintenanceDatabase $catchMaintenanceName}
         if($skipMaintenanceCreated){Remove-MaintenanceDatabase $skipMaintenanceName}
     }
+
+    $serialDatabaseName='SerialToctouSkip_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+    $serialTriggerName='trg_SerialToctouSkip_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+    $serialMaintenanceName='SerialToctouSkipHarness_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+    $serialDatabaseCreated=$false;$serialMaintenanceCreated=$false;$serialTriggerCreated=$false
+    try {
+        $createSerialDb=Invoke-Sql -Query "CREATE DATABASE [$serialDatabaseName]; ALTER DATABASE [$serialDatabaseName] SET AUTO_UPDATE_STATISTICS OFF; ALTER DATABASE [$serialDatabaseName] SET AUTO_CREATE_STATISTICS OFF;"
+        if($createSerialDb.ExitCode){throw "Could not create isolated serial TOCTOU database: $($createSerialDb.Error)"}
+        $serialDatabaseCreated=$true
+        New-MaintenanceDatabase $serialMaintenanceName;$serialMaintenanceCreated=$true
+        $serialStage=Invoke-Sql -Db $serialDatabaseName -Query @"
+CREATE TABLE dbo.SerialToctouWork(id int NOT NULL,a int NOT NULL,b int NOT NULL,c int NOT NULL);
+INSERT dbo.SerialToctouWork(id,a,b,c) SELECT TOP(2000) CONVERT(int,ROW_NUMBER() OVER(ORDER BY (SELECT NULL))),1,1,1 FROM sys.all_objects AS x CROSS JOIN sys.all_objects AS y;
+CREATE STATISTICS st_SerialToctou_a ON dbo.SerialToctouWork(a);
+CREATE STATISTICS st_SerialToctou_b ON dbo.SerialToctouWork(b);
+CREATE STATISTICS st_SerialToctou_c ON dbo.SerialToctouWork(c);
+UPDATE STATISTICS dbo.SerialToctouWork WITH FULLSCAN;
+UPDATE dbo.SerialToctouWork SET a=a+1,b=b+1,c=c+1 WHERE id<=1000;
+"@
+        if($serialStage.ExitCode){throw "Could not stage serial TOCTOU fixture: $($serialStage.Error)"}
+        $serialTrigger=Invoke-Sql -Db $serialDatabaseName -Query @"
+CREATE TRIGGER [$serialTriggerName] ON DATABASE FOR UPDATE_STATISTICS
+AS
+BEGIN
+    DECLARE @command nvarchar(max)=EVENTDATA().value('(/EVENT_INSTANCE/TSQLCommand/CommandText)[1]','nvarchar(max)');
+    IF CHARINDEX(N'st_SerialToctou_b',@command)>0
+        EXEC(N'SELECT * FROM dbo.A1o7MissingObject;');
+END;
+"@
+        if($serialTrigger.ExitCode){throw "Could not create serial missing-object trigger: $($serialTrigger.Error)"}
+        $serialTriggerCreated=$true
+        $serialMark=Get-Mark -MaintenanceDatabase $serialMaintenanceName
+        $serialWorker=Invoke-Worker -Database $serialDatabaseName -TimeLimit 300 -Preset 'OLTP_LIGHT' -Tables 'dbo.SerialToctouWork' -Parallel 'N' -MaintenanceDatabase $serialMaintenanceName
+        $serialEnd=Get-EndSummary -AfterId $serialMark -MaintenanceDatabase $serialMaintenanceName
+        $serialLog=Invoke-Sql -Db $serialMaintenanceName -Query "SELECT toctou_rows=COUNT_BIG(*) FROM dbo.CommandLog WHERE ID>$serialMark AND CommandType=N'UPDATE_STATISTICS' AND DatabaseName=N'$serialDatabaseName' AND ErrorMessage LIKE N'TOCTOU_SKIP (error 208)%';"
+        if($serialLog.ExitCode){throw 'Could not read serial TOCTOU log evidence.'}
+        $serialActual=[ordered]@{
+            status=[string]$serialWorker.Summary.Status
+            processed=[int]$serialWorker.Summary.StatsProcessed
+            succeeded=[int]$serialWorker.Summary.StatsSucceeded
+            skipped=[int]$serialWorker.Summary.StatsSkipped
+            vanished=[int]$serialEnd['StatsToctou']
+            end_rows=[int]$serialEnd['EndRows']
+            end_processed=[int]$serialEnd['StatsProcessed']
+            end_succeeded=[int]$serialEnd['StatsSucceeded']
+            end_skipped=[int]$serialEnd['StatsSkipped']
+            end_vanished=[int]$serialEnd['StatsToctou']
+            toctou_log_rows=[int]$serialLog.DataSet.Tables[0].Rows[0]['toctou_rows']
+        }
+        $serialOk=$serialActual.status -eq 'WARNING' -and $serialActual.processed -eq 2 -and $serialActual.succeeded -eq 2 -and $serialActual.skipped -eq 1 -and $serialActual.vanished -eq 1 -and $serialActual.end_rows -eq 1 -and $serialActual.end_processed -eq 2 -and $serialActual.end_succeeded -eq 2 -and $serialActual.end_skipped -eq 1 -and $serialActual.end_vanished -eq 1 -and $serialActual.toctou_log_rows -eq 1
+        Add-Result 'Serial vanished update is counted as skipped, not processed' $(if($serialOk){'PASS'}else{'FAIL'}) ($serialActual|ConvertTo-Json -Compress)
+    } catch {
+        Add-Result 'Serial vanished update is counted as skipped, not processed' 'FAIL' $_.Exception.Message.Replace($Password,'***')
+    } finally {
+        if($serialTriggerCreated){$null=Invoke-Sql -Db $serialDatabaseName -Query "DROP TRIGGER [$serialTriggerName] ON DATABASE;"}
+        if($serialDatabaseCreated){$null=Invoke-Sql -Query "IF DB_ID(N'$serialDatabaseName') IS NOT NULL BEGIN ALTER DATABASE [$serialDatabaseName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$serialDatabaseName]; END;"}
+        if($serialMaintenanceCreated){Remove-MaintenanceDatabase $serialMaintenanceName}
+    }
+
     Set-StatsStale $databaseName
     $null=Set-DeadQueueOwner $queueId
     $r=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET TablePriority=CASE ObjectName WHEN N'Orders' THEN 1 WHEN N'Customers' THEN 2 ELSE 3 END,DatabaseName=N'$databaseName' WHERE QueueID=$queueId;"
@@ -1998,6 +2060,6 @@ if($ResultsPath){
     $isAlive=$alive.ExitCode -eq 0;$build=if($isAlive){[string]$alive.DataSet.Tables[0].Rows[0]['ProductVersion']}else{'unavailable'}
     $checks=@($results|ForEach-Object{$c=[ordered]@{check=$_.Test;result=$_.Result;duration_ms=[long]$_.DurationMs};if($_.Result -ne 'PASS'){$c.reason=[string]$_.Detail};$c})
     Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
-    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 33 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 34 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
 }
 if(@($results|Where-Object Result -ne 'PASS').Count -gt 0){exit 1}

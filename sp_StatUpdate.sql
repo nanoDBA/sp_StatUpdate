@@ -44,12 +44,15 @@ History:    3.12.16.2027.01.02 - Before this release, a batch-limited queue
                             joiner could report every queued statistic as
                             remaining after it had already processed some.
                             Queue joiners now subtract completed queue counts
-                            and their own in-progress table counts. When the
-                            last statistic of a claimed table was dropped after
-                            discovery, its claim stayed open until timeout, so
-                            another worker could not take it and mop-up lost
-                            track of it. A skipped statistic now reaches shared
-                            table completion and closes the claim before mop-up.
+                            and their own in-progress table counts. Before,
+                            a statistic that vanished during an update was
+                            counted as processed in serial and parallel runs,
+                            with a separate vanished count; it is now counted
+                            as skipped, not processed, and can make the run
+                            WARNING. In parallel mode a last statistic dropped
+                            after discovery also left its claim open until
+                            timeout, blocking other workers and confusing
+                            mop-up; the skip now closes the claim immediately.
             3.12.15.2027.01.02 - Before this release, a found-but-unprocessed
                             run could finish with Status ERROR and return code
                             2 while SQL Agent recorded its step as succeeded.
