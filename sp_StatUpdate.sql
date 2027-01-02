@@ -13300,9 +13300,9 @@ OPTION (RECOMPILE);';
     SELECT
         /*
         Status: Enables easy Agent job alerting
-          ERROR   = At least one statistic failed to update
-          WARNING = Stats skipped or remaining (time/batch limit)
-          SUCCESS = All discovered stats updated without issues
+          ERROR   = A run-level error occurred; see StatusMessage
+          WARNING = Statistics remain, were skipped, or a peer claim was lost
+          SUCCESS = No error or warning was reported
         */
         Status = @summary_status,
         StatusMessage = CASE
