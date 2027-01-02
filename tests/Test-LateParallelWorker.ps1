@@ -1165,7 +1165,7 @@ UPDATE dbo.BatchWork SET $batchModifyDml WHERE id<=1000;
         $queueState=Invoke-Sql -Db $batchMaintenanceName -Query "SELECT StatsCount,StatsUpdated,StatsFailed,StatsSkipped,TableEndTime FROM dbo.QueueStatistic WHERE QueueID=$batchQueueId;"
         if($queueState.ExitCode -or $queueState.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not read the batch-count queue counters.'}
         $queueRow=$queueState.DataSet.Tables[0].Rows[0]
-        $expectedRemaining=[int]$queueRow['StatsCount']-[int]$queueRow['StatsUpdated']-[int]$queueRow['StatsFailed']-[int]$queueRow['StatsSkipped']
+        $expectedRemaining=[int]$queueRow['StatsCount']-[int]$worker.Summary.StatsProcessed-[int]$worker.Summary.StatsFailed-[int]$worker.Summary.StatsSkipped
         $outputRemaining=$worker.Output.StatsRemainingOut
         $endRemaining=if($end['EndRows'] -eq [DBNull]::Value){$null}else{[int]$end['StatsRemaining']}
         $queueEnded=$queueRow['TableEndTime'] -ne [DBNull]::Value
