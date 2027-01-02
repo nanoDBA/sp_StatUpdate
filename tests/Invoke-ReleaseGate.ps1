@@ -111,6 +111,15 @@ $requiredCounts = @{
     ConcurrentParallel = 5
 }
 
+$Suites = @(
+    foreach ($suite in $Suites) {
+        foreach ($name in ([string]$suite).Split(',')) {
+            $name = $name.Trim()
+            if ($name) { $name }
+        }
+    }
+)
+
 $declaredSuiteNames = @($suiteScripts.Keys)
 if ($Suites.Count) {
     $unknownSuites = @($Suites | Where-Object { $_ -notin $declaredSuiteNames })
