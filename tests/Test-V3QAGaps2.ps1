@@ -851,7 +851,7 @@ SELECT LockTestStopReason=@sro, LockTestStatsProcessed=@sp,
         $claimDeadline = (Get-Date).AddSeconds(30)
         do {
             $claimState = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db 'master' -Query @"
-SELECT TOP (1) QueueID, SessionID
+SELECT TOP (1) QueueID
 FROM dbo.QueueStatistic
 WHERE DatabaseName=N'$db' AND SchemaName=N'dbo' AND ObjectName=N'AS3_StopWork'
   AND TableStartTime IS NOT NULL AND TableEndTime IS NULL
@@ -864,29 +864,33 @@ ORDER BY QueueID DESC;
             throw 'The worker did not publish its table claim before the instrumentation pause.'
         }
         $catchQueueId = [int]$claimState.DataSet.Tables[0].Rows[0]['QueueID']
-        $claimSessionId = [int]$claimState.DataSet.Tables[0].Rows[0]['SessionID']
-        $waitDeadline = (Get-Date).AddSeconds(30)
-        $workerPaused = $false
-        do {
-            $waitState = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db 'master' `
-                -Query "SELECT wait_type FROM sys.dm_exec_requests WHERE session_id=$claimSessionId;"
-            if ($waitState.ExitCode -eq 0 -and $waitState.DataSet.Tables.Count -gt 0 -and
-                $waitState.DataSet.Tables[0].Rows.Count -eq 1 -and $waitState.DataSet.Tables[0].Rows[0]['wait_type'] -eq 'WAITFOR') {
-                $workerPaused = $true
-                break
-            }
-            Start-Sleep -Milliseconds 100
-        } while ((Get-Date) -lt $waitDeadline)
-        if (-not $workerPaused) { throw 'The worker did not reach its deterministic post-update pause.' }
-
         $catchHolderConnection = [System.Data.SqlClient.SqlConnection]::new($connectionString)
         $catchHolderConnection.Open()
         $catchHolderCommand = $catchHolderConnection.CreateCommand()
         $catchHolderCommand.CommandText = "BEGIN TRANSACTION; UPDATE dbo.QueueStatistic WITH (ROWLOCK, XLOCK) SET StatsUpdated=StatsUpdated WHERE QueueID=$catchQueueId;"
         $null = $catchHolderCommand.ExecuteNonQuery()
-        # ExecuteNonQuery has returned with this transaction open, so this
-        # holder session owns the exclusive queue-row lock. Keep it until the
-        # worker returns after its 17-second seam and 1.5-second LOCK_TIMEOUT.
+        $holderLockCommand = $catchHolderConnection.CreateCommand()
+        $holderLockCommand.CommandText = @"
+SELECT CONVERT(bit, CASE WHEN EXISTS (
+    SELECT 1
+    FROM sys.dm_tran_locks AS l
+    WHERE l.request_session_id = @@SPID
+      AND l.resource_database_id = DB_ID()
+      AND l.request_status = N'GRANT'
+      AND l.request_mode = N'X'
+      AND (
+          (l.resource_type = N'OBJECT' AND l.resource_associated_entity_id = OBJECT_ID(N'dbo.QueueStatistic'))
+          OR EXISTS (
+              SELECT 1 FROM sys.partitions AS p
+              WHERE p.object_id = OBJECT_ID(N'dbo.QueueStatistic')
+                AND p.hobt_id = l.resource_associated_entity_id
+          )
+      )
+) THEN 1 ELSE 0 END);
+"@
+        if (-not [bool]$holderLockCommand.ExecuteScalar()) { throw 'The holder session did not retain the exclusive QueueStatistic lock.' }
+        # The holder took the lock immediately after the claim appeared. Keep
+        # it until the worker returns from its paused finalizer and timeout.
         Wait-Job -Job $catchWorkerJob -Timeout 25 | Out-Null
         if ($catchWorkerJob.State -ne 'Completed') { throw 'The worker did not return while the holder still owned the queue-row lock.' }
     } catch {
