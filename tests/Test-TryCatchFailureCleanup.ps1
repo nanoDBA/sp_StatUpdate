@@ -207,7 +207,7 @@ SELECT Caught=@caught,
     $parallelOutput = ($parallel.Output | ForEach-Object { [string]$_ }) -join ' '
     Record 'TCC08-PARALLEL_FAILURE_RELEASES_CLAIM' $plOk "exit=$($parallel.ExitCode) queue_rows=$(if($pl){$pl.QueueRows}else{'?'}) finished_failed_claims=$(if($pl){$pl.FinishedFailureClaims}else{'?'}) open_claims=$(if($pl){$pl.OpenClaims}else{'?'}) caught=$(if($pl){$pl.Caught}else{'?'}) output=$parallelOutput"
 
-    $plain = Invoke-Sql -Query "EXEC dbo.sp_StatUpdate @Databases=N'$db', @ModificationThreshold=1, @Execute=N'Y', @LogToTable=N'Y';" -Timeout 180 -FireInfoMessageEventOnUserErrors $false
+    $plain = Invoke-Sql -Query "EXEC dbo.sp_StatUpdate @Databases=N'$db', @ModificationThreshold=1, @Execute=N'Y', @LogToTable=N'Y';" -Timeout 180 -FireInfoMessageEventOnUserErrors $true
     $plainState = Invoke-Sql -Query @"
 SELECT TOP(1) EndCount=(SELECT COUNT_BIG(*) FROM dbo.CommandLog AS e WHERE e.CommandType=N'SP_STATUPDATE_END' AND e.ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=s.ExtendedInfo.value(N'(/Parameters/RunLabel)[1]',N'nvarchar(100)'))
 FROM dbo.CommandLog AS s WHERE s.CommandType=N'SP_STATUPDATE_START' ORDER BY s.ID DESC;
@@ -220,8 +220,8 @@ FROM dbo.CommandLog AS s WHERE s.CommandType=N'SP_STATUPDATE_START' ORDER BY s.I
         $plainRow -and [long]$plainRow.EndCount -eq 1
     Record 'TCC09-PLAIN_CALL_STILL_ERRORS_AFTER_END_ROW' $plainOk "exit=$($plain.ExitCode) severity_16_count=$severity16Count end_count=$(if($plainRow){$plainRow.EndCount}else{'?'}) error=$plainMessage"
 
-$silentCatch = Invoke-Sql -Database $db -Query @"
-UPDATE dbo.GoodTarget SET Val=Val+1;
+$silentCatch = Invoke-Sql -Query @"
+UPDATE [$db].dbo.GoodTarget SET Val=Val+1;
 DECLARE @before bigint=ISNULL((SELECT MAX(ID) FROM dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_START'),0),
         @caught nvarchar(2048)=N'', @caughtSeverity int=NULL, @label nvarchar(100)=NULL;
 BEGIN TRY
@@ -243,14 +243,14 @@ SELECT Caught=@caught, CaughtSeverity=@caughtSeverity,
     $silentCatchOk = $silentCatchRow -and [int]$silentCatchRow.CaughtSeverity -eq 16 -and
         [string]$silentCatchRow.Caught -like '*completed with ERROR*StopReason=TIME_LIMIT*StatsFound=*StatsProcessed=*' -and
         [long]$silentCatchRow.EndCount -eq 1 -and [string]$silentCatchRow.Status -eq 'ERROR' -and [int]$silentCatchRow.Found -gt 0 -and [int]$silentCatchRow.Processed -eq 0
-    Record 'TCC10-SILENT_NOOP_TRYCATCH_GETS_ONE_ERROR_AFTER_END' $silentCatchOk "caught_severity=$(if($silentCatchRow){$silentCatchRow.CaughtSeverity}else{'?'}) end_count=$(if($silentCatchRow){$silentCatchRow.EndCount}else{'?'}) status=$(if($silentCatchRow){$silentCatchRow.Status}else{'?'}) found=$(if($silentCatchRow){$silentCatchRow.Found}else{'?'}) processed=$(if($silentCatchRow){$silentCatchRow.Processed}else{'?'}) caught=$(if($silentCatchRow){$silentCatchRow.Caught}else{'?'})"
+    Record 'TCC10-SILENT_NOOP_TRYCATCH_GETS_ONE_ERROR_AFTER_END' $silentCatchOk "caught_severity=$(if($silentCatchRow){$silentCatchRow.CaughtSeverity}else{'?'}) end_count=$(if($silentCatchRow){$silentCatchRow.EndCount}else{'?'}) status=$(if($silentCatchRow){$silentCatchRow.Status}else{'?'}) found=$(if($silentCatchRow){$silentCatchRow.Found}else{'?'}) processed=$(if($silentCatchRow){$silentCatchRow.Processed}else{'?'}) caught=$(if($silentCatchRow){$silentCatchRow.Caught}else{'?'}) query_exit=$($silentCatch.ExitCode) query_error=$(if(-not $silentCatchRow){$silentCatch.Output[0]}else{''})"
 
-    $plainSilent = Invoke-Sql -Database $db -Query @"
-UPDATE dbo.GoodTarget SET Val=Val+1;
+    $plainSilent = Invoke-Sql -Query @"
+UPDATE [$db].dbo.GoodTarget SET Val=Val+1;
 EXEC dbo.sp_StatUpdate @Databases=N'$db', @Tables=N'dbo.GoodTarget', @ModificationThreshold=1,
     @TimeLimit=0, @Execute=N'Y', @LogToTable=N'Y';
 "@ -Timeout 180 -FireInfoMessageEventOnUserErrors $false
-    $plainSilentState = Invoke-Sql -Database $db -Query @"
+    $plainSilentState = Invoke-Sql -Query @"
 SELECT TOP(1) EndCount=(SELECT COUNT_BIG(*) FROM dbo.CommandLog AS e WHERE e.CommandType=N'SP_STATUPDATE_END' AND e.ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=s.ExtendedInfo.value(N'(/Parameters/RunLabel)[1]',N'nvarchar(100)')),
        Status=(SELECT TOP(1) e.ExtendedInfo.value(N'(/Summary/Status)[1]',N'nvarchar(10)') FROM dbo.CommandLog AS e WHERE e.CommandType=N'SP_STATUPDATE_END' AND e.ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=s.ExtendedInfo.value(N'(/Parameters/RunLabel)[1]',N'nvarchar(100)'))
 FROM dbo.CommandLog AS s WHERE s.CommandType=N'SP_STATUPDATE_START' ORDER BY s.ID DESC;
@@ -261,7 +261,7 @@ FROM dbo.CommandLog AS s WHERE s.CommandType=N'SP_STATUPDATE_START' ORDER BY s.I
     $plainSilentOk = $plainSilent.ExitCode -eq 1 -and $plainSilentSeverity16Count -eq 1 -and
         $plainSilentMessage -like '*completed with ERROR*StopReason=TIME_LIMIT*StatsFound=*StatsProcessed=*' -and
         $plainSilentRow -and [long]$plainSilentRow.EndCount -eq 1 -and [string]$plainSilentRow.Status -eq 'ERROR'
-    Record 'TCC11-PLAIN_SILENT_NOOP_GETS_ONE_ERROR_AFTER_END' $plainSilentOk "exit=$($plainSilent.ExitCode) severity_16_count=$plainSilentSeverity16Count end_count=$(if($plainSilentRow){$plainSilentRow.EndCount}else{'?'}) status=$(if($plainSilentRow){$plainSilentRow.Status}else{'?'}) error=$plainSilentMessage"
+    Record 'TCC11-PLAIN_SILENT_NOOP_GETS_ONE_ERROR_AFTER_END' $plainSilentOk "exit=$($plainSilent.ExitCode) severity_16_count=$plainSilentSeverity16Count end_count=$(if($plainSilentRow){$plainSilentRow.EndCount}else{'?'}) status=$(if($plainSilentRow){$plainSilentRow.Status}else{'?'}) error=$plainSilentMessage state_exit=$($plainSilentState.ExitCode) state_error=$(if(-not $plainSilentRow){$plainSilentState.Output[0]}else{''})"
 } finally {
     $null = Invoke-Sql -Query "IF OBJECT_ID(N'dbo.QueueStatistic',N'U') IS NOT NULL BEGIN DECLARE @ownedQueueIds table(QueueID int PRIMARY KEY); INSERT INTO @ownedQueueIds SELECT DISTINCT QueueID FROM dbo.QueueStatistic WHERE DatabaseName IN (N'$db',N'$consecutiveDb'); DELETE FROM dbo.QueueStatistic WHERE DatabaseName IN (N'$db',N'$consecutiveDb'); IF OBJECT_ID(N'dbo.Queue',N'U') IS NOT NULL DELETE q FROM dbo.Queue AS q JOIN @ownedQueueIds AS owned ON owned.QueueID=q.QueueID; END; IF DB_ID(N'$db') IS NOT NULL BEGIN ALTER DATABASE [$db] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$db]; END; IF DB_ID(N'$consecutiveDb') IS NOT NULL BEGIN ALTER DATABASE [$consecutiveDb] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$consecutiveDb]; END;"
 }
