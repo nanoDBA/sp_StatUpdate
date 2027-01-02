@@ -780,8 +780,8 @@ ORDER BY qs.QueueID DESC;
     $noWorkRecorded = $noWorkRow -and [int]$noWorkRow.ReturnCode -eq 2 -and [int]$noWorkRow.StatsFound -gt 0 -and [int]$noWorkRow.StatsProcessed -eq 0 -and
         [string]$noWorkSummary.SummaryStatus -eq 'ERROR' -and [string]$noWorkSummary.WarningsCodes -match '(^|\|)SILENT_NOOP($|\|)'
     $evidence.no_processing = [ordered]@{ job=$noWorkJobs[0].Name; history_status=$noWorkHistory.Status; history_message=$noWorkHistory.Message; return_code=$noWorkRow.ReturnCode; stats_found=$noWorkRow.StatsFound; stats_processed=$noWorkRow.StatsProcessed; stop_reason=$noWorkRow.StopReason; summary_status=$noWorkSummary.SummaryStatus; warning_codes=$noWorkSummary.WarningsCodes }
-    # SQL Agent does not treat a T-SQL step's nonzero procedure return value as a failed job; retain the observed history result while verifying the procedure's ERROR summary.
-    Add-Check 'Agent records the history and ERROR summary for a found-but-unprocessed run' ($noWorkRecorded -and $noWorkHistory.Status -eq 1) "job=$($noWorkJobs[0].Name) return=$($noWorkRow.ReturnCode) found=$($noWorkRow.StatsFound) processed=$($noWorkRow.StatsProcessed) stop=$($noWorkRow.StopReason) summary=$($noWorkSummary.SummaryStatus) warnings=$($noWorkSummary.WarningsCodes) history=$($noWorkHistory.Status): $($noWorkHistory.Message)"
+    # An end-of-run ERROR must fail the Agent step after preserving its END row and summary.
+    Add-Check 'Agent records the history and ERROR summary for a found-but-unprocessed run' ($noWorkRecorded -and $noWorkHistory.Status -eq 0) "job=$($noWorkJobs[0].Name) return=$($noWorkRow.ReturnCode) found=$($noWorkRow.StatsFound) processed=$($noWorkRow.StatsProcessed) stop=$($noWorkRow.StopReason) summary=$($noWorkSummary.SummaryStatus) warnings=$($noWorkSummary.WarningsCodes) history=$($noWorkHistory.Status): $($noWorkHistory.Message)"
 } catch {
     $fatal = [string]$_.Exception.Message
     if ($_.InvocationInfo.ScriptLineNumber) {
