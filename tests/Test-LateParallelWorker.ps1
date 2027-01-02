@@ -1141,6 +1141,11 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
         $batchStatsDdl=(1..12|ForEach-Object{"CREATE STATISTICS st_Batch_{0:D2} ON dbo.BatchWork(c{0:D2});" -f $_}) -join "`n"
         $batchModifyDml=(1..12|ForEach-Object{'c{0:D2}=c{0:D2}+1' -f $_}) -join ','
         $batchStage=Invoke-Sql -Db $batchDatabaseName -Query @"
+CREATE TABLE dbo.BatchPrior(id int NOT NULL,c int NOT NULL);
+INSERT dbo.BatchPrior(id,c) SELECT TOP(5000) CONVERT(int,ROW_NUMBER() OVER(ORDER BY (SELECT NULL))),1 FROM sys.all_objects AS x CROSS JOIN sys.all_objects AS y;
+CREATE STATISTICS st_BatchPrior ON dbo.BatchPrior(c);
+UPDATE STATISTICS dbo.BatchPrior WITH FULLSCAN;
+UPDATE dbo.BatchPrior SET c=c+1 WHERE id<=1000;
 CREATE TABLE dbo.BatchWork(id int NOT NULL$batchColumnDdl);
 INSERT dbo.BatchWork(id$((1..12|ForEach-Object{',c{0:D2}' -f $_}) -join ''))
 SELECT TOP(5000) CONVERT(int,ROW_NUMBER() OVER(ORDER BY (SELECT NULL)))$((1..12|ForEach-Object{',1' }) -join '')
@@ -1149,29 +1154,37 @@ $batchStatsDdl
 UPDATE dbo.BatchWork SET $batchModifyDml WHERE id<=1000;
 "@
         if($batchStage.ExitCode){throw "Could not stage the exact 12-statistic batch fixture: $($batchStage.Error)"}
-        $seed=Invoke-Worker -Database $batchDatabaseName -BatchLimit 1 -Preset 'OLTP_LIGHT' -Tables 'dbo.BatchWork' -MaintenanceDatabase $batchMaintenanceName
+        $limitTables='dbo.BatchPrior,dbo.BatchWork'
+        $seed=Invoke-Worker -Database $batchDatabaseName -BatchLimit 1 -Preset 'OLTP_LIGHT' -Tables $limitTables -MaintenanceDatabase $batchMaintenanceName
         if([int]$seed.Summary.StatsProcessed -ne 1){throw "The batch-count setup did not seed a partial queue: status=$($seed.Summary.Status), processed=$($seed.Summary.StatsProcessed), remaining=$($seed.Summary.StatsRemaining)."}
-        $queueResult=Invoke-Sql -Db $batchMaintenanceName -Query "SELECT TOP(1) QueueID FROM dbo.Queue WHERE Parameters LIKE N'%$batchDatabaseName%' AND Parameters LIKE N'%@Tables=dbo.BatchWork%' ORDER BY QueueID DESC;"
+        $queueResult=Invoke-Sql -Db $batchMaintenanceName -Query "SELECT TOP(1) QueueID FROM dbo.Queue WHERE Parameters LIKE N'%$batchDatabaseName%' AND Parameters LIKE N'%@Tables=$limitTables%' ORDER BY QueueID DESC;"
         if($queueResult.ExitCode -or $queueResult.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not identify the seeded batch-count queue.'}
         $batchQueueId=[int]$queueResult.DataSet.Tables[0].Rows[0]['QueueID']
-        Reset-QueueClaims $batchQueueId -ExpectedRows 1 -MaintenanceDatabase $batchMaintenanceName
-        $null=Set-DeadQueueOwner $batchQueueId -ExpectedRows 1 -MaintenanceDatabase $batchMaintenanceName
+        $seedState=Invoke-Sql -Db $batchMaintenanceName -Query "SELECT ObjectName,StatsCount,StatsUpdated,StatsFailed,StatsSkipped,TableEndTime FROM dbo.QueueStatistic WHERE QueueID=$batchQueueId ORDER BY TablePriority;"
+        if($seedState.ExitCode -or $seedState.DataSet.Tables[0].Rows.Count -ne 2){throw 'The batch test did not create two queue rows.'}
+        $seedRows=@($seedState.DataSet.Tables[0].Rows);$priorSeed=@($seedRows|Where-Object{[string]$_['ObjectName'] -eq 'BatchPrior'})[0];$workSeed=@($seedRows|Where-Object{[string]$_['ObjectName'] -eq 'BatchWork'})[0]
+        if(-not $priorSeed -or -not $workSeed -or $priorSeed['TableEndTime'] -eq [DBNull]::Value -or [int]$priorSeed['StatsUpdated'] -ne 1 -or $workSeed['TableEndTime'] -ne [DBNull]::Value){throw 'Batch setup did not complete the first table and leave the second table open.'}
+        $null=Set-DeadQueueOwner $batchQueueId -ExpectedRows 2 -MaintenanceDatabase $batchMaintenanceName
+        $restorePrior=Invoke-Sql -Db $batchMaintenanceName -Query "UPDATE dbo.QueueStatistic SET TableEndTime=SYSDATETIME(),SessionID=NULL,RequestID=NULL,RequestStartTime=NULL,ClaimLoginTime=NULL,StatsUpdated=1,StatsFailed=0,StatsSkipped=0 WHERE QueueID=$batchQueueId AND ObjectName=N'BatchPrior'; SELECT changed=@@ROWCOUNT;"
+        if($restorePrior.ExitCode -or [int]$restorePrior.DataSet.Tables[$restorePrior.DataSet.Tables.Count-1].Rows[0]['changed'] -ne 1){throw 'Could not preserve the completed first table in the batch fixture.'}
         $null=Invoke-Sql -Db $batchDatabaseName -Query 'UPDATE dbo.BatchWork SET c01=c01+1,c02=c02+1,c03=c03+1,c04=c04+1,c05=c05+1,c06=c06+1,c07=c07+1,c08=c08+1,c09=c09+1,c10=c10+1,c11=c11+1,c12=c12+1 WHERE id<=1000;'
         $markResult=Invoke-Sql -Db $batchMaintenanceName -Query 'SELECT mark=ISNULL(MAX(ID),0) FROM dbo.CommandLog;'
         if($markResult.ExitCode){throw 'Could not mark the batch-count CommandLog.'}
         $mark=[long]$markResult.DataSet.Tables[0].Rows[0]['mark']
-        $worker=Invoke-Worker -Database $batchDatabaseName -BatchLimit 2 -Preset 'OLTP_LIGHT' -Tables 'dbo.BatchWork' -MaintenanceDatabase $batchMaintenanceName
+        $worker=Invoke-Worker -Database $batchDatabaseName -BatchLimit 2 -Preset 'OLTP_LIGHT' -Tables $limitTables -MaintenanceDatabase $batchMaintenanceName
         $end=Get-EndSummary $mark $batchMaintenanceName
-        $queueState=Invoke-Sql -Db $batchMaintenanceName -Query "SELECT StatsCount,StatsUpdated,StatsFailed,StatsSkipped,TableEndTime FROM dbo.QueueStatistic WHERE QueueID=$batchQueueId;"
-        if($queueState.ExitCode -or $queueState.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not read the batch-count queue counters.'}
-        $queueRow=$queueState.DataSet.Tables[0].Rows[0]
-        $expectedRemaining=[int]$queueRow['StatsCount']-[int]$worker.Summary.StatsProcessed-[int]$worker.Summary.StatsFailed-[int]$worker.Summary.StatsSkipped
+        $queueState=Invoke-Sql -Db $batchMaintenanceName -Query "SELECT ObjectName,StatsCount,StatsUpdated,StatsFailed,StatsSkipped,TableEndTime FROM dbo.QueueStatistic WHERE QueueID=$batchQueueId;"
+        if($queueState.ExitCode -or $queueState.DataSet.Tables[0].Rows.Count -ne 2){throw 'Could not read both batch-count queue rows.'}
+        $queueRows=@($queueState.DataSet.Tables[0].Rows);$queueStatsTotal=[int](($queueRows|Measure-Object -Property StatsCount -Sum).Sum);$savedDone=0
+        foreach($row in $queueRows){$savedDone += [int]$row['StatsUpdated']+[int]$row['StatsFailed']+[int]$row['StatsSkipped']}
+        $expectedRemaining=$queueStatsTotal-$savedDone-[int]$worker.Summary.StatsProcessed-[int]$worker.Summary.StatsFailed-[int]$worker.Summary.StatsSkipped
         $outputRemaining=$worker.Output.StatsRemainingOut
         $endRemaining=if($end['EndRows'] -eq [DBNull]::Value){$null}else{[int]$end['StatsRemaining']}
-        $queueEnded=$queueRow['TableEndTime'] -ne [DBNull]::Value
-        $actual=[ordered]@{status=$worker.Summary.Status;stop_reason=$worker.Summary.StopReason;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_failed=$worker.Summary.StatsFailed;stats_skipped=$worker.Summary.StatsSkipped;queue_stats_count=[int]$queueRow['StatsCount'];queue_stats_updated=[int]$queueRow['StatsUpdated'];queue_stats_failed=[int]$queueRow['StatsFailed'];queue_stats_skipped=[int]$queueRow['StatsSkipped'];queue_ended=$queueEnded;expected_remaining=$expectedRemaining;summary_remaining=$worker.Summary.StatsRemaining;end_rows=[long]$end['EndRows'];end_remaining=$endRemaining;output_remaining=$outputRemaining}
+        $priorRow=@($queueRows|Where-Object{[string]$_['ObjectName'] -eq 'BatchPrior'})[0];$workRow=@($queueRows|Where-Object{[string]$_['ObjectName'] -eq 'BatchWork'})[0]
+        $queueEnded=$workRow['TableEndTime'] -ne [DBNull]::Value
+        $actual=[ordered]@{status=$worker.Summary.Status;stop_reason=$worker.Summary.StopReason;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_failed=$worker.Summary.StatsFailed;stats_skipped=$worker.Summary.StatsSkipped;queue_stats_total=$queueStatsTotal;saved_done=$savedDone;prior_table_ended=$priorRow['TableEndTime'] -ne [DBNull]::Value;prior_table_updated=[int]$priorRow['StatsUpdated'];work_table_stats_count=[int]$workRow['StatsCount'];work_table_updated=[int]$workRow['StatsUpdated'];work_table_failed=[int]$workRow['StatsFailed'];work_table_skipped=[int]$workRow['StatsSkipped'];queue_ended=$queueEnded;expected_remaining=$expectedRemaining;summary_remaining=$worker.Summary.StatsRemaining;end_rows=[long]$end['EndRows'];end_remaining=$endRemaining;output_remaining=$outputRemaining}
         $ok=[string]$worker.Summary.StopReason -eq 'BATCH_LIMIT' -and [int]$worker.Summary.StatsProcessed -eq 2 -and
-            [int]$queueRow['StatsCount'] -eq 12 -and $expectedRemaining -eq 10 -and -not $queueEnded -and [int]$worker.Summary.StatsRemaining -eq $expectedRemaining -and
+            $queueStatsTotal -eq 13 -and $savedDone -eq 1 -and $priorRow['TableEndTime'] -ne [DBNull]::Value -and [int]$priorRow['StatsUpdated'] -eq 1 -and [int]$workRow['StatsCount'] -eq 12 -and $expectedRemaining -eq 10 -and -not $queueEnded -and [int]$worker.Summary.StatsRemaining -eq $expectedRemaining -and
             [long]$end['EndRows'] -eq 1 -and $endRemaining -eq $expectedRemaining -and [int]$outputRemaining -eq $expectedRemaining
         Add-Result 'Batch-limited queue joiner reports only unfinished statistics' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
     } catch {
@@ -1225,13 +1238,33 @@ END;
         $queueState=Invoke-Sql -Db $skipMaintenanceName -Query "SELECT rows=COUNT_BIG(*),open_claims=COALESCE(SUM(CASE WHEN TableStartTime IS NOT NULL AND TableEndTime IS NULL THEN 1 ELSE 0 END),0),unfinished=COALESCE(SUM(CASE WHEN TableEndTime IS NULL THEN 1 ELSE 0 END),0) FROM dbo.QueueStatistic;"
         if($updates.ExitCode -or $state.ExitCode -or $queueState.ExitCode){throw 'Could not read skipped-statistic, mop-up, and queue state evidence.'}
         $updateRows=@($updates.DataSet.Tables[0].Rows)
-        $allUpdates=[int64](($updateRows|Measure-Object -Property update_count -Sum).Sum)
-        $cUpdated=[int]@($updateRows|Where-Object{[string]$_.StatisticsName -eq 'st_SkipMopUp_c' -and [int]$_.update_count -eq 1}).Count
+        $statUpdateRows=@($updateRows|Where-Object{[string]$_.StatisticsName -in @('st_SkipMopUp_a','st_SkipMopUp_b','st_SkipMopUp_c')})
+        $allUpdates=[int64](($statUpdateRows|Measure-Object -Property update_count -Sum).Sum)
+        $cUpdated=[int]@($statUpdateRows|Where-Object{[string]$_.StatisticsName -eq 'st_SkipMopUp_c' -and [int]$_.update_count -eq 1}).Count
         $openClaims=[int]$queueState.DataSet.Tables[0].Rows[0]['open_claims']
-        $actual=[ordered]@{status=$skipWorker.Summary.Status;stop_reason=$skipWorker.Summary.StopReason;stats_processed=$skipWorker.Summary.StatsProcessed;stats_skipped=$skipWorker.Summary.StatsSkipped;stats_remaining=$skipWorker.Summary.StatsRemaining;return_code=$skipWorker.ReturnCode;trigger_fired=[int]$state.DataSet.Tables[0].Rows[0]['trigger_fired'];dropped_stat=[int]$state.DataSet.Tables[0].Rows[0]['dropped_stat'];updates=@($updateRows|ForEach-Object{@{stat=$_.StatisticsName;count=[int]$_.update_count}});c_updates=$cUpdated;open_claims=$openClaims;unfinished_rows=[int]$queueState.DataSet.Tables[0].Rows[0]['unfinished']}
-        $ok=[int]$state.DataSet.Tables[0].Rows[0]['trigger_fired'] -eq 1 -and [int]$state.DataSet.Tables[0].Rows[0]['dropped_stat'] -eq 1 -and
+        $precheckActual=[ordered]@{status=$skipWorker.Summary.Status;stop_reason=$skipWorker.Summary.StopReason;stats_processed=$skipWorker.Summary.StatsProcessed;stats_skipped=$skipWorker.Summary.StatsSkipped;stats_remaining=$skipWorker.Summary.StatsRemaining;return_code=$skipWorker.ReturnCode;trigger_fired=[int]$state.DataSet.Tables[0].Rows[0]['trigger_fired'];dropped_stat=[int]$state.DataSet.Tables[0].Rows[0]['dropped_stat'];updates=@($updateRows|ForEach-Object{@{stat=$_.StatisticsName;count=[int]$_.update_count}});c_updates=$cUpdated;open_claims=$openClaims;unfinished_rows=[int]$queueState.DataSet.Tables[0].Rows[0]['unfinished']}
+        $precheckOk=[int]$state.DataSet.Tables[0].Rows[0]['trigger_fired'] -eq 1 -and [int]$state.DataSet.Tables[0].Rows[0]['dropped_stat'] -eq 1 -and
             $allUpdates -eq 2 -and $cUpdated -eq 1 -and $openClaims -eq 0 -and [int]$skipWorker.Summary.StatsRemaining -eq 0
-        Add-Result 'Skipped statistic closes its claim before parallel mop-up re-entry' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
+
+        $catchStage=Invoke-Sql -Db $skipDatabaseName -Query @"
+IF NOT EXISTS (SELECT 1 FROM sys.stats WHERE object_id=OBJECT_ID(N'dbo.SkipMopUpWork') AND name=N'st_SkipMopUp_b')
+    CREATE STATISTICS st_SkipMopUp_b ON dbo.SkipMopUpWork(b);
+UPDATE dbo.SkipMopUpWork SET a=a+1,b=b+1,c=c+1 WHERE id<=1000;
+UPDATE dbo.SkipMopUpTriggerState SET fired=0;
+"@
+        if($catchStage.ExitCode){throw 'Could not restage the mid-update TOCTOU case.'}
+        $catchMarkResult=Invoke-Sql -Db $skipMaintenanceName -Query 'SELECT mark=ISNULL(MAX(ID),0) FROM dbo.CommandLog;'
+        if($catchMarkResult.ExitCode){throw 'Could not mark the mid-update TOCTOU CommandLog.'}
+        $catchMark=[long]$catchMarkResult.DataSet.Tables[0].Rows[0]['mark']
+        $catchWorker=Invoke-Worker -Database $skipDatabaseName -TimeLimit 300 -Preset 'OLTP_LIGHT' -Tables 'dbo.SkipMopUpWork' -MaintenanceDatabase $skipMaintenanceName
+        $catchRows=Invoke-Sql -Db $skipMaintenanceName -Query "SELECT q.QueueID,qs.StatsCount,qs.StatsUpdated,qs.StatsFailed,qs.StatsSkipped,qs.TableEndTime FROM dbo.Queue AS q JOIN dbo.QueueStatistic AS qs ON qs.QueueID=q.QueueID WHERE q.Parameters LIKE N'%$skipDatabaseName%' AND qs.DatabaseName=N'$skipDatabaseName' AND qs.ObjectName=N'SkipMopUpWork' ORDER BY q.QueueID DESC;"
+        $catchLog=Invoke-Sql -Db $skipMaintenanceName -Query "SELECT rows=COUNT_BIG(*),toctou_rows=COALESCE(SUM(CASE WHEN ErrorMessage LIKE N'TOCTOU_SKIP%' THEN 1 ELSE 0 END),0),real_updates=COALESCE(SUM(CASE WHEN ErrorMessage IS NULL OR ErrorMessage NOT LIKE N'TOCTOU_SKIP%' THEN 1 ELSE 0 END),0) FROM dbo.CommandLog WHERE ID>$catchMark AND CommandType=N'UPDATE_STATISTICS' AND DatabaseName=N'$skipDatabaseName';"
+        if($catchRows.ExitCode -or $catchRows.DataSet.Tables[0].Rows.Count -lt 1 -or $catchLog.ExitCode){throw 'Could not read mid-update TOCTOU queue totals.'}
+        $catchRow=$catchRows.DataSet.Tables[0].Rows[0];$catchEvidence=$catchLog.DataSet.Tables[0].Rows[0]
+        $catchTotal=[int]$catchRow['StatsUpdated']+[int]$catchRow['StatsFailed']+[int]$catchRow['StatsSkipped']
+        $catchOk=[int]$catchRow['StatsCount'] -eq 3 -and $catchTotal -eq 3 -and [int]$catchRow['StatsUpdated'] -eq 2 -and [int]$catchRow['StatsFailed'] -eq 0 -and [int]$catchRow['StatsSkipped'] -eq 1 -and $catchRow['TableEndTime'] -ne [DBNull]::Value -and [int]$catchEvidence['toctou_rows'] -eq 1 -and [int]$catchEvidence['real_updates'] -eq 2 -and [int]$catchWorker.Summary.StatsProcessed -eq 2 -and [int]$catchWorker.Summary.StatsSkipped -eq 1 -and [int]$catchWorker.Summary.StatsRemaining -eq 0
+        $actual=[ordered]@{pre_execution_skip=$precheckActual;mid_update_skip=@{status=$catchWorker.Summary.Status;stats_processed=$catchWorker.Summary.StatsProcessed;stats_skipped=$catchWorker.Summary.StatsSkipped;stats_remaining=$catchWorker.Summary.StatsRemaining;queue_stats_count=[int]$catchRow['StatsCount'];queue_stats_updated=[int]$catchRow['StatsUpdated'];queue_stats_failed=[int]$catchRow['StatsFailed'];queue_stats_skipped=[int]$catchRow['StatsSkipped'];queue_total=$catchTotal;queue_ended=$catchRow['TableEndTime'] -ne [DBNull]::Value;commandlog_rows=[int]$catchEvidence['rows'];toctou_rows=[int]$catchEvidence['toctou_rows'];real_updates=[int]$catchEvidence['real_updates']}}
+        Add-Result 'Skipped statistic closes its claim before parallel mop-up re-entry' $(if($precheckOk -and $catchOk){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
     } catch {
         Add-Result 'Skipped statistic closes its claim before parallel mop-up re-entry' 'FAIL' $_.Exception.Message.Replace($Password,'***')
     } finally {
