@@ -164,7 +164,7 @@ SELECT ProcedureReturnCode = @procedure_return_code, Warnings = @warnings_text, 
         if (-not $row) { throw 'The procedure did not return its summary row.' }
         if ($null -eq $returnCode) { throw 'The procedure return code was not captured.' }
         $summary = [ordered]@{}
-        foreach ($name in @('Status','StatusMessage','StopReason','StatsFound','StatsProcessed','StatsSucceeded','StatsFailed','StatsSkipped','StatsRemaining')) {
+        foreach ($name in @('Status','StatusMessage','StopReason','StatsFound','StatsProcessed','StatsSucceeded','StatsFailed','StatsToctou','StatsSkipped','StatsRemaining')) {
             if ($row.Table.Columns.Contains($name)) { $value=$row[$name]; $summary[$name]=if ($value -eq [DBNull]::Value) { $null } else { $value } }
         }
         $summary['Warnings'] = $warningsText
@@ -305,7 +305,6 @@ SELECT
     StatsSucceeded=MAX(ExtendedInfo.value('(/Summary/StatsSucceeded/text())[1]','int')),
     StatsFailed=MAX(ExtendedInfo.value('(/Summary/StatsFailed/text())[1]','int')),
     StatsToctou=MAX(ExtendedInfo.value('(/Summary/StatsToctou/text())[1]','int')),
-    StatsSkipped=MAX(ExtendedInfo.value('(/Summary/StatsSkipped/text())[1]','int')),
     StatsRemaining=MAX(ExtendedInfo.value('(/Summary/StatsRemaining/text())[1]','int'))
 FROM dbo.CommandLog
 WHERE ID>$AfterId AND CommandType=N'SP_STATUPDATE_END';
@@ -1342,7 +1341,6 @@ END;
             end_rows=[int]$serialEnd['EndRows']
             end_processed=[int]$serialEnd['StatsProcessed']
             end_succeeded=[int]$serialEnd['StatsSucceeded']
-            end_skipped=[int]$serialEnd['StatsSkipped']
             end_vanished=[int]$serialEnd['StatsToctou']
             toctou_log_rows=[int]$serialLog.DataSet.Tables[0].Rows[0]['toctou_rows']
         }
