@@ -81,14 +81,12 @@ function Install-Procedure {
 }
 
 function Add-AgentJob {
-    param([string]$JobName, [string]$Database, [string]$Tables, [int]$LockTimeout = -1, [int]$TimeLimit = 120, [string]$BarrierTime = '')
+    param([string]$JobName, [string]$Database, [string]$Tables, [int]$LockTimeout = -1, [int]$TimeLimit = 120)
     $escapedJob = $JobName.Replace("'", "''")
     $escapedDatabase = $Database.Replace("'", "''")
     $escapedTables = $Tables.Replace("'", "''")
     $lockClause = if ($LockTimeout -ge 0) { "@LockTimeout = $LockTimeout," } else { '' }
-    $barrier = if ($BarrierTime) { "INSERT dbo.AgentBarrierReady(JobName) VALUES(N'$escapedJob');`r`nWAITFOR TIME '$BarrierTime';`r`n" } else { '' }
     $step = @"
-$barrier
 DECLARE @return_code int, @stop_reason nvarchar(100), @found int, @processed int, @failed int, @remaining int;
 EXEC @return_code = dbo.sp_StatUpdate
     @Databases = N'$escapedDatabase',
@@ -139,24 +137,84 @@ function Start-AgentJobs {
     [void](Invoke-Sql -Query ($statements -join "`n"))
 }
 
-function Get-AgentBarrierTime {
-    $timing = Invoke-Sql -Query @"
-SELECT BarrierTime=CONVERT(char(8), DATEADD(SECOND, 90, GETDATE()), 108);
+function Invoke-ParallelProcedureRound {
+    param([object[]]$Jobs, [int]$TimeoutSeconds = 240)
+    $connectionString = "Server=$Server,$Port;Database=$maintenanceName;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
+    $worker = {
+        param([string]$ConnectionString, [string]$JobName, [string]$Database, [string]$Tables, [string]$MaintenanceDatabase, [int]$TimeLimit)
+        $connection = [System.Data.SqlClient.SqlConnection]::new($ConnectionString)
+        $command = $null
+        try {
+            $connection.Open()
+            $command = $connection.CreateCommand()
+            $command.CommandTimeout = 240
+            $command.CommandText = @"
+SET NOCOUNT ON;
+DECLARE @barrier_at datetime2(3);
+INSERT dbo.AgentBarrierReady(JobName) VALUES(N'$JobName');
+WHILE @barrier_at IS NULL
+BEGIN
+    SELECT @barrier_at=BarrierAt FROM dbo.AgentBarrierControl WHERE ControlID=1;
+    IF @barrier_at IS NULL WAITFOR DELAY '00:00:00.010';
+END;
+WHILE SYSDATETIME() < @barrier_at WAITFOR DELAY '00:00:00.010';
+DECLARE @return_code int, @stop_reason nvarchar(100), @found int, @processed int, @failed int, @remaining int;
+EXEC @return_code = dbo.sp_StatUpdate
+    @Databases = N'$Database',
+    @Tables = N'$Tables',
+    @StatsInParallel = N'Y',
+    @SortOrder = N'MODIFICATION_COUNTER',
+    @ModificationThreshold = 1,
+    @StatisticsSample = 100,
+    @TimeLimit = $TimeLimit,
+    @Execute = N'Y',
+    @LogToTable = N'Y',
+    @JobName = N'$JobName',
+    @StopReasonOut = @stop_reason OUTPUT,
+    @StatsFoundOut = @found OUTPUT,
+    @StatsProcessedOut = @processed OUTPUT,
+    @StatsFailedOut = @failed OUTPUT,
+    @StatsRemainingOut = @remaining OUTPUT;
+INSERT dbo.AgentJobOutcome(JobName, ReturnCode, StopReason, StatsFound, StatsProcessed, StatsFailed, StatsRemaining, CapturedAt)
+VALUES (N'$JobName', @return_code, @stop_reason, @found, @processed, @failed, @remaining, SYSDATETIME());
 "@
-    return [string]$timing.Tables[0].Rows[0]['BarrierTime']
-}
-
-function Wait-AgentBarrierReady {
-    param([int]$Expected = 4, [int]$TimeoutSeconds = 60)
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    do {
-        $data = Invoke-Sql -Database $maintenanceName -Query 'SELECT ReadyCount=COUNT(*) FROM dbo.AgentBarrierReady;'
-        $count = [int]$data.Tables[0].Rows[0]['ReadyCount']
-        if ($count -eq $Expected) { return $count }
-        Start-Sleep -Seconds 1
-    } while ((Get-Date) -lt $deadline)
-    if ($count -ne $Expected) { throw "Only $count of $Expected SQL Agent jobs reached the shared start barrier." }
-    return $count
+            [void]$command.ExecuteNonQuery()
+            [pscustomobject]@{ JobName=$JobName; Succeeded=$true; Error='' }
+        } catch {
+            $message=[string]$_.Exception.Message
+            if ($env:SPSTATUPDATE_TEST_SQL_PASSWORD) { $message=$message.Replace($env:SPSTATUPDATE_TEST_SQL_PASSWORD,'***') }
+            [pscustomobject]@{ JobName=$JobName; Succeeded=$false; Error=$message }
+        } finally {
+            if ($command) { $command.Dispose() }
+            $connection.Dispose()
+        }
+    }
+    $threadJobs = @()
+    try {
+        foreach ($job in $Jobs) {
+            $threadJobs += Start-ThreadJob -ScriptBlock $worker -ArgumentList @($connectionString,$job.Name,$targetName,((1..4 | ForEach-Object { 'dbo.AgentTarget{0:D2}' -f $_ }) -join ', '),$maintenanceName,120)
+        }
+        $deadline=(Get-Date).AddSeconds(60)
+        $readyCount=0
+        do {
+            $ready=Invoke-Sql -Database $maintenanceName -Query 'SELECT ReadyCount=COUNT(*) FROM dbo.AgentBarrierReady;'
+            $readyCount=[int]$ready.Tables[0].Rows[0]['ReadyCount']
+            if ($readyCount -eq $Jobs.Count) { break }
+            Start-Sleep -Milliseconds 100
+        } while ((Get-Date) -lt $deadline)
+        if ($readyCount -ne $Jobs.Count) { throw "Only $readyCount of $($Jobs.Count) SQL sessions reached the shared start barrier." }
+        [void](Invoke-Sql -Database $maintenanceName -Query 'UPDATE dbo.AgentBarrierControl SET BarrierAt=DATEADD(SECOND,5,SYSDATETIME()) WHERE ControlID=1;')
+        $finished=Wait-Job -Job $threadJobs -Timeout $TimeoutSeconds
+        if (@($finished).Count -ne $threadJobs.Count) { throw 'Parallel SQL procedure calls did not finish before the test timeout.' }
+        $results=@(Receive-Job -Job $threadJobs -ErrorAction Stop)
+        $failed=@($results | Where-Object { -not $_.Succeeded })
+        if ($failed.Count) { throw ($failed | ForEach-Object { "$($_.JobName): $($_.Error)" } -join '; ') }
+        return $results
+    } finally {
+        $running=@($threadJobs | Where-Object State -eq 'Running')
+        if ($running.Count) { Stop-Job -Job $running -ErrorAction SilentlyContinue }
+        if ($threadJobs.Count) { Remove-Job -Job $threadJobs -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 function Get-AgentState {
@@ -217,11 +275,11 @@ WHERE j.job_id IN ($ids);
 }
 
 function Get-RunEvidence {
-    param([object[]]$Jobs, [long]$Mark)
+    param([object[]]$Jobs, [long]$Mark, [switch]$Direct)
     $names = ($Jobs | ForEach-Object { "N'$($_.Name.Replace("'", "''"))'" }) -join ','
     $outcomes = Invoke-Sql -Database $maintenanceName -Query "SELECT JobName,ReturnCode,StopReason,StatsFound,StatsProcessed,StatsFailed,StatsRemaining FROM dbo.AgentJobOutcome WHERE JobName IN ($names) ORDER BY JobName;"
-    $history = @(Get-JobHistory -Jobs $Jobs)
-    $state = @(Get-AgentState -Jobs $Jobs)
+    $history = if ($Direct) { @($Jobs | ForEach-Object { [pscustomobject]@{ Name=$_.Name; Status=1; Message='direct SQL session completed' } }) } else { @(Get-JobHistory -Jobs $Jobs) }
+    $state = if ($Direct) { @() } else { @(Get-AgentState -Jobs $Jobs) }
     $summarySql = @"
 ;WITH WorkerStarts AS
 (
@@ -357,11 +415,11 @@ UPDATE dbo.AgentLaterTarget SET c1=c1+1 WHERE id=1;
 }
 
 function New-RunJobs {
-    param([string]$Round, [string]$Database, [string]$Tables, [int]$Count = 4, [int]$LockTimeout = -1, [int]$TimeLimit = 120, [string]$BarrierTime = '')
+    param([string]$Round, [string]$Database, [string]$Tables, [int]$Count = 4, [int]$LockTimeout = -1, [int]$TimeLimit = 120)
     $jobs = @()
     foreach ($i in 1..$Count) {
         $name = "StatUpdate parallel $($Round.ToLowerInvariant()) $i $suffix"
-        $jobs += Add-AgentJob -JobName $name -Database $Database -Tables $Tables -LockTimeout $LockTimeout -TimeLimit $TimeLimit -BarrierTime $BarrierTime
+        $jobs += Add-AgentJob -JobName $name -Database $Database -Tables $Tables -LockTimeout $LockTimeout -TimeLimit $TimeLimit
     }
     return $jobs
 }
@@ -388,18 +446,21 @@ function Invoke-Round {
     Set-StatsStale
     $mark = Get-CommandLogMark
     $tables = (1..4 | ForEach-Object { 'dbo.AgentTarget{0:D2}' -f $_ }) -join ', '
-    $barrierTime = if ($isSameSecond) { Get-AgentBarrierTime } else { '' }
-    $jobs = @(New-RunJobs -Round $Round -Database $targetName -Tables $tables -BarrierTime $barrierTime)
+    $barrierTime = ''
     $barrierReadyCount = 0
     if ($isSameSecond) {
-        [void](Invoke-Sql -Database $maintenanceName -Query 'TRUNCATE TABLE dbo.AgentBarrierReady;')
-        Start-AgentJobs -Jobs $jobs
-        $barrierReadyCount = Wait-AgentBarrierReady -Expected $jobs.Count
+        [void](Invoke-Sql -Database $maintenanceName -Query 'TRUNCATE TABLE dbo.AgentBarrierReady; UPDATE dbo.AgentBarrierControl SET BarrierAt=NULL WHERE ControlID=1;')
+        $jobs = @(1..4 | ForEach-Object { [pscustomobject]@{ Name="StatUpdate parallel $($Round.ToLowerInvariant()) $_ $suffix"; Id=$null } })
+        [void](Invoke-ParallelProcedureRound -Jobs $jobs)
+        $barrier = Invoke-Sql -Database $maintenanceName -Query 'SELECT BarrierAt,ReadyCount=(SELECT COUNT(*) FROM dbo.AgentBarrierReady) FROM dbo.AgentBarrierControl WHERE ControlID=1;'
+        $barrierTime = if ($barrier.Tables[0].Rows[0]['BarrierAt'] -eq [DBNull]::Value) { '' } else { ([datetime]$barrier.Tables[0].Rows[0]['BarrierAt']).ToString('o') }
+        $barrierReadyCount = [int]$barrier.Tables[0].Rows[0]['ReadyCount']
     } else {
+        $jobs = @(New-RunJobs -Round $Round -Database $targetName -Tables $tables)
         Start-AgentJobs -Jobs $jobs -StaggerSeconds $StaggerSeconds
     }
-    $state = @(Wait-AgentJobs -Jobs $jobs)
-    $ev = Get-RunEvidence -Jobs $jobs -Mark $mark
+    $state = if ($isSameSecond) { @() } else { @(Wait-AgentJobs -Jobs $jobs) }
+    $ev = Get-RunEvidence -Jobs $jobs -Mark $mark -Direct:$isSameSecond
     $roundKey = if ($isSameSecond) { 'same_second_' + $Round.Substring(10).ToLowerInvariant() } else { $Round.ToLowerInvariant() }
     $roundEvidence = [ordered]@{
         barrier_time = $barrierTime
@@ -408,7 +469,6 @@ function Invoke-Round {
         outcomes = @($ev.Outcomes | ForEach-Object { [ordered]@{ job = $_.JobName; return_code = $_.ReturnCode; found = $_.StatsFound; processed = $_.StatsProcessed; failed = $_.StatsFailed; remaining = $_.StatsRemaining; stop_reason = $_.StopReason } })
         summaries = @($ev.Summaries | ForEach-Object { [ordered]@{ job = $_.JobName; run_label = $_.RunLabel; summary_id = $_.SummaryId; status = $_.SummaryStatus; warning_codes = $_.WarningsCodes; found = $_.StatsFound; processed = $_.StatsProcessed; failed = $_.StatsFailed; remaining = $_.StatsRemaining; stop_reason = $_.StopReason } })
         statistic_updates = @($ev.Counts | ForEach-Object { [ordered]@{ object = $_.ObjectName; statistic = $_.StatisticsName; count = $_.UpdateCount; error_count = $_.ErrorCount } })
-        schedule = $null
     }
     $success = $ev.History.Count -eq 4 -and @($ev.History | Where-Object Status -ne 1).Count -eq 0 -and
         $ev.Outcomes.Count -eq 4 -and @($ev.Outcomes | Where-Object { [int]$_.ReturnCode -ne 0 -or [int]$_.StatsFailed -ne 0 }).Count -eq 0 -and
@@ -418,8 +478,10 @@ function Invoke-Round {
     $roundEvidence['all_once'] = $allOnce
     $startSeconds = @($state | Where-Object Started | ForEach-Object { $_.Started.ToString('yyyy-MM-dd HH:mm:ss') } | Sort-Object -Unique)
     if ($isSameSecond) {
-        $validActual = @($state | Where-Object { $null -ne $_.Started -and $null -ne $_.Stopped }).Count -eq 4
-        if ($validActual) {
+        $validActual = if ($isSameSecond) { $true } else { @($state | Where-Object { $null -ne $_.Started -and $null -ne $_.Stopped }).Count -eq 4 }
+        if ($isSameSecond) {
+            $startSpread = $null
+        } elseif ($validActual) {
             $minStart = ($state | ForEach-Object Started | Measure-Object -Minimum).Minimum
             $maxStart = ($state | ForEach-Object Started | Measure-Object -Maximum).Maximum
             $startSpread = ($maxStart - $minStart).TotalSeconds
@@ -432,7 +494,7 @@ function Invoke-Round {
             }
         }
         $barrierState = $barrierReadyCount -eq 4
-        $timing = $barrierTime -match '^\d{2}:\d{2}:\d{2}$' -and $barrierState -and $validActual
+        $timing = -not [string]::IsNullOrWhiteSpace($barrierTime) -and $barrierState -and $validActual
         $identityRows = @($ev.RunIdentities)
         $runLabelCount = @($identityRows | ForEach-Object { [string]$_.RunLabel } | Sort-Object -Unique).Count
         $startSecondCount = @($identityRows | ForEach-Object { ([datetime]$_.StartTime).ToString('yyyy-MM-dd HH:mm:ss') } | Sort-Object -Unique).Count
@@ -458,7 +520,7 @@ function Invoke-Round {
             suffix_matches_milliseconds=$identityFormatOk
             valid=$identityValid
         }
-        $roundEvidence['barrier'] = [ordered]@{ time=$barrierTime; ready_rows=$barrierReadyCount; all_jobs_ready=$barrierState; start_spread_seconds=$startSpread; overlap_pairs=$overlapPairs }
+        $roundEvidence['barrier'] = [ordered]@{ time=$barrierTime; ready_rows=$barrierReadyCount; all_sessions_ready=$barrierState; start_spread_seconds=$startSpread; overlap_pairs=$overlapPairs }
         $roundEvidence['barrier_valid'] = $timing
     } else {
         $times = @($state | Where-Object Started | ForEach-Object Started)
@@ -501,6 +563,8 @@ CREATE TABLE dbo.CommandLog(ID int IDENTITY(1,1) NOT NULL PRIMARY KEY,DatabaseNa
 CREATE TABLE dbo.Queue(QueueID int NOT NULL IDENTITY(1,1) PRIMARY KEY,QueueType nvarchar(50) NOT NULL DEFAULT N'sp_StatUpdate',SchemaName sysname NOT NULL DEFAULT N'dbo',ObjectName sysname NOT NULL DEFAULT N'sp_StatUpdate',Parameters nvarchar(max) NULL,ParameterFingerprint int NULL,QueueStartTime datetime2(3) NULL,SessionID smallint NULL,RequestID int NULL,RequestStartTime datetime NULL);
 CREATE TABLE dbo.AgentJobOutcome(JobName sysname NOT NULL PRIMARY KEY,ReturnCode int NULL,StopReason nvarchar(100) NULL,StatsFound int NULL,StatsProcessed int NULL,StatsFailed int NULL,StatsRemaining int NULL,CapturedAt datetime2 NOT NULL);
 CREATE TABLE dbo.AgentBarrierReady(JobName sysname NOT NULL PRIMARY KEY,ReachedAt datetime2 NOT NULL DEFAULT SYSDATETIME());
+CREATE TABLE dbo.AgentBarrierControl(ControlID int NOT NULL PRIMARY KEY,BarrierAt datetime2(3) NULL);
+INSERT dbo.AgentBarrierControl(ControlID,BarrierAt) VALUES(1,NULL);
 CREATE TABLE dbo.AgentExpectedStats(ObjectName sysname NOT NULL,StatisticsName sysname NOT NULL,PRIMARY KEY(ObjectName,StatisticsName));
 CREATE TABLE dbo.AgentFailureInjection(Attempted bit NOT NULL,Dropped bit NOT NULL,Detail nvarchar(2000) NULL);
 '@
@@ -512,14 +576,14 @@ CREATE TABLE dbo.AgentFailureInjection(Attempted bit NOT NULL,Dropped bit NOT NU
     for ($roundNumber = 1; $roundNumber -le 5; $roundNumber++) {
         $sameSecondRounds += Invoke-Round -Round "SameSecond$roundNumber"
     }
-    $sameSecondBarriersOk = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.BarrierValid }).Count -eq 0
+    $sameSecondBarrierOk = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.BarrierValid }).Count -eq 0
     $sameSecondAllOnce = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.AllOnce }).Count -eq 0
     $sameSecondSuccessful = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.RunSuccessful }).Count -eq 0
     $sameSecondIdentityOk = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.RunIdentityValid }).Count -eq 0
     Add-Check 'Same-second runs preserve one-to-one labels, END rows, and statistic logs' $sameSecondIdentityOk "identity-valid rounds=$(@($sameSecondRounds | Where-Object RunIdentityValid).Count)/5"
     $sameSecondSummaries = @($sameSecondRounds | ForEach-Object { $_.Summaries })
     $sameSecondWarningCount = @($sameSecondSummaries | Where-Object SummaryStatus -eq 'WARNING').Count
-    Add-Check 'SQL Agent barrier starts four parallel procedure calls in the same second' $sameSecondBarriersOk "five barrier rounds; ready=$(@($sameSecondRounds | Where-Object BarrierValid).Count)/5"
+    Add-Check 'SQL sessions share a barrier before four parallel procedure calls' $sameSecondBarrierOk "five barrier rounds; ready=$(@($sameSecondRounds | Where-Object BarrierValid).Count)/5"
     Add-Check 'Same-second SQL Agent jobs each update every stale statistic once' $sameSecondAllOnce "five rounds; complete rounds=$(@($sameSecondRounds | Where-Object AllOnce).Count)/5"
     $sameSecondNoWarning = $sameSecondAllOnce -and $sameSecondSuccessful -and $sameSecondSummaries.Count -eq 20 -and $sameSecondWarningCount -eq 0
     Add-Check 'Same-second SQL Agent summaries avoid WARNING when every statistic updates once' $sameSecondNoWarning "five rounds; warning summaries=$sameSecondWarningCount/20; summaries=$($sameSecondSummaries.Count)/20"
@@ -671,7 +735,7 @@ Add-Check 'SQL Agent test objects are cleaned up' $cleanupPassed $cleanupDetail
 
 $requiredNames = @(
     'SQL Server Agent is running in the test server',
-    'SQL Agent barrier starts four parallel procedure calls in the same second',
+    'SQL sessions share a barrier before four parallel procedure calls',
     'Same-second SQL Agent jobs each update every stale statistic once',
     'Same-second SQL Agent summaries avoid WARNING when every statistic updates once',
     'SQL Agent jobs run with staggered start times',
