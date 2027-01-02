@@ -1554,7 +1554,7 @@ if ($ResultsPath) {
     $commit = (& git -C $RepoRoot rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-fA-F]{40}$') { throw 'Could not resolve the tested source commit.' }
     Write-StructuredLegacyResults -Path $ResultsPath -Commit $commit -SqlVersion $ver -SqlBuild $sqlStatus.Build `
-        -ServerAliveAtEnd $sqlStatus.Alive -Suite 'V3QAGaps2' -ExpectedCount 16 `
+        -ServerAliveAtEnd $sqlStatus.Alive -Suite 'V3QAGaps2' -ExpectedCount 17 `
         -Results $gateResults -StartedAt $startedAt -EndedAt (Get-Date)
 }
 
