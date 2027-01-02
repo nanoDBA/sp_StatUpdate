@@ -45,6 +45,8 @@ History:    3.12.17.2027.01.02 - A parallel run that stopped with a partially
                             timeout. The worker now saves its completed
                             counters and releases its claim at end of run,
                             provided the claim still belongs to that worker.
+                            A failed final queue write now warns with the SQL
+                            error number and allows the END row to be written.
             3.12.16.2027.01.02 - Before this release, a batch-limited queue
                             joiner could report every queued statistic as
                             remaining after it had already processed some.
@@ -12362,6 +12364,7 @@ OPTION (RECOMPILE);';
             AND   stp.table_name = @claimed_table_name
         );
         DECLARE @end_claim_release_rows integer = 0;
+        DECLARE @end_claim_release_error_number integer = NULL;
         DECLARE @end_claim_release_sql nvarchar(max) = N'
             UPDATE qs
             SET    qs.TableStartTime = CASE WHEN @remaining_stats > 0 THEN NULL ELSE qs.TableStartTime END,
@@ -12388,27 +12391,38 @@ OPTION (RECOMPILE);';
             AND   ((qs.RequestStartTime = @request_start_time) OR (qs.RequestStartTime IS NULL AND @request_start_time IS NULL));
             SET @rows_out = @@ROWCOUNT;';
 
-        EXEC sys.sp_executesql
-            @end_claim_release_sql,
-            N'@qid int, @database_name sysname, @schema_name sysname, @object_name sysname, @object_id int,
-              @claim_start datetime2(7), @session_id smallint, @request_id int, @request_start_time datetime,
-              @remaining_stats int, @stats_updated int, @stats_failed int, @stats_skipped int, @rows_out int OUTPUT',
-            @qid = @queue_id,
-            @database_name = @claimed_table_database,
-            @schema_name = @claimed_table_schema,
-            @object_name = @claimed_table_name,
-            @object_id = @claimed_table_object_id,
-            @claim_start = @claimed_table_start_time,
-            @session_id = @claimed_table_session_id,
-            @request_id = @claimed_table_request_id,
-            @request_start_time = @claimed_table_request_start_time,
-            @remaining_stats = @end_claim_remaining_stats,
-            @stats_updated = @claimed_table_stats_updated,
-            @stats_failed = @claimed_table_stats_failed,
-            @stats_skipped = @claimed_table_stats_skipped,
-            @rows_out = @end_claim_release_rows OUTPUT;
+        BEGIN TRY
+            EXEC sys.sp_executesql
+                @end_claim_release_sql,
+                N'@qid int, @database_name sysname, @schema_name sysname, @object_name sysname, @object_id int,
+                  @claim_start datetime2(7), @session_id smallint, @request_id int, @request_start_time datetime,
+                  @remaining_stats int, @stats_updated int, @stats_failed int, @stats_skipped int, @rows_out int OUTPUT',
+                @qid = @queue_id,
+                @database_name = @claimed_table_database,
+                @schema_name = @claimed_table_schema,
+                @object_name = @claimed_table_name,
+                @object_id = @claimed_table_object_id,
+                @claim_start = @claimed_table_start_time,
+                @session_id = @claimed_table_session_id,
+                @request_id = @claimed_table_request_id,
+                @request_start_time = @claimed_table_request_start_time,
+                @remaining_stats = @end_claim_remaining_stats,
+                @stats_updated = @claimed_table_stats_updated,
+                @stats_failed = @claimed_table_stats_failed,
+                @stats_skipped = @claimed_table_stats_skipped,
+                @rows_out = @end_claim_release_rows OUTPUT;
+        END TRY
+        BEGIN CATCH
+            SET @end_claim_release_error_number = ERROR_NUMBER();
+            SET @warnings = ISNULL(@warnings, N'') + N'QUEUE_CLAIM_RELEASE_FAILED: final claim write failed with SQL error '
+                + CONVERT(nvarchar(10), @end_claim_release_error_number) + N'; claim left for stale-claim cleanup; ';
+            IF CHARINDEX(N'QUEUE_CLAIM_RELEASE_FAILED', ISNULL(@WarningsCodesOut, N'')) = 0
+                SET @WarningsCodesOut = ISNULL(@WarningsCodesOut + N'|', N'') + N'QUEUE_CLAIM_RELEASE_FAILED';
+            RAISERROR(N'Final claim release failed with SQL error %d; claim left for stale-claim cleanup.', 10, 1,
+                @end_claim_release_error_number) WITH NOWAIT;
+        END CATCH;
 
-        IF @end_claim_release_rows = 0
+        IF @end_claim_release_error_number IS NULL AND @end_claim_release_rows = 0
         BEGIN
             SET @queue_claim_lost = 1;
             SET @warnings = ISNULL(@warnings, N'') + N'QUEUE_CLAIM_LOST: final claim ownership changed for '
@@ -12418,24 +12432,27 @@ OPTION (RECOMPILE);';
             RAISERROR(N'Queue claim ownership was lost before final cleanup for %s.%s.%s; queue row left unchanged.', 10, 1,
                 @claimed_table_database, @claimed_table_schema, @claimed_table_name) WITH NOWAIT;
         END
-        ELSE IF @end_claim_remaining_stats > 0
+        ELSE IF @end_claim_release_error_number IS NULL AND @end_claim_remaining_stats > 0
         BEGIN
             RAISERROR(N'Returned incomplete table claim to the queue: %s.%s.%s (%d statistic(s) remain).', 10, 1,
                 @claimed_table_database, @claimed_table_schema, @claimed_table_name, @end_claim_remaining_stats) WITH NOWAIT;
         END;
 
-        SELECT
-            @claimed_table_database = NULL,
-            @claimed_table_schema = NULL,
-            @claimed_table_name = NULL,
-            @claimed_table_object_id = NULL,
-            @claimed_table_start_time = NULL,
-            @claimed_table_session_id = NULL,
-            @claimed_table_request_id = NULL,
-            @claimed_table_request_start_time = NULL,
-            @claimed_table_stats_updated = 0,
-            @claimed_table_stats_failed = 0,
-            @claimed_table_stats_skipped = 0;
+        IF @end_claim_release_error_number IS NULL
+        BEGIN
+            SELECT
+                @claimed_table_database = NULL,
+                @claimed_table_schema = NULL,
+                @claimed_table_name = NULL,
+                @claimed_table_object_id = NULL,
+                @claimed_table_start_time = NULL,
+                @claimed_table_session_id = NULL,
+                @claimed_table_request_id = NULL,
+                @claimed_table_request_start_time = NULL,
+                @claimed_table_stats_updated = 0,
+                @claimed_table_stats_failed = 0,
+                @claimed_table_stats_skipped = 0;
+        END;
     END;
 
     DECLARE @unfinished_queue TABLE

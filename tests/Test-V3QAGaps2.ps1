@@ -770,6 +770,187 @@ ORDER BY qs.QueueID DESC;
     Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db $db `
         -Query 'DROP TABLE IF EXISTS dbo.AS3_StopWork;' | Out-Null
 
+    # A01g: a timeout on the final queue write is a warning, not an early exit.
+    # Pause after the first update, then hold that queue row from another
+    # session until the worker's short LOCK_TIMEOUT makes the finalizer fail.
+    $catchFixture = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db $db `
+        -Query $stopFixtureSql -Timeout 120
+    $catchQueueId = $null
+    $catchWorkerJob = $null
+    $catchHolderConnection = $null
+    $catchWorker = $null
+    $catchInstrumentError = ''
+    try {
+        if ($catchFixture.ExitCode -ne 0) { throw 'Could not create the finalizer-error fixture.' }
+        $procedureSource = [IO.File]::ReadAllText($ProcFile)
+        $delayAnchor = '@duration_ms = DATEDIFF(MILLISECOND, @current_start_time, @current_end_time);'
+        if ([regex]::Matches($procedureSource, [regex]::Escape($delayAnchor)).Count -ne 1) {
+            throw 'Could not locate the unique post-statistics success anchor for the finalizer-error fixture.'
+        }
+        $delayCode = $delayAnchor + "`r`n`r`n                IF @StatsInParallel = N'Y' AND @stats_processed = 1`r`n                    WAITFOR DELAY '00:00:10';"
+        $instrumentedProcedureSource = $procedureSource.Replace($delayAnchor, $delayCode)
+        foreach ($batch in [regex]::Split($instrumentedProcedureSource, '(?m)^\s*GO\s*$')) {
+            if (-not $batch.Trim()) { continue }
+            $install = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Query $batch -Timeout 180
+            if ($install.ExitCode -ne 0) { throw 'Could not install the finalizer-error test procedure.' }
+        }
+
+        $catchWorkerQuery = @"
+SET LOCK_TIMEOUT 1500;
+DECLARE @sro nvarchar(50), @sp int, @wc nvarchar(max), @before bigint,
+        @run_label nvarchar(100), @end_rows bigint;
+SET @before = ISNULL((SELECT MAX(ID) FROM [$db].dbo.CommandLog WHERE CommandType=N'SP_STATUPDATE_START'), 0);
+EXEC dbo.sp_StatUpdate
+    @Databases=N'$db', @Tables=N'dbo.AS3_StopWork', @Execute=N'Y', @LogToTable=N'Y',
+    @StatsInParallel=N'Y', @StatisticsSample=100, @ModificationThreshold=1,
+    @TimeLimit=2, @StopReasonOut=@sro OUTPUT, @StatsProcessedOut=@sp OUTPUT,
+    @WarningsCodesOut=@wc OUTPUT;
+SELECT TOP (1) @run_label=ExtendedInfo.value(N'(/Parameters/RunLabel)[1]',N'nvarchar(100)')
+FROM [$db].dbo.CommandLog WHERE ID>@before AND CommandType=N'SP_STATUPDATE_START' ORDER BY ID DESC;
+SET @end_rows=(SELECT COUNT_BIG(*) FROM [$db].dbo.CommandLog
+               WHERE CommandType=N'SP_STATUPDATE_END'
+               AND ExtendedInfo.value(N'(/Summary/RunLabel)[1]',N'nvarchar(100)')=@run_label);
+SELECT LockTestStopReason=@sro, LockTestStatsProcessed=@sp,
+       LockTestWarningsCodes=@wc, LockTestEndRows=@end_rows;
+"@
+        $connectionString = "Server=$Server,$port;Database=master;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
+        $catchWorkerJob = Start-Job -ScriptBlock {
+            param($connectionString, $queryText)
+            $messages = [System.Collections.ArrayList]::new()
+            $connection = [System.Data.SqlClient.SqlConnection]::new($connectionString)
+            try {
+                $connection.add_InfoMessage({ param($sender, $eventArgs); $null = $messages.Add($eventArgs.Message) })
+                $connection.FireInfoMessageEventOnUserErrors = $true
+                $connection.Open()
+                $command = $connection.CreateCommand()
+                $command.CommandText = $queryText
+                $command.CommandTimeout = 120
+                $reader = $command.ExecuteReader()
+                $result = $null
+                do {
+                    while ($reader.Read()) {
+                        if ($reader.FieldCount -ge 4 -and $reader.GetName(0) -eq 'LockTestStopReason') {
+                            $result = [pscustomobject]@{
+                                StopReason = [string]$reader['LockTestStopReason']
+                                StatsProcessed = [int]$reader['LockTestStatsProcessed']
+                                WarningsCodes = [string]$reader['LockTestWarningsCodes']
+                                EndRows = [long]$reader['LockTestEndRows']
+                            }
+                        }
+                    }
+                } while ($reader.NextResult())
+                [pscustomobject]@{ Result=$result; Messages=@($messages); Error='' }
+            } catch {
+                [pscustomobject]@{ Result=$null; Messages=@($messages); Error=$_.Exception.Message }
+            } finally {
+                if ($connection.State -ne [System.Data.ConnectionState]::Closed) { $connection.Close() }
+                $connection.Dispose()
+            }
+        } -ArgumentList $connectionString, $catchWorkerQuery
+
+        $claimDeadline = (Get-Date).AddSeconds(8)
+        do {
+            $claimState = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db 'master' -Query @"
+SELECT TOP (1) QueueID, SessionID
+FROM dbo.QueueStatistic
+WHERE DatabaseName=N'$db' AND SchemaName=N'dbo' AND ObjectName=N'AS3_StopWork'
+  AND TableStartTime IS NOT NULL AND TableEndTime IS NULL
+ORDER BY QueueID DESC;
+"@
+            if ($claimState.ExitCode -eq 0 -and $claimState.DataSet.Tables.Count -gt 0 -and $claimState.DataSet.Tables[0].Rows.Count -gt 0) { break }
+            Start-Sleep -Milliseconds 100
+        } while ((Get-Date) -lt $claimDeadline)
+        if ($claimState.DataSet.Tables.Count -eq 0 -or $claimState.DataSet.Tables[0].Rows.Count -eq 0) {
+            throw 'The worker did not publish its table claim before the instrumentation pause.'
+        }
+        $catchQueueId = [int]$claimState.DataSet.Tables[0].Rows[0]['QueueID']
+        $claimSessionId = [int]$claimState.DataSet.Tables[0].Rows[0]['SessionID']
+        $waitDeadline = (Get-Date).AddSeconds(5)
+        $workerPaused = $false
+        do {
+            $waitState = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db 'master' `
+                -Query "SELECT wait_type FROM sys.dm_exec_requests WHERE session_id=$claimSessionId;"
+            if ($waitState.ExitCode -eq 0 -and $waitState.DataSet.Tables.Count -gt 0 -and
+                $waitState.DataSet.Tables[0].Rows.Count -eq 1 -and $waitState.DataSet.Tables[0].Rows[0]['wait_type'] -eq 'WAITFOR') {
+                $workerPaused = $true
+                break
+            }
+            Start-Sleep -Milliseconds 100
+        } while ((Get-Date) -lt $waitDeadline)
+        if (-not $workerPaused) { throw 'The worker did not reach its deterministic post-update pause.' }
+
+        $catchHolderConnection = [System.Data.SqlClient.SqlConnection]::new($connectionString)
+        $catchHolderConnection.Open()
+        $catchHolderCommand = $catchHolderConnection.CreateCommand()
+        $catchHolderCommand.CommandText = "BEGIN TRANSACTION; UPDATE dbo.QueueStatistic WITH (ROWLOCK, XLOCK) SET StatsUpdated=StatsUpdated WHERE QueueID=$catchQueueId;"
+        $null = $catchHolderCommand.ExecuteNonQuery()
+        $lockDeadline = (Get-Date).AddSeconds(15)
+        $releaseWriteBlocked = $false
+        do {
+            $lockState = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db 'master' `
+                -Query "SELECT wait_type FROM sys.dm_exec_requests WHERE session_id=$claimSessionId;"
+            if ($lockState.ExitCode -eq 0 -and $lockState.DataSet.Tables.Count -gt 0 -and
+                $lockState.DataSet.Tables[0].Rows.Count -eq 1 -and [string]$lockState.DataSet.Tables[0].Rows[0]['wait_type'] -like 'LCK_M%') {
+                $releaseWriteBlocked = $true
+                break
+            }
+            if ($catchWorkerJob.State -eq 'Completed') { break }
+            Start-Sleep -Milliseconds 100
+        } while ((Get-Date) -lt $lockDeadline)
+        if (-not $releaseWriteBlocked) { throw 'The finalizer did not wait on the held queue-row lock.' }
+    } catch {
+        $catchInstrumentError = ([string]$_.Exception.Message).Replace($Password, '***')
+    } finally {
+        if ($catchHolderConnection -and $catchHolderConnection.State -ne [System.Data.ConnectionState]::Closed) {
+            try {
+                $rollbackCommand = $catchHolderConnection.CreateCommand()
+                $rollbackCommand.CommandText = 'IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;'
+                $null = $rollbackCommand.ExecuteNonQuery()
+                $rollbackCommand.Dispose()
+            } catch { }
+            $catchHolderConnection.Close()
+            $catchHolderConnection.Dispose()
+        }
+        if ($catchWorkerJob) {
+            if ($catchWorkerJob.State -eq 'Running') { Wait-Job -Job $catchWorkerJob -Timeout 15 | Out-Null }
+            if ($catchWorkerJob.State -eq 'Completed') {
+                $catchWorker = Receive-Job -Job $catchWorkerJob -ErrorAction SilentlyContinue | Select-Object -Last 1
+            }
+            if ($catchWorkerJob.State -eq 'Running') { Stop-Job -Job $catchWorkerJob }
+            Remove-Job -Job $catchWorkerJob -Force -ErrorAction SilentlyContinue
+        }
+        foreach ($batch in [regex]::Split([IO.File]::ReadAllText($ProcFile), '(?m)^\s*GO\s*$')) {
+            if (-not $batch.Trim()) { continue }
+            $restore = Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Query $batch -Timeout 180
+            if ($restore.ExitCode -ne 0) { throw 'Could not restore the release-gate procedure after the finalizer-error fixture.' }
+        }
+    }
+    $catchRow = $null
+    $catchWarningMessages = if ($catchWorker) { @($catchWorker.Messages) -join ' | ' } else { '' }
+    $catchFinalState = if ($catchQueueId) {
+        Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db 'master' -Query @"
+SELECT TOP (1) TableStartTime, TableEndTime, StatsUpdated, StatsFailed, StatsSkipped
+FROM dbo.QueueStatistic WHERE QueueID=$catchQueueId;
+"@
+    } else { @{ ExitCode=1; DataSet=[System.Data.DataSet]::new() } }
+    if ($catchFinalState.ExitCode -eq 0 -and $catchFinalState.DataSet.Tables.Count -gt 0 -and $catchFinalState.DataSet.Tables[0].Rows.Count -eq 1) {
+        $catchRow = $catchFinalState.DataSet.Tables[0].Rows[0]
+    }
+    $catchOpen = $catchRow -and $catchRow['TableStartTime'] -isnot [DBNull] -and $catchRow['TableEndTime'] -is [DBNull]
+    $catchOk = -not $catchInstrumentError -and $catchWorker -and -not $catchWorker.Error -and
+        $catchWorker.Result.StopReason -eq 'TIME_LIMIT' -and $catchWorker.Result.StatsProcessed -eq 1 -and
+        $catchWorker.Result.WarningsCodes -like '*QUEUE_CLAIM_RELEASE_FAILED*' -and
+        $catchWorker.Result.EndRows -eq 1 -and $catchWarningMessages -like '*SQL error 1222*' -and $catchOpen
+    Add-Result 'A01g: A final claim-write timeout warns and still writes the END row' `
+        $(if ($catchOk) { 'PASS' } else { 'FAIL' }) `
+        "instrument_error=$catchInstrumentError worker_error=$($catchWorker.Error) stop=$($catchWorker.Result.StopReason) processed=$($catchWorker.Result.StatsProcessed) warnings=$($catchWorker.Result.WarningsCodes) error_1222=$($catchWarningMessages -like '*SQL error 1222*') claim_left_open=$catchOpen end_rows=$($catchWorker.Result.EndRows)"
+    if ($catchQueueId) {
+        Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db 'master' `
+            -Query "DELETE FROM dbo.QueueStatistic WHERE QueueID=$catchQueueId; DELETE FROM dbo.Queue WHERE QueueID=$catchQueueId;" | Out-Null
+    }
+    Invoke-Sql -ServerAddr $Server -Port $port -Pwd $Password -Db $db `
+        -Query 'DROP TABLE IF EXISTS dbo.AS3_StopWork;' | Out-Null
+
     # ==================================================================
     # ISSUE sp_StatUpdate-tod
     # Preset values verified via actual behavior, not just debug text.
