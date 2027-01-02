@@ -327,7 +327,7 @@ function Wait-AgentJobs {
 }
 
 function Get-JobHistory {
-    param([object[]]$Jobs)
+    param([object[]]$Jobs, [int]$StepId = 0)
     $ids = ($Jobs | ForEach-Object { "CONVERT(uniqueidentifier, N'$($_.Id)')" }) -join ','
     $data = Invoke-Sql -Query @"
 SELECT j.name, h.run_status, h.message
@@ -335,7 +335,7 @@ FROM msdb.dbo.sysjobs AS j
 OUTER APPLY (
     SELECT TOP (1) run_status, message
     FROM msdb.dbo.sysjobhistory AS x
-    WHERE x.job_id=j.job_id AND x.step_id=0
+    WHERE x.job_id=j.job_id AND x.step_id=$StepId
     ORDER BY x.instance_id DESC
 ) AS h
 WHERE j.job_id IN ($ids);
@@ -778,15 +778,16 @@ ORDER BY qs.QueueID DESC;
     $noWorkEvidence = Get-RunEvidence -Jobs $noWorkJobs -Mark $noWorkMark
     $noWorkRow = $noWorkEvidence.Outcomes | Select-Object -First 1
     $noWorkHistory = $noWorkEvidence.History | Select-Object -First 1
+    $noWorkStepHistory = @(Get-JobHistory -Jobs $noWorkJobs -StepId 1) | Select-Object -First 1
     $noWorkSummary = $noWorkEvidence.Summaries | Select-Object -First 1
-    $noWorkHistoryMessageMatches = [string]$noWorkHistory.Message -like '*sp_StatUpdate completed with ERROR*' -and
-        [string]$noWorkHistory.Message -like '*StopReason=*' -and [string]$noWorkHistory.Message -like '*StatsFound=*' -and
-        [string]$noWorkHistory.Message -like '*StatsProcessed=*'
+    $noWorkStepHistoryMessageMatches = [string]$noWorkStepHistory.Message -like '*sp_StatUpdate completed with ERROR*' -and
+        [string]$noWorkStepHistory.Message -like '*StopReason=*' -and [string]$noWorkStepHistory.Message -like '*StatsFound=*' -and
+        [string]$noWorkStepHistory.Message -like '*StatsProcessed=*'
     $noWorkRecorded = $noWorkSummary -and [int]$noWorkSummary.StatsFound -gt 0 -and [int]$noWorkSummary.StatsProcessed -eq 0 -and
         [string]$noWorkSummary.SummaryStatus -eq 'ERROR' -and [string]$noWorkSummary.WarningsCodes -match '(^|\|)SILENT_NOOP($|\|)'
-    $evidence.no_processing = [ordered]@{ job=$noWorkJobs[0].Name; history_status=$noWorkHistory.Status; history_message=$noWorkHistory.Message; error_message_matches=$noWorkHistoryMessageMatches; outcome_row=($null -ne $noWorkRow); stats_found=$noWorkSummary.StatsFound; stats_processed=$noWorkSummary.StatsProcessed; stop_reason=$noWorkSummary.StopReason; summary_status=$noWorkSummary.SummaryStatus; warning_codes=$noWorkSummary.WarningsCodes }
+    $evidence.no_processing = [ordered]@{ job=$noWorkJobs[0].Name; job_history_status=$noWorkHistory.Status; job_history_message=$noWorkHistory.Message; step_history_status=$noWorkStepHistory.Status; step_history_message=$noWorkStepHistory.Message; step_error_message_matches=$noWorkStepHistoryMessageMatches; outcome_row=($null -ne $noWorkRow); stats_found=$noWorkSummary.StatsFound; stats_processed=$noWorkSummary.StatsProcessed; stop_reason=$noWorkSummary.StopReason; summary_status=$noWorkSummary.SummaryStatus; warning_codes=$noWorkSummary.WarningsCodes }
     # An end-of-run ERROR must fail the Agent step after preserving its END row and summary.
-    Add-Check 'Agent records the history and ERROR summary for a found-but-unprocessed run' ($noWorkRecorded -and $noWorkHistory.Status -eq 0 -and $noWorkHistoryMessageMatches) "job=$($noWorkJobs[0].Name) outcome_row=$($null -ne $noWorkRow) found=$($noWorkSummary.StatsFound) processed=$($noWorkSummary.StatsProcessed) stop=$($noWorkSummary.StopReason) summary=$($noWorkSummary.SummaryStatus) warnings=$($noWorkSummary.WarningsCodes) history=$($noWorkHistory.Status): $($noWorkHistory.Message)"
+    Add-Check 'Agent records the history and ERROR summary for a found-but-unprocessed run' ($noWorkRecorded -and $noWorkHistory.Status -eq 0 -and $noWorkStepHistory.Status -eq 0 -and $noWorkStepHistoryMessageMatches) "job=$($noWorkJobs[0].Name) outcome_row=$($null -ne $noWorkRow) found=$($noWorkSummary.StatsFound) processed=$($noWorkSummary.StatsProcessed) stop=$($noWorkSummary.StopReason) summary=$($noWorkSummary.SummaryStatus) warnings=$($noWorkSummary.WarningsCodes) job_history=$($noWorkHistory.Status): $($noWorkHistory.Message) step_history=$($noWorkStepHistory.Status): $($noWorkStepHistory.Message)"
 
     Set-StatsStale
     $warningJobs = @(New-RunJobs -Round 'WarningBatchLimit' -Database $targetName -Tables ((1..4 | ForEach-Object { 'dbo.AgentTarget{0:D2}' -f $_ }) -join ', ') -Count 1 -TimeLimit 120 -BatchLimit 1)
