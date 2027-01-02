@@ -289,13 +289,33 @@ WHERE EXISTS (SELECT 1 FROM WorkerStarts AS w WHERE w.RunLabel=e.RunLabel)
 ORDER BY e.SummaryId;
 "@
     $summaries = Invoke-Sql -Database $maintenanceName -Query $summarySql
+    $runIdentitySql = @"
+SELECT
+    JobName=s.ExtendedInfo.value('(/Parameters/JobName/text())[1]','nvarchar(128)'),
+    RunLabel=s.ExtendedInfo.value('(/Parameters/RunLabel/text())[1]','nvarchar(100)'),
+    StartTime=s.StartTime,
+    StartRows=(SELECT COUNT(*) FROM dbo.CommandLog AS s2
+               WHERE s2.ID>$Mark AND s2.CommandType=N'SP_STATUPDATE_START'
+                 AND s2.ExtendedInfo.value('(/Parameters/RunLabel/text())[1]','nvarchar(100)')=s.ExtendedInfo.value('(/Parameters/RunLabel/text())[1]','nvarchar(100)')),
+    EndRows=(SELECT COUNT(*) FROM dbo.CommandLog AS e
+             WHERE e.ID>$Mark AND e.CommandType=N'SP_STATUPDATE_END'
+               AND e.ExtendedInfo.value('(/Summary/RunLabel/text())[1]','nvarchar(100)')=s.ExtendedInfo.value('(/Parameters/RunLabel/text())[1]','nvarchar(100)')),
+    StatisticRows=(SELECT COUNT(*) FROM dbo.CommandLog AS u
+                   WHERE u.ID>$Mark AND u.CommandType=N'UPDATE_STATISTICS'
+                     AND u.ExtendedInfo.value('(/ExtendedInfo/RunLabel/text())[1]','nvarchar(100)')=s.ExtendedInfo.value('(/Parameters/RunLabel/text())[1]','nvarchar(100)'))
+FROM dbo.CommandLog AS s
+WHERE s.ID>$Mark AND s.CommandType=N'SP_STATUPDATE_START'
+  AND s.ExtendedInfo.value('(/Parameters/JobName/text())[1]','nvarchar(128)') IN ($names)
+ORDER BY s.ID;
+"@
+    $runIdentities = Invoke-Sql -Database $maintenanceName -Query $runIdentitySql
     $countsSql = @(
         'SELECT e.ObjectName,e.StatisticsName,UpdateCount=COUNT(c.ID),ErrorCount=SUM(CASE WHEN c.ErrorNumber IS NULL OR c.ErrorNumber=0 THEN 0 ELSE 1 END)'
         'FROM dbo.AgentExpectedStats AS e LEFT JOIN dbo.CommandLog AS c ON c.DatabaseName=N''' + $targetName + ''' AND c.ObjectName=e.ObjectName AND c.StatisticsName=e.StatisticsName AND c.CommandType=N''UPDATE_STATISTICS'' AND c.ID>' + $Mark
         'GROUP BY e.ObjectName,e.StatisticsName ORDER BY e.ObjectName,e.StatisticsName;'
     ) -join "`n"
     $counts = Invoke-Sql -Database $maintenanceName -Query $countsSql
-    return [pscustomobject]@{ Outcomes = @($outcomes.Tables[0].Rows); History = $history; State = $state; Summaries = @($summaries.Tables[0].Rows); Counts = @($counts.Tables[0].Rows) }
+    return [pscustomobject]@{ Outcomes = @($outcomes.Tables[0].Rows); History = $history; State = $state; Summaries = @($summaries.Tables[0].Rows); RunIdentities = @($runIdentities.Tables[0].Rows); Counts = @($counts.Tables[0].Rows) }
 }
 
 function Set-StatsStale {
@@ -437,6 +457,32 @@ function Invoke-Round {
             [datetime]::ParseExact($value,'yyyyMMddHHmmss',[Globalization.CultureInfo]::InvariantCulture).ToString('yyyy-MM-dd HH:mm:ss')
         } else { '' }
         $timing = $sharedSchedule -and $sourcesAreSchedules -and $validActual -and $startSpread -le 5
+        $identityRows = @($ev.RunIdentities)
+        $runLabelCount = @($identityRows | ForEach-Object { [string]$_.RunLabel } | Sort-Object -Unique).Count
+        $startSecondCount = @($identityRows | ForEach-Object { ([datetime]$_.StartTime).ToString('yyyy-MM-dd HH:mm:ss') } | Sort-Object -Unique).Count
+        $identityCountsOk = $identityRows.Count -eq 4 -and @($identityRows | Where-Object { [int]$_.StartRows -ne 1 -or [int]$_.EndRows -ne 1 }).Count -eq 0
+        $identityStatsOk = $identityRows.Count -eq 4 -and @($identityRows | Where-Object { [int]$_.StatisticRows -le 0 }).Count -eq 0 -and
+            (($identityRows | Measure-Object -Property StatisticRows -Sum).Sum -eq 32)
+        $identityFormatOk = $identityRows.Count -eq 4
+        foreach ($identity in $identityRows) {
+            $label = [string]$identity.RunLabel
+            $start = [datetime]$identity.StartTime
+            if ($label.Length -gt 100 -or $label -notmatch '^.+_\d{8}_\d{6}_(\d{3})_\d+$' -or $Matches[1] -ne $start.ToString('fff')) {
+                $identityFormatOk = $false
+                break
+            }
+        }
+        $identityValid = $identityRows.Count -eq 4 -and $runLabelCount -eq 4 -and $startSecondCount -eq 1 -and
+            $identityCountsOk -and $identityStatsOk -and $identityFormatOk
+        $roundEvidence['run_label_identity'] = [ordered]@{
+            run_rows=$identityRows.Count
+            distinct_labels=$runLabelCount
+            actual_start_seconds=$startSecondCount
+            one_start_one_end=$identityCountsOk
+            stats_owned_by_each_run=$identityStatsOk
+            suffix_matches_milliseconds=$identityFormatOk
+            valid=$identityValid
+        }
         $roundEvidence['schedule'] = [ordered]@{ id=if($schedule){$schedule.Id}else{$null}; rows=$scheduleRows.Count; shared=$sharedSchedule; requested_sources_are_schedule=$sourcesAreSchedules; expected_requested_second=$expectedRequestedSecond; common_requested_second=if($requestedSeconds.Count -eq 1){$requestedSeconds[0]}else{$requestedSeconds}; start_spread_seconds=$startSpread; overlap_pairs=$overlapPairs }
         $roundEvidence['schedule_valid'] = $timing
     } else {
@@ -453,7 +499,10 @@ function Invoke-Round {
     $evidence[$roundKey] = $roundEvidence
     [void](Add-Member -InputObject $ev -NotePropertyName AllOnce -NotePropertyValue $allOnce -Force)
     [void](Add-Member -InputObject $ev -NotePropertyName RunSuccessful -NotePropertyValue $success -Force)
-    if ($isSameSecond) { [void](Add-Member -InputObject $ev -NotePropertyName ScheduleValid -NotePropertyValue $timing -Force) }
+    if ($isSameSecond) {
+        [void](Add-Member -InputObject $ev -NotePropertyName ScheduleValid -NotePropertyValue $timing -Force)
+        [void](Add-Member -InputObject $ev -NotePropertyName RunIdentityValid -NotePropertyValue $identityValid -Force)
+    }
     if (-not $success) {
         $jobDetail = Format-JobFailures $ev
         Write-Warning "$Round worker/job outcome: $jobDetail"
@@ -490,6 +539,8 @@ CREATE TABLE dbo.AgentFailureInjection(Attempted bit NOT NULL,Dropped bit NOT NU
     $sameSecondSchedulesOk = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.ScheduleValid }).Count -eq 0
     $sameSecondAllOnce = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.AllOnce }).Count -eq 0
     $sameSecondSuccessful = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.RunSuccessful }).Count -eq 0
+    $sameSecondIdentityOk = $sameSecondRounds.Count -eq 5 -and @($sameSecondRounds | Where-Object { -not $_.RunIdentityValid }).Count -eq 0
+    Add-Check 'Same-second runs preserve one-to-one labels, END rows, and statistic logs' $sameSecondIdentityOk "identity-valid rounds=$(@($sameSecondRounds | Where-Object RunIdentityValid).Count)/5"
     $sameSecondSummaries = @($sameSecondRounds | ForEach-Object { $_.Summaries })
     $sameSecondWarningCount = @($sameSecondSummaries | Where-Object SummaryStatus -eq 'WARNING').Count
     Add-Check 'SQL Agent schedules four parallel jobs for the same second' $sameSecondSchedulesOk "five same-second rounds; valid schedules=$(@($sameSecondRounds | Where-Object ScheduleValid).Count)/5"
@@ -680,6 +731,6 @@ if ($ResultsPath) {
     $evidencePath = Join-Path (Split-Path -Parent $ResultsPath) 'sql-agent-job-evidence.json'
     $evidence | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $evidencePath -Encoding utf8
     Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
-    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $alive -Suite 'SqlAgentParallelJobs' -ExpectedCount 9 -Checks $checks -StartedAt $startedAt -EndedAt (Get-Date) -DurationMs ([Math]::Max(1,[long]((Get-Date)-$startedAt).TotalMilliseconds)))
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $alive -Suite 'SqlAgentParallelJobs' -ExpectedCount 10 -Checks $checks -StartedAt $startedAt -EndedAt (Get-Date) -DurationMs ([Math]::Max(1,[long]((Get-Date)-$startedAt).TotalMilliseconds)))
 }
 if (@($results | Where-Object Result -ne 'PASS').Count -gt 0) { exit 1 }

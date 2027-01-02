@@ -103,11 +103,11 @@ $requiredCounts = @{
     BugHuntRegressions = 4
     WarningsContract = 8
     RlsDebugWarnings = 2
-    StatUpdateDiag = 293
+    StatUpdateDiag = 294
     DiagChecksCoverage = 12
     DiagTargetChecks = 7
     LateParallelWorker = 31
-    SqlAgentParallelJobs = 9
+    SqlAgentParallelJobs = 10
     ConcurrentParallel = 5
 }
 
