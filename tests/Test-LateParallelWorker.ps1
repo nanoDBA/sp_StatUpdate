@@ -1162,12 +1162,16 @@ UPDATE dbo.BatchWork SET $batchModifyDml WHERE id<=1000;
         $mark=[long]$markResult.DataSet.Tables[0].Rows[0]['mark']
         $worker=Invoke-Worker -Database $batchDatabaseName -BatchLimit 2 -Preset 'OLTP_LIGHT' -Tables 'dbo.BatchWork' -MaintenanceDatabase $batchMaintenanceName
         $end=Get-EndSummary $mark $batchMaintenanceName
-        $expectedRemaining=[int]$worker.Summary.StatsFound - [int]$worker.Summary.StatsProcessed - [int]$worker.Summary.StatsFailed - [int]$worker.Summary.StatsSkipped
+        $queueState=Invoke-Sql -Db $batchMaintenanceName -Query "SELECT StatsCount,StatsUpdated,StatsFailed,StatsSkipped,TableEndTime FROM dbo.QueueStatistic WHERE QueueID=$batchQueueId;"
+        if($queueState.ExitCode -or $queueState.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not read the batch-count queue counters.'}
+        $queueRow=$queueState.DataSet.Tables[0].Rows[0]
+        $expectedRemaining=[int]$queueRow['StatsCount']-[int]$queueRow['StatsUpdated']-[int]$queueRow['StatsFailed']-[int]$queueRow['StatsSkipped']
         $outputRemaining=$worker.Output.StatsRemainingOut
         $endRemaining=if($end['EndRows'] -eq [DBNull]::Value){$null}else{[int]$end['StatsRemaining']}
-        $actual=[ordered]@{status=$worker.Summary.Status;stop_reason=$worker.Summary.StopReason;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_failed=$worker.Summary.StatsFailed;stats_skipped=$worker.Summary.StatsSkipped;expected_remaining=$expectedRemaining;summary_remaining=$worker.Summary.StatsRemaining;end_rows=[long]$end['EndRows'];end_remaining=$endRemaining;output_remaining=$outputRemaining}
+        $queueEnded=$queueRow['TableEndTime'] -ne [DBNull]::Value
+        $actual=[ordered]@{status=$worker.Summary.Status;stop_reason=$worker.Summary.StopReason;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_failed=$worker.Summary.StatsFailed;stats_skipped=$worker.Summary.StatsSkipped;queue_stats_count=[int]$queueRow['StatsCount'];queue_stats_updated=[int]$queueRow['StatsUpdated'];queue_stats_failed=[int]$queueRow['StatsFailed'];queue_stats_skipped=[int]$queueRow['StatsSkipped'];queue_ended=$queueEnded;expected_remaining=$expectedRemaining;summary_remaining=$worker.Summary.StatsRemaining;end_rows=[long]$end['EndRows'];end_remaining=$endRemaining;output_remaining=$outputRemaining}
         $ok=[string]$worker.Summary.StopReason -eq 'BATCH_LIMIT' -and [int]$worker.Summary.StatsProcessed -eq 2 -and
-            $expectedRemaining -eq 10 -and [int]$worker.Summary.StatsRemaining -eq $expectedRemaining -and
+            [int]$queueRow['StatsCount'] -eq 12 -and $expectedRemaining -eq 10 -and -not $queueEnded -and [int]$worker.Summary.StatsRemaining -eq $expectedRemaining -and
             [long]$end['EndRows'] -eq 1 -and $endRemaining -eq $expectedRemaining -and [int]$outputRemaining -eq $expectedRemaining
         Add-Result 'Batch-limited queue joiner reports only unfinished statistics' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
     } catch {
