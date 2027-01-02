@@ -99,7 +99,7 @@ SELECT stats_count=(SELECT COUNT(*) FROM sys.stats WHERE object_id=OBJECT_ID(N'd
     if($r.DataSet.Tables.Count -ne 1 -or [int]$r.DataSet.Tables[0].Rows[0]['stats_count'] -ne 1){throw 'Long-statistics target must contain exactly one statistic.'}
 }
 function Invoke-Worker {
-    param([string]$Database, [int]$TimeLimit = -1, [int]$BatchLimit = 0, [string]$Preset = 'DEFAULT', [string]$Tables = '', [switch]$KeepConnection, [switch]$FireInfoMessageOnUserErrors, [ValidateSet('Y','N')][string]$Parallel = 'Y', [ValidateSet('Y','N')][string]$Execute = 'Y', [ValidateSet('Y','N')][string]$FailFast = 'N', [string]$MopUpPass = '', [string]$MaintenanceDatabase=$maintenanceName)
+    param([string]$Database, [int]$TimeLimit = -1, [int]$BatchLimit = 0, [string]$Preset = 'DEFAULT', [string]$Tables = '', [switch]$KeepConnection, [switch]$FireInfoMessageOnUserErrors, [switch]$DebugMode, [ValidateSet('Y','N')][string]$Parallel = 'Y', [ValidateSet('Y','N')][string]$Execute = 'Y', [ValidateSet('Y','N')][string]$FailFast = 'N', [string]$MopUpPass = '', [string]$MaintenanceDatabase=$maintenanceName)
     $cs = "Server=$Server,$Port;Database=$MaintenanceDatabase;User Id=sa;Password=$Password;Encrypt=false;TrustServerCertificate=true;Pooling=false;Connection Timeout=30"
     $connection = [System.Data.SqlClient.SqlConnection]::new($cs); $command = $null; $reader = $null
     $messages=[System.Collections.Generic.List[string]]::new()
@@ -112,18 +112,27 @@ function Invoke-Worker {
         $batchArgument = if ($BatchLimit -gt 0) { [string]$BatchLimit } else { 'NULL' }
         $tablesArgument = if ($Tables) { "N'$Tables'" } else { 'NULL' }
         $failFastArgument = if ($FailFast -eq 'Y') { '1' } else { '0' }
+        $debugArgument = if ($DebugMode) { '1' } else { '0' }
         $mopUpArgument = if ($MopUpPass) { ", @MopUpPass = N'$MopUpPass'" } else { '' }
         $command.CommandText = @"
 DECLARE @procedure_return_code int;
 DECLARE @warnings_codes nvarchar(max);
 DECLARE @warnings_text nvarchar(max);
+DECLARE @stats_found_out int, @stats_processed_out int, @stats_succeeded_out int,
+        @stats_failed_out int, @stats_remaining_out int;
 EXEC @procedure_return_code = dbo.sp_StatUpdate
     @Preset = N'$Preset', @Databases = N'$Database', @Tables = $tablesArgument,
-    @StatsInParallel = N'$Parallel', @Execute = N'$Execute', @FailFast = $failFastArgument, @SortOrder = N'QUERY_STORE',
+    @StatsInParallel = N'$Parallel', @Execute = N'$Execute', @FailFast = $failFastArgument, @Debug = $debugArgument, @SortOrder = N'QUERY_STORE',
     @QueryStore = N'OFF', @ModificationThreshold = 1, @StatisticsSample = 1,
     @TimeLimit = $timeArgument, @BatchLimit = $batchArgument$mopUpArgument,
-    @WarningsOut = @warnings_text OUTPUT, @WarningsCodesOut = @warnings_codes OUTPUT;
-SELECT ProcedureReturnCode = @procedure_return_code, Warnings = @warnings_text, WarningsCodes = @warnings_codes;
+    @WarningsOut = @warnings_text OUTPUT, @WarningsCodesOut = @warnings_codes OUTPUT,
+    @StatsFoundOut = @stats_found_out OUTPUT, @StatsProcessedOut = @stats_processed_out OUTPUT,
+    @StatsSucceededOut = @stats_succeeded_out OUTPUT, @StatsFailedOut = @stats_failed_out OUTPUT,
+    @StatsRemainingOut = @stats_remaining_out OUTPUT;
+SELECT ProcedureReturnCode = @procedure_return_code, Warnings = @warnings_text, WarningsCodes = @warnings_codes,
+       StatsFoundOut = @stats_found_out, StatsProcessedOut = @stats_processed_out,
+       StatsSucceededOut = @stats_succeeded_out, StatsFailedOut = @stats_failed_out,
+       StatsRemainingOut = @stats_remaining_out;
 "@
         $data = [System.Data.DataSet]::new(); $reader = $command.ExecuteReader()
         do { $table = [System.Data.DataTable]::new(); $table.Load($reader); $null = $data.Tables.Add($table) } while (-not $reader.IsClosed)
@@ -131,6 +140,7 @@ SELECT ProcedureReturnCode = @procedure_return_code, Warnings = @warnings_text, 
         $returnCode = $null
         $warningsCodes = $null
         $warningsText = ''
+        $outputValues = $null
         $candidateRows = [System.Collections.Generic.List[string]]::new()
         foreach ($table in $data.Tables) {
             if ($table.Columns.Contains('Status') -and $table.Rows.Count) { $row = $table.Rows[0] }
@@ -139,6 +149,10 @@ SELECT ProcedureReturnCode = @procedure_return_code, Warnings = @warnings_text, 
             }
             if ($table.Columns.Contains('ProcedureReturnCode') -and $table.Rows.Count) {
                 $returnCode = [int]$table.Rows[0]['ProcedureReturnCode']
+                $outputValues = [ordered]@{}
+                foreach ($name in @('StatsFoundOut','StatsProcessedOut','StatsSucceededOut','StatsFailedOut','StatsRemainingOut')) {
+                    if ($table.Columns.Contains($name)) { $value=$table.Rows[0][$name]; $outputValues[$name]=if($value -eq [DBNull]::Value){$null}else{[int]$value} }
+                }
                 if ($table.Columns.Contains('WarningsCodes') -and $table.Rows[0]['WarningsCodes'] -ne [DBNull]::Value) {
                     $warningsCodes = [string]$table.Rows[0]['WarningsCodes']
                 }
@@ -155,7 +169,7 @@ SELECT ProcedureReturnCode = @procedure_return_code, Warnings = @warnings_text, 
         }
         $summary['Warnings'] = $warningsText
         $summary['WarningsCodes'] = $warningsCodes
-        return [PSCustomObject]@{ Summary=$summary; ReturnCode=$returnCode; Messages=@($messages.ToArray()); Candidates=@($candidateRows.ToArray()); SessionId=[int]$connection.ServerProcessId; Connection=if($KeepConnection){$connection}else{$null} }
+        return [PSCustomObject]@{ Summary=$summary; Output=$outputValues; ReturnCode=$returnCode; Messages=@($messages.ToArray()); Candidates=@($candidateRows.ToArray()); SessionId=[int]$connection.ServerProcessId; Connection=if($KeepConnection){$connection}else{$null} }
     } finally { if ($reader) { $reader.Dispose() }; if ($command) { $command.Dispose() }; if (-not $KeepConnection) { $connection.Dispose() } }
 }
 function Start-WorkerAsync {
@@ -280,6 +294,21 @@ CROSS APPLY ExtendedInfo.nodes('/ExtendedInfo/Remaining/R') AS item(node);
 "@
     if($items.ExitCode){throw "Could not read SP_STATUPDATE_REMAINING items: $($items.Error)"}
     return @{ Summary=@($summary.DataSet.Tables[0].Rows); Items=@($items.DataSet.Tables[0].Rows) }
+}
+function Get-EndSummary {
+    param([long]$AfterId,[string]$MaintenanceDatabase=$maintenanceName)
+    $r=Invoke-Sql -Db $MaintenanceDatabase -Query @"
+SELECT
+    EndRows=COUNT_BIG(*),
+    StatsFound=MAX(ExtendedInfo.value('(/Summary/StatsFound/text())[1]','int')),
+    StatsProcessed=MAX(ExtendedInfo.value('(/Summary/StatsProcessed/text())[1]','int')),
+    StatsFailed=MAX(ExtendedInfo.value('(/Summary/StatsFailed/text())[1]','int')),
+    StatsRemaining=MAX(ExtendedInfo.value('(/Summary/StatsRemaining/text())[1]','int'))
+FROM dbo.CommandLog
+WHERE ID>$AfterId AND CommandType=N'SP_STATUPDATE_END';
+"@
+    if($r.ExitCode){throw "Could not read the SP_STATUPDATE_END summary: $($r.Error)"}
+    return $r.DataSet.Tables[0].Rows[0]
 }
 function Get-Counts {
     param([string]$Database,[long]$AfterId,[string]$MaintenanceDatabase=$maintenanceName)
@@ -1099,6 +1128,92 @@ UPDATE STATISTICS dbo.Orders WITH FULLSCAN; UPDATE STATISTICS dbo.Customers WITH
     } catch {
         Add-Result 'Time limit mid-table keeps the remaining-stat log exact' 'FAIL' $_.Exception.Message.Replace($Password,'***')
     }
+
+    $batchMaintenanceName='ParallelBatchRemainingHarness_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+    $batchMaintenanceCreated=$false
+    try {
+        New-MaintenanceDatabase $batchMaintenanceName;$batchMaintenanceCreated=$true
+        Set-StatsStale $databaseName
+        $seed=Invoke-Worker -Database $databaseName -BatchLimit 1 -Preset 'OLTP_LIGHT' -Tables 'dbo.Orders,dbo.Customers,dbo.OrderArchive' -MaintenanceDatabase $batchMaintenanceName
+        if([int]$seed.Summary.StatsProcessed -ne 1){throw "The batch-count setup did not seed a partial queue: status=$($seed.Summary.Status), processed=$($seed.Summary.StatsProcessed), remaining=$($seed.Summary.StatsRemaining)."}
+        $queueResult=Invoke-Sql -Db $batchMaintenanceName -Query "SELECT TOP(1) QueueID FROM dbo.Queue WHERE Parameters LIKE N'%$databaseName%' AND Parameters LIKE N'%@Tables=dbo.Orders,dbo.Customers,dbo.OrderArchive%' ORDER BY QueueID DESC;"
+        if($queueResult.ExitCode -or $queueResult.DataSet.Tables[0].Rows.Count -ne 1){throw 'Could not identify the seeded batch-count queue.'}
+        $batchQueueId=[int]$queueResult.DataSet.Tables[0].Rows[0]['QueueID']
+        Reset-QueueClaims $batchQueueId -MaintenanceDatabase $batchMaintenanceName
+        Set-StatsStale $databaseName
+        $markResult=Invoke-Sql -Db $batchMaintenanceName -Query 'SELECT mark=ISNULL(MAX(ID),0) FROM dbo.CommandLog;'
+        if($markResult.ExitCode){throw 'Could not mark the batch-count CommandLog.'}
+        $mark=[long]$markResult.DataSet.Tables[0].Rows[0]['mark']
+        $worker=Invoke-Worker -Database $databaseName -BatchLimit 2 -Preset 'OLTP_LIGHT' -Tables 'dbo.Orders,dbo.Customers,dbo.OrderArchive' -MaintenanceDatabase $batchMaintenanceName
+        $end=Get-EndSummary $mark $batchMaintenanceName
+        $expectedRemaining=[int]$worker.Summary.StatsFound - [int]$worker.Summary.StatsProcessed - [int]$worker.Summary.StatsFailed - [int]$worker.Summary.StatsSkipped
+        $outputRemaining=$worker.Output.StatsRemainingOut
+        $endRemaining=if($end['EndRows'] -eq [DBNull]::Value){$null}else{[int]$end['StatsRemaining']}
+        $actual=[ordered]@{status=$worker.Summary.Status;stop_reason=$worker.Summary.StopReason;stats_found=$worker.Summary.StatsFound;stats_processed=$worker.Summary.StatsProcessed;stats_failed=$worker.Summary.StatsFailed;stats_skipped=$worker.Summary.StatsSkipped;expected_remaining=$expectedRemaining;summary_remaining=$worker.Summary.StatsRemaining;end_rows=[long]$end['EndRows'];end_remaining=$endRemaining;output_remaining=$outputRemaining}
+        $ok=[string]$worker.Summary.StopReason -eq 'BATCH_LIMIT' -and [int]$worker.Summary.StatsProcessed -eq 2 -and
+            $expectedRemaining -eq 10 -and [int]$worker.Summary.StatsRemaining -eq $expectedRemaining -and
+            [long]$end['EndRows'] -eq 1 -and $endRemaining -eq $expectedRemaining -and [int]$outputRemaining -eq $expectedRemaining
+        Add-Result 'Batch-limited queue joiner reports only unfinished statistics' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
+    } catch {
+        Add-Result 'Batch-limited queue joiner reports only unfinished statistics' 'FAIL' $_.Exception.Message.Replace($Password,'***')
+    } finally {
+        if($batchMaintenanceCreated){Remove-MaintenanceDatabase $batchMaintenanceName}
+    }
+
+    $skipTriggerName='trg_ParallelSkipMopUp_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+    $skipMaintenanceName='ParallelSkipMopUpHarness_'+[guid]::NewGuid().ToString('N').Substring(0,8)
+    $skipMaintenanceCreated=$false;$skipTriggerCreated=$false;$skipWorker=$null
+    try {
+        New-MaintenanceDatabase $skipMaintenanceName;$skipMaintenanceCreated=$true
+        $stage=Invoke-Sql -Db $databaseName -Query @"
+CREATE TABLE dbo.SkipMopUpWork(id int NOT NULL PRIMARY KEY,a int NOT NULL,b int NOT NULL,c int NOT NULL);
+INSERT dbo.SkipMopUpWork(id,a,b,c) SELECT TOP(2000) CONVERT(int,ROW_NUMBER() OVER(ORDER BY (SELECT NULL))),1,1,1 FROM sys.all_objects AS x CROSS JOIN sys.all_objects AS y;
+CREATE STATISTICS st_SkipMopUp_a ON dbo.SkipMopUpWork(a);
+CREATE STATISTICS st_SkipMopUp_b ON dbo.SkipMopUpWork(b);
+CREATE STATISTICS st_SkipMopUp_c ON dbo.SkipMopUpWork(c);
+UPDATE dbo.SkipMopUpWork SET a=a+1,b=b+1 WHERE id<=1000;
+CREATE TABLE dbo.SkipMopUpTriggerState(fired bit NOT NULL);
+INSERT dbo.SkipMopUpTriggerState VALUES (0);
+"@
+        if($stage.ExitCode){throw "Could not stage the skipped-statistic/mop-up fixture: $($stage.Error)"}
+        $trigger=Invoke-Sql -Db $databaseName -Query @"
+CREATE TRIGGER [$skipTriggerName] ON DATABASE FOR UPDATE_STATISTICS AS
+BEGIN
+    SET NOCOUNT ON;
+    IF EXISTS (SELECT 1 FROM dbo.SkipMopUpTriggerState WHERE fired=0)
+    BEGIN
+        UPDATE dbo.SkipMopUpTriggerState SET fired=1;
+        DROP STATISTICS dbo.SkipMopUpWork.st_SkipMopUp_b;
+        UPDATE dbo.SkipMopUpWork SET c=c+1 WHERE id<=1000;
+    END;
+END;
+"@
+        if($trigger.ExitCode){throw "Could not create the deterministic statistics-update fixture trigger: $($trigger.Error)"}
+        $skipTriggerCreated=$true
+        $markResult=Invoke-Sql -Db $skipMaintenanceName -Query 'SELECT mark=ISNULL(MAX(ID),0) FROM dbo.CommandLog;'
+        if($markResult.ExitCode){throw 'Could not mark the skipped-statistic CommandLog.'}
+        $mark=[long]$markResult.DataSet.Tables[0].Rows[0]['mark']
+        $skipWorker=Invoke-Worker -Database $databaseName -TimeLimit 300 -Preset 'OLTP_LIGHT' -Tables 'dbo.SkipMopUpWork' -KeepConnection -DebugMode -MopUpPass 'Y' -MaintenanceDatabase $skipMaintenanceName
+        $updates=Invoke-Sql -Db $skipMaintenanceName -Query "SELECT StatisticsName,update_count=COUNT_BIG(*) FROM dbo.CommandLog WHERE ID>$mark AND CommandType=N'UPDATE_STATISTICS' AND DatabaseName=N'$databaseName' GROUP BY StatisticsName;"
+        $state=Invoke-Sql -Db $databaseName -Query "SELECT trigger_fired=(SELECT fired FROM dbo.SkipMopUpTriggerState),dropped_stat=CASE WHEN EXISTS(SELECT 1 FROM sys.stats WHERE object_id=OBJECT_ID(N'dbo.SkipMopUpWork') AND name=N'st_SkipMopUp_b') THEN 0 ELSE 1 END,c_modifications=ISNULL((SELECT modification_counter FROM sys.dm_db_stats_properties(OBJECT_ID(N'dbo.SkipMopUpWork'),(SELECT stats_id FROM sys.stats WHERE object_id=OBJECT_ID(N'dbo.SkipMopUpWork') AND name=N'st_SkipMopUp_c'))),-1);"
+        $queueState=Invoke-Sql -Db $skipMaintenanceName -Query "SELECT rows=COUNT_BIG(*),open_claims=COALESCE(SUM(CASE WHEN TableStartTime IS NOT NULL AND TableEndTime IS NULL THEN 1 ELSE 0 END),0),unfinished=COALESCE(SUM(CASE WHEN TableEndTime IS NULL THEN 1 ELSE 0 END),0) FROM dbo.QueueStatistic;"
+        if($updates.ExitCode -or $state.ExitCode -or $queueState.ExitCode){throw 'Could not read skipped-statistic, mop-up, and queue state evidence.'}
+        $updateRows=@($updates.DataSet.Tables[0].Rows)
+        $allUpdates=[int64](($updateRows|Measure-Object -Property update_count -Sum).Sum)
+        $cUpdated=[int]@($updateRows|Where-Object{[string]$_.StatisticsName -eq 'st_SkipMopUp_c' -and [int]$_.update_count -eq 1}).Count
+        $openClaims=[int]$queueState.DataSet.Tables[0].Rows[0]['open_claims']
+        $actual=[ordered]@{status=$skipWorker.Summary.Status;stop_reason=$skipWorker.Summary.StopReason;stats_processed=$skipWorker.Summary.StatsProcessed;stats_skipped=$skipWorker.Summary.StatsSkipped;stats_remaining=$skipWorker.Summary.StatsRemaining;return_code=$skipWorker.ReturnCode;trigger_fired=[int]$state.DataSet.Tables[0].Rows[0]['trigger_fired'];dropped_stat=[int]$state.DataSet.Tables[0].Rows[0]['dropped_stat'];updates=@($updateRows|ForEach-Object{@{stat=$_.StatisticsName;count=[int]$_.update_count}});c_updates=$cUpdated;open_claims=$openClaims;unfinished_rows=[int]$queueState.DataSet.Tables[0].Rows[0]['unfinished']}
+        $ok=[int]$state.DataSet.Tables[0].Rows[0]['trigger_fired'] -eq 1 -and [int]$state.DataSet.Tables[0].Rows[0]['dropped_stat'] -eq 1 -and
+            $allUpdates -eq 2 -and $cUpdated -eq 1 -and $openClaims -eq 0 -and [int]$skipWorker.Summary.StatsRemaining -eq 0
+        Add-Result 'Skipped statistic closes its claim before parallel mop-up re-entry' $(if($ok){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
+    } catch {
+        Add-Result 'Skipped statistic closes its claim before parallel mop-up re-entry' 'FAIL' $_.Exception.Message.Replace($Password,'***')
+    } finally {
+        if($skipWorker -and $skipWorker.Connection){$skipWorker.Connection.Dispose()}
+        if($skipTriggerCreated){$null=Invoke-Sql -Db $databaseName -Query "DROP TRIGGER [$skipTriggerName] ON DATABASE;"}
+        $null=Invoke-Sql -Db $databaseName -Query 'IF OBJECT_ID(N''dbo.SkipMopUpTriggerState'',N''U'') IS NOT NULL DROP TABLE dbo.SkipMopUpTriggerState; IF OBJECT_ID(N''dbo.SkipMopUpWork'',N''U'') IS NOT NULL DROP TABLE dbo.SkipMopUpWork;'
+        if($skipMaintenanceCreated){Remove-MaintenanceDatabase $skipMaintenanceName}
+    }
     Set-StatsStale $databaseName
     $null=Set-DeadQueueOwner $queueId
     $r=Invoke-Sql -Db $maintenanceName -Query "UPDATE dbo.QueueStatistic SET TablePriority=CASE ObjectName WHEN N'Orders' THEN 1 WHEN N'Customers' THEN 2 ELSE 3 END,DatabaseName=N'$databaseName' WHERE QueueID=$queueId;"
@@ -1803,6 +1918,6 @@ if($ResultsPath){
     $isAlive=$alive.ExitCode -eq 0;$build=if($isAlive){[string]$alive.DataSet.Tables[0].Rows[0]['ProductVersion']}else{'unavailable'}
     $checks=@($results|ForEach-Object{$c=[ordered]@{check=$_.Test;result=$_.Result;duration_ms=[long]$_.DurationMs};if($_.Result -ne 'PASS'){$c.reason=[string]$_.Detail};$c})
     Import-Module (Join-Path $PSScriptRoot 'ReleaseResults.psm1') -Force
-    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 31 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
+    [void](Write-ReleaseRunList -Path $ResultsPath -Commit $commit -SqlVersion $Version -SqlBuild $build -ServerAliveAtEnd $isAlive -Suite 'LateParallelWorker' -ExpectedCount 33 -Checks $checks -StartedAt $script:RunStartedAt -EndedAt $endedAt -DurationMs $duration)
 }
 if(@($results|Where-Object Result -ne 'PASS').Count -gt 0){exit 1}
