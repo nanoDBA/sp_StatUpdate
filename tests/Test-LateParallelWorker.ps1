@@ -1250,9 +1250,20 @@ END;
 IF NOT EXISTS (SELECT 1 FROM sys.stats WHERE object_id=OBJECT_ID(N'dbo.SkipMopUpWork') AND name=N'st_SkipMopUp_b')
     CREATE STATISTICS st_SkipMopUp_b ON dbo.SkipMopUpWork(b);
 UPDATE dbo.SkipMopUpWork SET a=a+1,b=b+1,c=c+1 WHERE id<=1000;
-UPDATE dbo.SkipMopUpTriggerState SET fired=0;
 "@
         if($catchStage.ExitCode){throw 'Could not restage the mid-update TOCTOU case.'}
+        $dropTrigger=Invoke-Sql -Db $skipDatabaseName -Query "DROP TRIGGER [$skipTriggerName] ON DATABASE;"
+        if($dropTrigger.ExitCode){throw 'Could not replace the pre-execution skip trigger for the mid-update case.'}
+        $catchTrigger=Invoke-Sql -Db $skipDatabaseName -Query @"
+CREATE TRIGGER [$skipTriggerName] ON DATABASE FOR UPDATE_STATISTICS
+AS
+BEGIN
+    DECLARE @command nvarchar(max)=EVENTDATA().value('(/EVENT_INSTANCE/TSQLCommand/CommandText)[1]','nvarchar(max)');
+    IF CHARINDEX(N'st_SkipMopUp_b',@command)>0
+        EXEC(N'SELECT * FROM dbo.A1o7MissingObject;');
+END;
+"@
+        if($catchTrigger.ExitCode){throw 'Could not create the recognized missing-object error trigger.'}
         $catchMaintenanceName='ParallelSkipCatchHarness_'+[guid]::NewGuid().ToString('N').Substring(0,8)
         New-MaintenanceDatabase $catchMaintenanceName;$catchMaintenanceCreated=$true
         $catchMarkResult=Invoke-Sql -Db $catchMaintenanceName -Query 'SELECT mark=ISNULL(MAX(ID),0) FROM dbo.CommandLog;'
@@ -1263,16 +1274,16 @@ UPDATE dbo.SkipMopUpTriggerState SET fired=0;
             $catchWorker=Invoke-Worker -Database $skipDatabaseName -TimeLimit 300 -Preset 'OLTP_LIGHT' -Tables 'dbo.SkipMopUpWork' -MopUpPass 'Y' -MaintenanceDatabase $catchMaintenanceName
         } catch { $catchWorkerError=$_.Exception.Message.Replace($Password,'***') }
         $catchRows=Invoke-Sql -Db $catchMaintenanceName -Query "SELECT q.QueueID,qs.StatsCount,qs.StatsUpdated,qs.StatsFailed,qs.StatsSkipped,qs.TableEndTime FROM dbo.Queue AS q JOIN dbo.QueueStatistic AS qs ON qs.QueueID=q.QueueID WHERE q.Parameters LIKE N'%$skipDatabaseName%' AND qs.DatabaseName=N'$skipDatabaseName' AND qs.ObjectName=N'SkipMopUpWork' ORDER BY q.QueueID DESC;"
-        $catchLog=Invoke-Sql -Db $catchMaintenanceName -Query "SELECT rows=COUNT_BIG(*),toctou_rows=COALESCE(SUM(CASE WHEN ErrorMessage LIKE N'TOCTOU_SKIP%' THEN 1 ELSE 0 END),0),real_updates=COALESCE(SUM(CASE WHEN ErrorMessage IS NULL OR ErrorMessage NOT LIKE N'TOCTOU_SKIP%' THEN 1 ELSE 0 END),0) FROM dbo.CommandLog WHERE ID>$catchMark AND CommandType=N'UPDATE_STATISTICS' AND DatabaseName=N'$skipDatabaseName';"
-        $catchState=Invoke-Sql -Db $skipDatabaseName -Query "SELECT trigger_fired=(SELECT fired FROM dbo.SkipMopUpTriggerState),dropped_stat=CASE WHEN EXISTS(SELECT 1 FROM sys.stats WHERE object_id=OBJECT_ID(N'dbo.SkipMopUpWork') AND name=N'st_SkipMopUp_b') THEN 0 ELSE 1 END;"
+        $catchLog=Invoke-Sql -Db $catchMaintenanceName -Query "SELECT rows=COUNT_BIG(*),toctou_rows=COALESCE(SUM(CASE WHEN ErrorMessage LIKE N'TOCTOU_SKIP%' THEN 1 ELSE 0 END),0),toctou_208_rows=COALESCE(SUM(CASE WHEN ErrorMessage LIKE N'TOCTOU_SKIP (error 208)%' THEN 1 ELSE 0 END),0),real_updates=COALESCE(SUM(CASE WHEN ErrorMessage IS NULL OR ErrorMessage NOT LIKE N'TOCTOU_SKIP%' THEN 1 ELSE 0 END),0) FROM dbo.CommandLog WHERE ID>$catchMark AND CommandType=N'UPDATE_STATISTICS' AND DatabaseName=N'$skipDatabaseName';"
+        $catchState=Invoke-Sql -Db $skipDatabaseName -Query "SELECT stat_exists=CASE WHEN EXISTS(SELECT 1 FROM sys.stats WHERE object_id=OBJECT_ID(N'dbo.SkipMopUpWork') AND name=N'st_SkipMopUp_b') THEN 1 ELSE 0 END;"
         if($catchRows.ExitCode -or $catchRows.DataSet.Tables[0].Rows.Count -lt 1 -or $catchLog.ExitCode -or $catchState.ExitCode){throw 'Could not read mid-update TOCTOU queue totals.'}
         $catchRow=$catchRows.DataSet.Tables[0].Rows[0];$catchEvidence=$catchLog.DataSet.Tables[0].Rows[0]
         $catchTotal=[int]$catchRow['StatsUpdated']+[int]$catchRow['StatsFailed']+[int]$catchRow['StatsSkipped']
         $catchReturned=$null -ne $catchWorker
-        $catchOk=$catchReturned -and [int]$catchState.DataSet.Tables[0].Rows[0]['trigger_fired'] -eq 1 -and [int]$catchState.DataSet.Tables[0].Rows[0]['dropped_stat'] -eq 1 -and [int]$catchRow['StatsCount'] -eq 3 -and $catchTotal -eq 3 -and [int]$catchRow['StatsUpdated'] -eq 2 -and [int]$catchRow['StatsFailed'] -eq 0 -and [int]$catchRow['StatsSkipped'] -eq 1 -and $catchRow['TableEndTime'] -ne [DBNull]::Value -and [int]$catchEvidence['toctou_rows'] -eq 1 -and [int]$catchEvidence['real_updates'] -eq 2 -and [int]$catchWorker.Summary.StatsProcessed -eq 2 -and [int]$catchWorker.Summary.StatsSkipped -eq 1 -and [int]$catchWorker.Summary.StatsRemaining -eq 0
+        $catchOk=$catchReturned -and [int]$catchState.DataSet.Tables[0].Rows[0]['stat_exists'] -eq 1 -and [int]$catchRow['StatsCount'] -eq 3 -and $catchTotal -eq 3 -and [int]$catchRow['StatsUpdated'] -eq 2 -and [int]$catchRow['StatsFailed'] -eq 0 -and [int]$catchRow['StatsSkipped'] -eq 1 -and $catchRow['TableEndTime'] -ne [DBNull]::Value -and [int]$catchEvidence['toctou_rows'] -eq 1 -and [int]$catchEvidence['toctou_208_rows'] -eq 1 -and [int]$catchEvidence['real_updates'] -eq 2 -and [int]$catchWorker.Summary.StatsProcessed -eq 2 -and [int]$catchWorker.Summary.StatsSkipped -eq 1 -and [int]$catchWorker.Summary.StatsRemaining -eq 0
         $catchSummary=$null
         if($catchReturned){$catchSummary=@{status=$catchWorker.Summary.Status;stats_processed=$catchWorker.Summary.StatsProcessed;stats_skipped=$catchWorker.Summary.StatsSkipped;stats_remaining=$catchWorker.Summary.StatsRemaining}}
-        $actual=[ordered]@{pre_execution_skip=$precheckActual;mid_update_skip=@{returned=$catchReturned;worker_error=$catchWorkerError;trigger_fired=[int]$catchState.DataSet.Tables[0].Rows[0]['trigger_fired'];dropped_stat=[int]$catchState.DataSet.Tables[0].Rows[0]['dropped_stat'];summary=$catchSummary;queue_stats_count=[int]$catchRow['StatsCount'];queue_stats_updated=[int]$catchRow['StatsUpdated'];queue_stats_failed=[int]$catchRow['StatsFailed'];queue_stats_skipped=[int]$catchRow['StatsSkipped'];queue_total=$catchTotal;queue_ended=$catchRow['TableEndTime'] -ne [DBNull]::Value;commandlog_rows=[int]$catchEvidence['rows'];toctou_rows=[int]$catchEvidence['toctou_rows'];real_updates=[int]$catchEvidence['real_updates']}}
+        $actual=[ordered]@{pre_execution_skip=$precheckActual;mid_update_skip=@{returned=$catchReturned;worker_error=$catchWorkerError;stat_exists=[int]$catchState.DataSet.Tables[0].Rows[0]['stat_exists'];summary=$catchSummary;queue_stats_count=[int]$catchRow['StatsCount'];queue_stats_updated=[int]$catchRow['StatsUpdated'];queue_stats_failed=[int]$catchRow['StatsFailed'];queue_stats_skipped=[int]$catchRow['StatsSkipped'];queue_total=$catchTotal;queue_ended=$catchRow['TableEndTime'] -ne [DBNull]::Value;commandlog_rows=[int]$catchEvidence['rows'];toctou_rows=[int]$catchEvidence['toctou_rows'];toctou_208_rows=[int]$catchEvidence['toctou_208_rows'];real_updates=[int]$catchEvidence['real_updates']}}
         Add-Result 'Skipped statistic closes its claim before parallel mop-up re-entry' $(if($precheckOk -and $catchOk){'PASS'}else{'FAIL'}) ($actual|ConvertTo-Json -Compress)
     } catch {
         Add-Result 'Skipped statistic closes its claim before parallel mop-up re-entry' 'FAIL' $_.Exception.Message.Replace($Password,'***')
